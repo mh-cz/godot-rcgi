@@ -68,13 +68,6 @@ public partial class RCGIScene : Node
 				ApplyQuality(value);
 		}
 	}
-	/// Editor: one RCGIVolume per room - each child of the level node that has geometry (descending through
-	/// single-child wrappers) gets a volume fitted to its meshes, probe spacing from Quality, smaller rooms
-	/// (corridors, ducts) taking priority where they overlap. They go under a "RCGIVolumes" node, replacing
-	/// the previous ones; adjust them freely afterwards. Without any RCGIVolume the whole level is covered
-	/// by one automatic volume when the game starts.
-	[ExportToolButton("Generate GI volumes")]
-	public Callable GenerateVolumesButton => Callable.From(GenerateVolumes);
 	/// Multiplier on RC's indirect light at the surface.
 	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float Energy = 1f;
 	/// Indirect at each bounce; reflectance (albedo x this) is capped at 0.95.
@@ -123,24 +116,35 @@ public partial class RCGIScene : Node
 	/// occlusion is applied in the material shader, so it moves smoothly with the pose. 0 = none.
 	[Export(PropertyHint.Range, "0,1.5,0.05")] public float CharacterOcclusion = 1f;
 
-	[ExportGroup("Large world")]
-	/// Large worlds: only RCGIVolumes within this distance (m) of the camera are built and kept in GPU
-	/// memory; the others cost nothing, and where a fine volume isn't loaded, a coarser one under it (if
-	/// loaded) lights the area. Volumes marked AlwaysLoaded stay loaded. When the set of nearby volumes
-	/// changes, the GI for the new set is built in the background while the current one keeps lighting,
-	/// then takes over. Volumes are unloaded a little farther out than they load (no back and forth at
-	/// the edge). 0 = every volume is always loaded.
-	[Export(PropertyHint.Range, "0,500,1,or_greater,suffix:m")] public float LoadDistance;
+	public enum VolumeSetupMode { RoomVolumes, CameraVolume }
 
-	/// Keep load-time results (mesh BVHs, probe placement) in user://rcgi_cache between runs: a level
-	/// that didn't change starts faster, and streaming rebuilds of volumes seen before skip placement.
-	/// Entries are keyed by everything they depend on, so edits just miss the cache.
-	[Export] public bool UseDiskCache = true;
-	/// A GI volume that moves with the camera (open areas; see RCGIVolume.FollowCamera): fine detail
-	/// around the camera at a fixed cost, however big the world. Placed RCGIVolumes still win where they
-	/// exist (it has a lower priority). Without placed volumes it is the only one, unless Level Volume is
-	/// on too (or the automatic whole-level volume takes its place when both are off).
-	[Export] public bool CameraVolume;
+	[ExportGroup("Volumes")]
+	/// Where the GI's probes are (each choice shows its own options below; Load Distance and Level Volume
+	/// work with both):
+	/// - Room Volumes: the RCGIVolume nodes placed in the scene ("Generate GI volumes" makes one per
+	///   room). With none placed, one automatic volume covers the whole level (density from Quality).
+	///   Best for indoor levels.
+	/// - Camera Volume: one volume that moves with the camera, for open areas and big worlds: fine detail
+	///   around the camera at a fixed cost however big the world. Placed RCGIVolumes still add their
+	///   detail where they exist (they win over it).
+	[Export]
+	public VolumeSetupMode VolumeSetup
+	{
+		get => _volumeSetup;
+		set
+		{
+			_volumeSetup = value;
+			NotifyPropertyListChanged();
+		}
+	}
+	private VolumeSetupMode _volumeSetup = VolumeSetupMode.RoomVolumes;
+	/// Editor: one RCGIVolume per room - each child of the level node that has geometry (descending through
+	/// single-child wrappers) gets a volume fitted to its meshes, probe spacing from Quality, smaller rooms
+	/// (corridors, ducts) taking priority where they overlap. They go under a "RCGIVolumes" node, replacing
+	/// the previous ones; adjust them freely afterwards. Without any RCGIVolume the whole level is covered
+	/// by one automatic volume when the game starts.
+	[ExportToolButton("Generate GI volumes")]
+	public Callable GenerateVolumesButton => Callable.From(GenerateVolumes);
 	/// Extent (m) of the camera volume, centred on the camera.
 	[Export] public Vector3 CameraVolumeSize = new(48, 16, 48);
 	/// Level-0 probe spacing (m) of the camera volume.
@@ -148,14 +152,32 @@ public partial class RCGIScene : Node
 	/// How far (m) the camera moves before the camera volume re-centres (rebuilt in the background).
 	/// 0 = a quarter of its size.
 	[Export(PropertyHint.Range, "0,64,0.5,or_greater,suffix:m")] public float CameraVolumeStep;
-	/// A coarse volume over the whole level, always loaded and below everything else: GI everywhere,
+	/// Placed RCGIVolumes only: just those within this distance (m) of the camera are built and kept in
+	/// GPU memory; the others cost nothing. Where a placed volume isn't loaded, whatever lies under it
+	/// lights the area (Camera Volume, Level Volume, or an AlwaysLoaded volume). When the nearby set
+	/// changes, the GI for it is built in the background while the current one keeps lighting, then
+	/// takes over; volumes unload a little farther out than they load. 0 = all always loaded.
+	[Export(PropertyHint.Range, "0,500,1,or_greater,suffix:m")] public float LoadDistance;
+	/// A coarse volume over the whole level, always loaded, below every other volume: GI everywhere,
 	/// also where no finer volume is loaded (beyond Load Distance, outside the camera volume).
-	[Export] public bool LevelVolume;
+	[Export]
+	public bool LevelVolume
+	{
+		get => _levelVolume;
+		set
+		{
+			_levelVolume = value;
+			NotifyPropertyListChanged();
+		}
+	}
+	private bool _levelVolume;
 	/// Level-0 probe spacing (m) of the level volume.
 	[Export(PropertyHint.Range, "0.5,16,0.25,or_greater,suffix:m")] public float LevelVolumeSpacing = 3f;
+
+	[ExportGroup("Terrain")]
 	/// Ground meshes traced as heightfields (same as putting them in the "rcgi_terrain" group): far
-	/// cheaper than their triangles, and below them counts as solid ground. Static, height-map-shaped
-	/// ground only.
+	/// cheaper than their triangles, and below them counts as solid ground. Works with any volume setup.
+	/// Static, height-map-shaped ground only.
 	[Export] public Godot.Collections.Array<NodePath> TerrainMeshes = [];
 
 	[ExportGroup("Scene (found automatically)")]
@@ -305,6 +327,10 @@ public partial class RCGIScene : Node
 	/// Probe counts as inside geometry when more than this fraction of its level-0 rays start inside a box.
 	[Export(PropertyHint.Range, "0,1,0.01")] public float BackfaceThreshold = 0.25f;
 	[ExportSubgroup("Performance")]
+	/// Keep load-time results (mesh BVHs, probe placement) in user://rcgi_cache between runs: a level
+	/// that didn't change starts faster, and streaming rebuilds of volumes seen before skip placement.
+	/// Entries are keyed by everything they depend on, so edits just miss the cache.
+	[Export] public bool UseDiskCache = true;
 	/// Rays traced per frame. Probes are updated in 4x4x4 bricks picked by priority until this is used up:
 	/// bricks near a change (box, lamp, sun) first, then the most overdue ones.
 	[Export(PropertyHint.Range, "50000,4000000,50000,or_greater")] public int RayBudget = 1_000_000;
@@ -547,6 +573,20 @@ public partial class RCGIScene : Node
 		}
 	}
 
+	/// Inspector: only the options that apply to the chosen Volume Setup / Level Volume.
+	public override void _ValidateProperty(Godot.Collections.Dictionary property)
+	{
+		string name = property["name"].AsString();
+		bool hide = name switch
+		{
+			nameof(CameraVolumeSize) or nameof(CameraVolumeSpacing) or nameof(CameraVolumeStep) => VolumeSetup != VolumeSetupMode.CameraVolume,
+			nameof(LevelVolumeSpacing) => !LevelVolume,
+			_ => false,
+		};
+		if (hide)
+			property["usage"] = (int)PropertyUsageFlags.NoEditor; // still saved
+	}
+
 	public override void _Ready()
 	{
 		if (Engine.IsEditorHint() && !_isPreview)
@@ -606,7 +646,7 @@ public partial class RCGIScene : Node
 	/// (never saved).
 	private void AddLargeWorldVolumes()
 	{
-		if (CameraVolume)
+		if (VolumeSetup == VolumeSetupMode.CameraVolume)
 			AddChild(new RCGIVolume
 			{
 				Name = "CameraVolume",
@@ -1409,7 +1449,7 @@ public partial class RCGIScene : Node
 			.Append(VisibilityResolution).Append(Clearance).Append(MaxRelocation).Append(FarFromSurface)
 			.Append(KeepAboveFloor).Append(EmissiveClearance).Append(AutoProbeBudget).Append(TriangleCapacity)
 			.Append(MinBonePieceSize).Append(MergeLeafBones).Append(LevelPath).Append(SunPath).Append(WorldEnvironmentPath)
-			.Append(CameraVolume).Append(CameraVolumeSize).Append(CameraVolumeSpacing).Append(CameraVolumeStep)
+			.Append(VolumeSetup).Append(CameraVolumeSize).Append(CameraVolumeSpacing).Append(CameraVolumeStep)
 			.Append(LevelVolume).Append(LevelVolumeSpacing).Append(string.Join(",", TerrainMeshes));
 		foreach (Node n in root.FindChildren("*", "", true, false))
 			if (n is RCGIVolume v && v.IsVisibleInTree())
