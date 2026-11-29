@@ -40,31 +40,17 @@ public partial class RcManager : Node
 	private const int BrickSize = 4;
 	private const float TopRayLength = 10000f; // "infinite" interval end of each region's top level
 
-	/// The GiScene node that collects the traced geometry, lights and materials (and holds RC's runtime settings).
-	[Export] public NodePath GiScenePath = "../GiScene";
-	/// Cascade levels per region.
-	[Export(PropertyHint.Range, "2,6")] public int Cascades = 4;
-	/// Level-0 octahedral direction resolution per side (4 = 16 directions). Each level doubles it.
-	[Export(PropertyHint.Range, "2,8")] public int DirectionResolution = 4;
-	/// Level-0 ray length, in level-0 spacings of the region (keep >= 1).
-	[Export] public float IntervalFactor = 1f;
-	/// Interval growth per level (4 reaches far with few levels; 2 is closer to the penumbra condition).
-	[Export] public float IntervalScale = 4f;
-
-	[ExportGroup("Probe layout (startup only)")]
-	// Everything that can change at runtime is on GiScene (Radiance Cascades group).
-	/// Directions per side of each level-0 probe's visibility map (12 = 144 short rays per probe).
-	[Export(PropertyHint.Range, "4,32")] public int VisibilityResolution = 12;
-	/// Desired free space around a level-0 probe, in spacings (capped at 0.5 m).
-	[Export(PropertyHint.Range, "0,0.5")] public float Clearance = 0.2f;
-	/// How far a level-0 probe may be moved out of geometry, in spacings per axis.
-	[Export(PropertyHint.Range, "0,0.49")] public float MaxRelocation = 0.45f;
-	/// Level-0 probes farther than this x (spacing diagonal) from every surface are disabled.
-	[Export] public float FarFromSurface = 1.25f;
-	/// Exception to FarFromSurface: open-air probes up to this height (m) above the surface straight below them
-	/// stay enabled, so moving objects (characters) have probes around them anywhere they can walk.
-	/// 0 = disable all open-air probes.
-	[Export] public float KeepAboveFloor = 2.5f;
+	// All settings live on GiScene (the one node users add; it starts this manager). The probe layout
+	// is copied once at start: buffers and shaders are built for it.
+	public int Cascades { get; private set; }
+	public int DirectionResolution { get; private set; }
+	public float IntervalFactor { get; private set; }
+	public float IntervalScale { get; private set; }
+	public int VisibilityResolution { get; private set; }
+	public float Clearance { get; private set; }
+	public float MaxRelocation { get; private set; }
+	public float FarFromSurface { get; private set; }
+	public float KeepAboveFloor { get; private set; }
 
 	// Runtime settings live on GiScene (Radiance Cascades group); these forward to it.
 	public bool UseVisibility { get => Scene?.UseVisibility ?? true; set { if (Scene != null) Scene.UseVisibility = value; } }
@@ -101,9 +87,8 @@ public partial class RcManager : Node
 	public float BackfaceThreshold { get => Scene?.BackfaceThreshold ?? 0.25f; set { if (Scene != null) Scene.BackfaceThreshold = value; } }
 
 	private bool _enabled = true;
-	[ExportGroup("")] // ends the group above
-	/// Radiance Cascades on/off. Off = the materials fall back to the engine's ambient light.
-	[Export]
+	/// Radiance Cascades on/off at runtime (debug HUD). Off = the materials fall back to the engine's
+	/// ambient light. GiScene.GiEnabled is the user-facing switch.
 	public bool Enabled
 	{
 		get => _enabled;
@@ -274,13 +259,39 @@ public partial class RcManager : Node
 	private bool _gpuReady;
 
 	/// Also used before _Ready (the HUD may read the forwarded settings first).
-	private GiScene Scene => _scene ??= GetNodeOrNull<GiScene>(GiScenePath);
+	private GiScene Scene => _scene;
+	private bool _started;
+
+	/// Called by GiScene once it has collected the scene (before or after this node's _Ready).
+	public void Attach(GiScene scene)
+	{
+		_scene = scene;
+		if (IsInsideTree() && IsNodeReady())
+			Start();
+	}
 
 	// ---------------------------------------------------------------- setup
 
 	public override void _Ready()
 	{
-		_scene = Scene;
+		if (_scene != null)
+			Start();
+	}
+
+	private void Start()
+	{
+		if (_started)
+			return;
+		_started = true;
+		Cascades = _scene.Cascades;
+		DirectionResolution = _scene.DirectionResolution;
+		IntervalFactor = _scene.IntervalFactor;
+		IntervalScale = _scene.IntervalScale;
+		VisibilityResolution = _scene.VisibilityResolution;
+		Clearance = _scene.Clearance;
+		MaxRelocation = _scene.MaxRelocation;
+		FarFromSurface = _scene.FarFromSurface;
+		KeepAboveFloor = _scene.KeepAboveFloor;
 		CollectRegions();
 		if (_regions.Count == 0)
 		{
@@ -343,6 +354,19 @@ public partial class RcManager : Node
 			int p = b.Priority.CompareTo(a.Priority);
 			return p != 0 ? p : a.ProbeSpacing.CompareTo(b.ProbeSpacing);
 		});
+		if (nodes.Count == 0)
+		{
+			// No RcVolume: one around the level, probe spacing from GiScene.AutoProbeBudget.
+			Aabb bounds = _scene.StaticBounds().Grow(0.25f);
+			float spacing = GiScene.SpacingForBudget(bounds.Size.X * bounds.Size.Y * bounds.Size.Z, _scene.AutoProbeBudget);
+			var auto = new RcVolume { Name = "AutoVolume", Size = bounds.Size, ProbeSpacing = spacing };
+			AddChild(auto);
+			auto.GlobalPosition = bounds.GetCenter();
+			nodes.Add(auto);
+			GD.Print($"RC: no RcVolume in the scene; covering the level automatically ({bounds.Size.X:0.#} x " +
+				$"{bounds.Size.Y:0.#} x {bounds.Size.Z:0.#} m, spacing {spacing:0.##} m). Use the GI node's " +
+				"\"Generate GI volumes\" for one volume per room.");
+		}
 		foreach (RcVolume v in nodes)
 			_regions.Add(new RegionInfo { Node = v, Min = v.Min, Max = v.Max, Spacing = v.ProbeSpacing, Blend = v.BlendDistance });
 	}

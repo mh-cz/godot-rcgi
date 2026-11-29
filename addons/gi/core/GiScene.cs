@@ -3,7 +3,8 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 
-/// Scene data for the Radiance Cascades GI (RcManager). Must come before it in the tree.
+/// The GI node: add one next to the level (Add Node > GiScene). It collects the traced scene and starts
+/// Radiance Cascades (RcManager) itself; its settings drive both.
 ///
 /// Tracks every MeshInstance3D under LevelPath, or under a node in the "gi" group, with StandardMaterial3D
 /// or ORMMaterial3D materials - at start and whenever one enters or leaves the tree (spawned characters,
@@ -15,6 +16,7 @@ using System.Collections.Generic;
 /// so moving boxes and meshes work. It also collects every OmniLight3D/SpotLight3D in the scene.
 /// RcManager switches the materials to its GI (Mode) once its probe layout is ready.
 [Tool]
+[GlobalClass] // Add Node > GiScene
 public partial class GiScene : Node
 {
 #if TOOLS
@@ -35,6 +37,10 @@ public partial class GiScene : Node
 	public const int ModeRc = 1; // Radiance Cascades
 
 	private bool _giEnabled = true;
+	private bool _charactersAffectGi = true;
+	private float _emissionScale = 1f;
+	private QualityLevel _quality = QualityLevel.High;
+
 	/// Master switch for the global illumination (Radiance Cascades). Off = materials use the
 	/// engine's ambient light and the GI stops all its per-frame work (tracing, change detection). Changes
 	/// made while it is off (doors, lights, spawned objects) are caught up when it is switched back on.
@@ -48,76 +54,54 @@ public partial class GiScene : Node
 			SetMaterialParam("gi_mode", EffectiveMode);
 		}
 	}
-
-	/// Root of the level geometry: every MeshInstance3D below it (boxes and meshes with a StandardMaterial3D /
-	/// ORMMaterial3D) gets a GI material and is traced. Nodes added or removed at runtime are picked up.
-	[Export] public NodePath LevelPath = "../Level";
-	/// The DirectionalLight3D used as the sun for GI direct light (its energy, indirect energy and colour count).
-	[Export] public NodePath SunPath = "../Sun";
-	/// WorldEnvironment whose sky colours light rays that escape the level.
-	[Export] public NodePath WorldEnvironmentPath = "../WorldEnvironment";
-	/// Omni/spot lights feed GI unless their light_bake_mode is Disabled.
-	[Export] public bool IncludeLocalLights = true;
-	/// Skinned meshes are traced as one rigid piece per bone. Bones whose piece is smaller than this (m,
-	/// longest side, at load) are merged into their parent when the parent has geometry of its own in the
-	/// same mesh - fingers into the hand, face bones into the head - so a character needs far fewer
-	/// pieces. 0 = one piece per weighted bone.
-	[Export] public float MinBonePieceSize = 0.3f;
-	/// Also merge every leaf bone (no child bones: finger tips, toes, eyes, lips, twist bones like
-	/// ROT_Forearm) into its parent, whatever its size. Off = leaves only merge when below MinBonePieceSize.
-	/// Careful with rigs whose head or a held prop hangs off a leaf bone: it would then follow the parent.
-	[Export] public bool MergeLeafBones = false;
-	/// Skinned pieces take their bone poses every this many frames (1 = every frame). Everything traced -
-	/// GPU geometry, RC change detection, the debug view - uses the same paced transforms, so an
-	/// animated character wakes the GI a third as often at 3; the indirect shadow lags slightly in fast
-	/// motion.
-	[Export(PropertyHint.Range, "1,15")] public int SkinnedUpdateInterval = 3;
-	/// GPU space for mesh triangles (all mesh surfaces ever traced, ~112 bytes each with their BVH nodes).
-	/// Fixed when the GI starts; a mesh that doesn't fit is lit but not traced.
-	[Export] public int TriangleCapacity = 262144;
-	/// Name of the group that makes a subtree tracked outside LevelPath (e.g. a spawned character).
-	public const string GiGroup = "gi";
-	/// Group (or bool metadata of the same name) that marks a light as moving: flashlights, lamps carried
-	/// or swinging. See DynamicLightReach / DynamicLightHysteresis.
-	public const string DynamicLightGroup = "gi_dynamic";
-
-	[ExportGroup("Radiance Cascades")]
-	// All of these can be changed while the game runs (HUD toggles, or the Remote scene tree's inspector).
-	[ExportSubgroup("Look")]
+	/// One setting for cost vs quality: sets the Advanced values it controls (ray / merge budgets, update
+	/// intervals, smooth visibility, probe directions, visibility-map size, automatic probe density).
+	/// Low ~4x cheaper than High; Ultra doubles the probe density and directions. Custom = keep the
+	/// Advanced values as they are. Probe layout values take effect when the scene starts.
+	[Export]
+	public QualityLevel Quality
+	{
+		get => _quality;
+		set
+		{
+			_quality = value;
+			if (IsInsideTree()) // not while the scene loads: the saved Advanced values stand
+				ApplyQuality(value);
+		}
+	}
+	/// Editor: one RcVolume per room - each child of the level node that has geometry (descending through
+	/// single-child wrappers) gets a volume fitted to its meshes, probe spacing from Quality, smaller rooms
+	/// (corridors, ducts) taking priority where they overlap. They go under a "GIVolumes" node, replacing
+	/// the previous ones; adjust them freely afterwards. Without any RcVolume the whole level is covered
+	/// by one automatic volume when the game starts.
+	[ExportToolButton("Generate GI volumes")]
+	public Callable GenerateVolumesButton => Callable.From(GenerateVolumes);
 	/// Multiplier on RC's indirect light at the surface.
 	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float Energy = 1f;
 	/// Indirect at each bounce; reflectance (albedo x this) is capped at 0.95.
 	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float BounceEnergy = 1f;
-	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
-	/// Keep them below half the thinnest wall's thickness.
-	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.25f;
-	[Export(PropertyHint.Range, "0,0.5,0.01")] public float ViewBias = 0.25f;
-	/// Bounce light at ray hits comes from the base (lowest-priority) region containing the hit, so the
-	/// multi-bounce loop is the same everywhere and overlapping fine regions don't come out brighter.
-	/// Off = from the highest-priority region (more detail in bounces, but regions can disagree).
-	[Export] public bool BounceFromBaseRegion = true;
-
-	[ExportSubgroup("Smoothing")]
-	/// Temporal smoothing of RC's irradiance: each time a probe is updated it keeps this fraction of its
-	/// old value (0 = none; RC is deterministic, so it only smooths sudden changes). Counted per update,
-	/// not per second. With SleepWhenSettled a brick stops updating SettleUpdates + 1 updates after a
-	/// change, leaving Hysteresis^(SettleUpdates + 1) of the old light in place until something wakes it
-	/// again - keep it at about 0.5 or below unless you also raise SettleUpdates or turn sleeping off.
-	[Export(PropertyHint.Range, "0,0.99")] public float Hysteresis = 0f;
-	/// Settled RC bricks sleep: they are re-traced only when something near them changes, and then for
-	/// SettleUpdates bounce generations that spread the change outward, one hop per update. Levels below
-	/// an updated brick are re-merged (no re-trace) within MergeBudget.
-	/// Off = every brick is refreshed on its UpdateIntervals period forever.
-	[Export] public bool SleepWhenSettled = true;
-	/// Bounce generations after a change: a changed brick wakes the bricks that see its probes with one
-	/// generation less, and so on. Higher = multi-bounce light travels further after a change (and
-	/// Hysteresis has more updates to converge in).
-	[Export(PropertyHint.Range, "1,16")] public int SettleUpdates = 4;
-	/// Bounce wake-ups only reach bricks this close (m) to an updated level-0 brick (and within their
-	/// level's ray reach): bounce light from a small change fades quickly with distance.
-	[Export(PropertyHint.Range, "0,32,0.5,or_greater")] public float BounceWakeDistance = 8f;
-
-	[ExportSubgroup("Characters")]
+	/// Multiplier on every traced material's emission, both on screen and as a GI light source.
+	[Export]
+	public float EmissionScale
+	{
+		get => _emissionScale;
+		set
+		{
+			_emissionScale = value;
+			foreach (BoxSource b in _boxes)
+				b.Material?.SetShaderParameter("emission_energy", b.EmissionEnergy * _emissionScale);
+			foreach (MeshSource m in _meshes)
+				m.Material?.SetShaderParameter("emission_energy", m.EmissionEnergy * _emissionScale);
+		}
+	}
+	/// Bounce light takes the colour of the surfaces it reflects off (a red wall tints the light around it).
+	/// Off = every surface reflects as grey of the same brightness, so bounce light keeps the colour of the
+	/// light that hit it. Only the GI changes: surfaces still render in their own colours. Emissive surfaces
+	/// keep their colour. Takes effect immediately (the GI relights).
+	[Export] public bool ColorTransfer = true;
+	/// Like ColorTransfer for characters (skinned meshes) only: off = their skin and clothes don't tint the
+	/// walls and floor around them; they still block and reflect light.
+	[Export] public bool CharacterColorTransfer = true;
 	/// Characters (skinned meshes) block and bounce light into the probes. Off = they only receive GI:
 	/// the probes never see them, so nothing flickers around them as they move (a probe's few rays
 	/// switch between wall and limb in single steps) and animating them costs no GI updates; their
@@ -135,11 +119,67 @@ public partial class GiScene : Node
 			_snapFrame = ulong.MaxValue;
 		}
 	}
-	private bool _charactersAffectGi = true;
 	/// With CharactersAffectGi off: how strongly characters darken the GI on nearby surfaces (feet on the
 	/// floor, a shoulder against a wall). Each traced bone piece acts as a capsule whose analytic
 	/// occlusion is applied in the material shader, so it moves smoothly with the pose. 0 = none.
 	[Export(PropertyHint.Range, "0,1.5,0.05")] public float CharacterOcclusion = 1f;
+
+	[ExportGroup("Scene (found automatically)")]
+	/// Root of the level: every MeshInstance3D below it (boxes and meshes with a StandardMaterial3D /
+	/// ORMMaterial3D) gets a GI material and is traced; nodes added or removed at runtime are picked up.
+	/// Empty = this node's parent (everything next to and below the GI node). Subtrees in the "gi_ignore"
+	/// group are left out.
+	[Export] public NodePath LevelPath = "";
+	/// The DirectionalLight3D used as the sun (its energy, indirect energy and colour count). Empty = the
+	/// first DirectionalLight3D in the level.
+	[Export] public NodePath SunPath = "";
+	/// WorldEnvironment whose sky colours light rays that escape the level. Empty = the first one in the
+	/// scene.
+	[Export] public NodePath WorldEnvironmentPath = "";
+	/// Omni/spot lights feed GI unless their light_bake_mode is Disabled.
+	[Export] public bool IncludeLocalLights = true;
+
+	[ExportGroup("Advanced")]
+	// Everything here can change while the game runs, except "Probe layout" (read when the scene starts).
+	[ExportSubgroup("Probe layout (startup)")]
+	/// Level-0 probes the automatic volume (no RcVolume in the scene) and "Generate GI volumes" aim for;
+	/// probe spacing follows from the volume (never below 0.25 m). Set by Quality.
+	[Export(PropertyHint.Range, "5000,500000,5000,or_greater")] public int AutoProbeBudget = 60000;
+	/// Cascade levels per region.
+	[Export(PropertyHint.Range, "2,6")] public int Cascades = 4;
+	/// Level-0 octahedral direction resolution per side (4 = 16 directions). Each level doubles it. Set by Quality.
+	[Export(PropertyHint.Range, "2,8")] public int DirectionResolution = 4;
+	/// Level-0 ray length, in level-0 spacings of the region (keep >= 1).
+	[Export] public float IntervalFactor = 1f;
+	/// Interval growth per level (4 reaches far with few levels; 2 is closer to the penumbra condition).
+	[Export] public float IntervalScale = 4f;
+	/// Directions per side of each level-0 probe's visibility map (12 = 144 short rays per probe). Set by Quality.
+	[Export(PropertyHint.Range, "4,32")] public int VisibilityResolution = 12;
+	/// Desired free space around a level-0 probe, in spacings (capped at 0.5 m).
+	[Export(PropertyHint.Range, "0,0.5")] public float Clearance = 0.2f;
+	/// How far a level-0 probe may be moved out of geometry, in spacings per axis.
+	[Export(PropertyHint.Range, "0,0.49")] public float MaxRelocation = 0.45f;
+	/// Level-0 probes farther than this x (spacing diagonal) from every surface are disabled.
+	[Export] public float FarFromSurface = 1.25f;
+	/// Exception to FarFromSurface: open-air probes up to this height (m) above the surface straight below them
+	/// stay enabled, so moving objects (characters) have probes around them anywhere they can walk.
+	/// 0 = disable all open-air probes.
+	[Export] public float KeepAboveFloor = 2.5f;
+	[ExportSubgroup("Characters")]
+	/// Skinned meshes are traced as one rigid piece per bone. Bones whose piece is smaller than this (m,
+	/// longest side, at load) are merged into their parent when the parent has geometry of its own in the
+	/// same mesh - fingers into the hand, face bones into the head - so a character needs far fewer
+	/// pieces. 0 = one piece per weighted bone.
+	[Export] public float MinBonePieceSize = 0.3f;
+	/// Also merge every leaf bone (no child bones: finger tips, toes, eyes, lips, twist bones like
+	/// ROT_Forearm) into its parent, whatever its size. Off = leaves only merge when below MinBonePieceSize.
+	/// Careful with rigs whose head or a held prop hangs off a leaf bone: it would then follow the parent.
+	[Export] public bool MergeLeafBones = false;
+	/// Skinned pieces take their bone poses every this many frames (1 = every frame). Everything traced -
+	/// GPU geometry, RC change detection, the debug view - uses the same paced transforms, so an
+	/// animated character wakes the GI a third as often at 3; the indirect shadow lags slightly in fast
+	/// motion.
+	[Export(PropertyHint.Range, "1,15")] public int SkinnedUpdateInterval = 3;
 	/// Capsule radius as a fraction of a bone piece's box (the boxes bound the limb loosely).
 	[Export(PropertyHint.Range, "0.3,1.2,0.05")] public float CharacterOcclusionRadius = 0.75f;
 	/// Hysteresis for probes that only characters (skinned meshes) disturbed. Their rigid pieces cross
@@ -167,7 +207,34 @@ public partial class GiScene : Node
 	/// the whole scene every frame they move. Bigger objects (doors, platforms) keep full reach.
 	[Export(PropertyHint.Range, "0,10,0.1,or_greater")] public float SmallObjectSize = 2.5f;
 	[Export(PropertyHint.Range, "1,40,0.5,or_greater")] public float SmallObjectReach = 12f;
-
+	[ExportSubgroup("Look")]
+	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
+	/// Keep them below half the thinnest wall's thickness.
+	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.25f;
+	[Export(PropertyHint.Range, "0,0.5,0.01")] public float ViewBias = 0.25f;
+	/// Bounce light at ray hits comes from the base (lowest-priority) region containing the hit, so the
+	/// multi-bounce loop is the same everywhere and overlapping fine regions don't come out brighter.
+	/// Off = from the highest-priority region (more detail in bounces, but regions can disagree).
+	[Export] public bool BounceFromBaseRegion = true;
+	[ExportSubgroup("Smoothing")]
+	/// Temporal smoothing of RC's irradiance: each time a probe is updated it keeps this fraction of its
+	/// old value (0 = none; RC is deterministic, so it only smooths sudden changes). Counted per update,
+	/// not per second. With SleepWhenSettled a brick stops updating SettleUpdates + 1 updates after a
+	/// change, leaving Hysteresis^(SettleUpdates + 1) of the old light in place until something wakes it
+	/// again - keep it at about 0.5 or below unless you also raise SettleUpdates or turn sleeping off.
+	[Export(PropertyHint.Range, "0,0.99")] public float Hysteresis = 0f;
+	/// Settled RC bricks sleep: they are re-traced only when something near them changes, and then for
+	/// SettleUpdates bounce generations that spread the change outward, one hop per update. Levels below
+	/// an updated brick are re-merged (no re-trace) within MergeBudget.
+	/// Off = every brick is refreshed on its UpdateIntervals period forever.
+	[Export] public bool SleepWhenSettled = true;
+	/// Bounce generations after a change: a changed brick wakes the bricks that see its probes with one
+	/// generation less, and so on. Higher = multi-bounce light travels further after a change (and
+	/// Hysteresis has more updates to converge in).
+	[Export(PropertyHint.Range, "1,16")] public int SettleUpdates = 4;
+	/// Bounce wake-ups only reach bricks this close (m) to an updated level-0 brick (and within their
+	/// level's ray reach): bounce light from a small change fades quickly with distance.
+	[Export(PropertyHint.Range, "0,32,0.5,or_greater")] public float BounceWakeDistance = 8f;
 	[ExportSubgroup("Moving lights")]
 	/// Lights flagged as moving (group "gi_dynamic", or metadata gi_dynamic = true; e.g. a flashlight) only
 	/// update bricks within this distance (m) of the space they light when they move or turn, instead of
@@ -179,7 +246,6 @@ public partial class GiScene : Node
 	/// popping as the beam sweeps (smoothed probes keep updating until converged, like CharacterHysteresis).
 	/// 0 = no smoothing.
 	[Export(PropertyHint.Range, "0,0.99")] public float DynamicLightHysteresis = 0.8f;
-
 	[ExportSubgroup("Leak prevention")]
 	/// Per-probe visibility test at shading (rejects probes behind walls).
 	[Export] public bool UseVisibility = true;
@@ -200,7 +266,6 @@ public partial class GiScene : Node
 	[Export(PropertyHint.Range, "0,6")] public int MergeParallaxCascades = 2;
 	/// Probe counts as inside geometry when more than this fraction of its level-0 rays start inside a box.
 	[Export(PropertyHint.Range, "0,1,0.01")] public float BackfaceThreshold = 0.25f;
-
 	[ExportSubgroup("Performance")]
 	/// Rays traced per frame. Probes are updated in 4x4x4 bricks picked by priority until this is used up:
 	/// bricks near a change (box, lamp, sun) first, then the most overdue ones.
@@ -226,32 +291,24 @@ public partial class GiScene : Node
 	/// Merge-mask work per frame, in probe directions (links + parallax are cached and recomputed only at
 	/// start and near boxes that moved).
 	[Export(PropertyHint.Range, "16384,2097152,16384,or_greater")] public int MaskRaysPerFrame = 262144;
+	/// GPU space for mesh triangles (all mesh surfaces ever traced, ~112 bytes each with their BVH nodes).
+	/// Fixed when the GI starts; a mesh that doesn't fit is lit but not traced.
+	[Export] public int TriangleCapacity = 262144;
+	[ExportGroup("")] // ends the groups above
 
-	private float _emissionScale = 1f;
-	[ExportGroup("")] // ends the group above
-	/// Multiplier on every traced material's emission, both on screen and as a GI light source.
-	[Export]
-	public float EmissionScale
-	{
-		get => _emissionScale;
-		set
-		{
-			_emissionScale = value;
-			foreach (BoxSource b in _boxes)
-				b.Material?.SetShaderParameter("emission_energy", b.EmissionEnergy * _emissionScale);
-			foreach (MeshSource m in _meshes)
-				m.Material?.SetShaderParameter("emission_energy", m.EmissionEnergy * _emissionScale);
-		}
-	}
+	/// Name of the group that makes a subtree tracked outside LevelPath (e.g. a spawned character).
+	public const string GiGroup = "gi";
+	/// Group (or bool metadata of the same name) that marks a light as moving: flashlights, lamps carried
+	/// or swinging. See DynamicLightReach / DynamicLightHysteresis.
+	public const string DynamicLightGroup = "gi_dynamic";
+	/// Group that keeps a subtree out of the GI (not traced, materials untouched): HUD props, view models.
+	public const string IgnoreGroup = "gi_ignore";
 
-	/// Bounce light takes the colour of the surfaces it reflects off (a red wall tints the light around it).
-	/// Off = every surface reflects as grey of the same brightness, so bounce light keeps the colour of the
-	/// light that hit it. Only the GI changes: surfaces still render in their own colours. Emissive surfaces
-	/// keep their colour. Takes effect immediately (the GI relights).
-	[Export] public bool ColorTransfer = true;
-	/// Like ColorTransfer for characters (skinned meshes) only: off = their skin and clothes don't tint the
-	/// walls and floor around them; they still block and reflect light.
-	[Export] public bool CharacterColorTransfer = true;
+	public enum QualityLevel { Low, Medium, High, Ultra, Custom }
+
+	/// The Radiance Cascades manager this node drives (created at start unless the scene has one).
+	public RcManager Rc { get; private set; }
+
 
 	public struct BoxSource
 	{
@@ -369,14 +426,21 @@ public partial class GiScene : Node
 	{
 		if (Engine.IsEditorHint())
 			return; // [Tool] only for the inspector tooltips
-		Sun = GetNodeOrNull<DirectionalLight3D>(SunPath);
-		Environment = GetNodeOrNull<WorldEnvironment>(WorldEnvironmentPath)?.Environment;
+		// Empty paths: the level is this node's parent, the sun and environment the first ones found.
+		_level = LevelPath.IsEmpty ? GetParent() : GetNodeOrNull(LevelPath);
+		Sun = !SunPath.IsEmpty ? GetNodeOrNull<DirectionalLight3D>(SunPath)
+			: FindFirst<DirectionalLight3D>(_level) ?? FindFirst<DirectionalLight3D>(GetTree().CurrentScene);
+		WorldEnvironment env = !WorldEnvironmentPath.IsEmpty ? GetNodeOrNull<WorldEnvironment>(WorldEnvironmentPath)
+			: FindFirst<WorldEnvironment>(GetTree().CurrentScene);
+		Environment = env?.Environment ?? GetViewport()?.World3D?.Environment;
+		if (_level == null)
+			GD.PushWarning($"GI: level node '{LevelPath}' not found; only nodes in the \"{GiGroup}\" group are traced.");
 		long collectStart = System.Diagnostics.Stopwatch.GetTimestamp();
-		_level = GetNodeOrNull(LevelPath);
 		_initialCollect = true;
 		if (_level != null)
 			foreach (Node n in _level.FindChildren("*", "MeshInstance3D", true, false))
-				Register(n as MeshInstance3D);
+				if (ShouldTrack((MeshInstance3D)n))
+					Register(n as MeshInstance3D);
 		foreach (Node root in GetTree().GetNodesInGroup(GiGroup))
 		{
 			if (root is MeshInstance3D rootMesh)
@@ -399,6 +463,228 @@ public partial class GiScene : Node
 			GD.Print($"GI: skinned meshes: {_skinnedBones} bone pieces before merging -> {_skinnedPieces} traced " +
 				$"(MinBonePieceSize {MinBonePieceSize} m, MergeLeafBones {MergeLeafBones})");
 		GD.Print($"GI: scene collected in {collectMs:0} ms (mesh BVHs {_blasMs:0} ms, texture averages {_textureMs:0} ms)");
+		AttachRc();
+	}
+
+	/// Starts Radiance Cascades: an RcManager already in the scene (older scenes) or a new one under this
+	/// node. Started from here, so the order of nodes in the tree doesn't matter.
+	private void AttachRc()
+	{
+		foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
+			if (n is RcManager existing)
+			{
+				Rc = existing;
+				existing.Attach(this);
+				return;
+			}
+		Rc = new RcManager { Name = "RC" };
+		Rc.Attach(this); // before AddChild: its _Ready starts it
+		AddChild(Rc);
+	}
+
+	/// "Generate GI volumes" (editor): see GenerateVolumesButton.
+	private void GenerateVolumes()
+	{
+#if TOOLS
+		if (!Engine.IsEditorHint())
+			return;
+		Node sceneRoot = EditorInterface.Singleton.GetEditedSceneRoot();
+		Node level = LevelPath.IsEmpty ? GetParent() : GetNodeOrNull(LevelPath);
+		if (level == null || sceneRoot == null)
+		{
+			GD.PushError("GI: no level node to generate volumes for (set LevelPath, or put the GI node next to the level).");
+			return;
+		}
+		List<(string Name, Aabb Box)> bySize = PlanVolumes(level, out float spacing, out float total);
+		if (bySize == null)
+			return;
+
+		Node parent = GetParent() ?? sceneRoot;
+		Node container = parent.GetNodeOrNull("GIVolumes");
+		EditorUndoRedoManager ur = EditorInterface.Singleton.GetEditorUndoRedo();
+		ur.CreateAction("Generate GI volumes");
+		if (container == null)
+		{
+			container = new Node { Name = "GIVolumes" };
+			ur.AddDoMethod(parent, Node.MethodName.AddChild, container, true);
+			ur.AddDoProperty(container, Node.PropertyName.Owner, sceneRoot);
+			ur.AddDoReference(container);
+			ur.AddUndoMethod(parent, Node.MethodName.RemoveChild, container);
+		}
+		else
+		{
+			foreach (Node old in container.GetChildren())
+			{
+				ur.AddDoMethod(container, Node.MethodName.RemoveChild, old);
+				ur.AddUndoMethod(container, Node.MethodName.AddChild, old, true);
+				ur.AddUndoProperty(old, Node.PropertyName.Owner, sceneRoot);
+				ur.AddUndoReference(old);
+			}
+		}
+		for (int i = 0; i < bySize.Count; i++)
+		{
+			var (name, box) = bySize[i];
+			var v = new RcVolume
+			{
+				Name = name,
+				Position = box.GetCenter(),
+				Size = box.Size,
+				ProbeSpacing = spacing,
+				Priority = i + 1,
+			};
+			ur.AddDoMethod(container, Node.MethodName.AddChild, v, true);
+			ur.AddDoProperty(v, Node.PropertyName.Owner, sceneRoot);
+			ur.AddDoReference(v);
+			ur.AddUndoMethod(container, Node.MethodName.RemoveChild, v);
+		}
+		ur.CommitAction();
+		GD.Print($"GI: {bySize.Count} volumes under {parent.Name}/GIVolumes, probe spacing {spacing:0.##} m " +
+			$"(~{total / (spacing * spacing * spacing):0} level-0 probes for AutoProbeBudget {AutoProbeBudget}).");
+#endif
+	}
+
+	/// The volumes "Generate GI volumes" creates: one per room (child of the level with static geometry,
+	/// looking through a lone wrapper node), largest first (priority = index + 1), and their probe spacing.
+	public List<(string Name, Aabb Box)> PlanVolumes(Node level, out float spacing, out float total)
+	{
+		// Rooms = the children of the level that have geometry; a lone wrapper node ("Level") is looked through.
+		Node rooms = level;
+		while (true)
+		{
+			var withGeometry = new List<Node>();
+			foreach (Node c in rooms.GetChildren())
+				if (VolumeBounds(c) != null)
+					withGeometry.Add(c);
+			if (withGeometry.Count == 1 && withGeometry[0] is not MeshInstance3D)
+				rooms = withGeometry[0];
+			else
+				break;
+		}
+		var found = new List<(string Name, Aabb Box)>();
+		foreach (Node c in rooms.GetChildren())
+			if (VolumeBounds(c) is Aabb box)
+				found.Add((c.Name, Snap(box, 0.25f)));
+		// A ground plane or roof slab under / over several rooms isn't a room: leave it to the rooms' volumes.
+		if (found.Count > 2)
+			found = found.FindAll(f => f.Box.Size.Y >= 1.5f
+				|| found.FindAll(o => o.Box != f.Box && o.Box.Intersects(f.Box)).Count < 2);
+		if (found.Count == 0)
+		{
+			GD.PushError("GI: no static geometry found under the level node.");
+			spacing = total = 0f;
+			return null;
+		}
+		if (found.Count > RcManager.MaxRegions || found.Exists(f => f.Box.Size.X * f.Box.Size.Y * f.Box.Size.Z < 0.01f))
+		{
+			// Too many pieces to be rooms (or flat ones): one volume around everything instead.
+			Aabb all = found[0].Box;
+			foreach (var f in found)
+				all = all.Merge(f.Box);
+			found = [("Level", all)];
+		}
+		total = 0f;
+		foreach (var f in found)
+			total += f.Box.Size.X * f.Box.Size.Y * f.Box.Size.Z;
+		spacing = SpacingForBudget(total, AutoProbeBudget);
+		// Smaller rooms (corridors, ducts) win where volumes overlap at doorways.
+		var bySize = new List<(string Name, Aabb Box)>(found);
+		bySize.Sort((a, b) => (b.Box.Size.X * b.Box.Size.Y * b.Box.Size.Z).CompareTo(a.Box.Size.X * a.Box.Size.Y * a.Box.Size.Z));
+		return bySize;
+	}
+
+	/// `box` grown outward to multiples of `step`: small edits to a room then don't shift its whole probe grid.
+	private static Aabb Snap(Aabb box, float step)
+	{
+		Vector3 lo = (box.Position / step).Floor() * step, hi = (box.End / step).Ceil() * step;
+		return new Aabb(lo, hi - lo);
+	}
+
+	/// World bounds of the static meshes in and under `node` (characters - meshes under a Skeleton3D - and
+	/// "gi_ignore" subtrees left out); null if there are none.
+	private Aabb? VolumeBounds(Node node)
+	{
+		if (node == this || node.IsInGroup(IgnoreGroup) || node is Skeleton3D || node.Name == "GIVolumes")
+			return null;
+		Aabb? b = null;
+		if (node is MeshInstance3D mi && mi.Mesh != null)
+			b = mi.GlobalTransform * mi.GetAabb();
+		foreach (Node c in node.GetChildren())
+			if (VolumeBounds(c) is Aabb cb)
+				b = b?.Merge(cb) ?? cb;
+		return b;
+	}
+
+	private static T FindFirst<T>(Node root) where T : Node
+	{
+		if (root == null)
+			return null;
+		if (root is T self)
+			return self;
+		foreach (Node n in root.FindChildren("*", "", true, false))
+			if (n is T t)
+				return t;
+		return null;
+	}
+
+	/// World bounds of the static traced geometry (boxes and rigid meshes; characters left out), as at load.
+	public Aabb StaticBounds()
+	{
+		Snapshot();
+		Aabb? b = null;
+		for (int i = 0; i < _boxes.Count; i++)
+		{
+			if (!_boxes[i].Alive || !IsInstanceValid(_boxes[i].Node))
+				continue;
+			BoxBvh.BoxBounds(_boxXf[i] * new Transform3D(Basis.FromScale(_boxes[i].Size), Vector3.Zero), out Vector3 lo, out Vector3 hi);
+			var box = new Aabb(lo, hi - lo);
+			b = b?.Merge(box) ?? box;
+		}
+		for (int i = 0; i < _meshes.Count; i++)
+		{
+			if (!_meshes[i].Alive || _meshes[i].Skeleton != null || !IsInstanceValid(_meshes[i].Node))
+				continue;
+			Aabb box = MeshBounds(i, MeshTransform(i));
+			b = b?.Merge(box) ?? box;
+		}
+		return b ?? new Aabb(-Vector3.One * 5f, Vector3.One * 10f);
+	}
+
+	/// Probe spacing (m) that puts about `budget` level-0 probes into `volume` m^3 (>= 0.25, 5 cm steps).
+	public static float SpacingForBudget(float volume, int budget)
+	{
+		float s = Mathf.Pow(Mathf.Max(volume, 1f) / Mathf.Max(budget, 1000), 1f / 3f);
+		return Mathf.Max(0.25f, Mathf.Ceil(s / 0.05f - 1e-3f) * 0.05f);
+	}
+
+	private void ApplyQuality(QualityLevel q)
+	{
+		switch (q)
+		{
+			case QualityLevel.Low:
+				SetQuality(250_000, 150_000, [2, 4, 8, 16], false, 4, 8, 20_000);
+				break;
+			case QualityLevel.Medium:
+				SetQuality(500_000, 300_000, [1, 2, 4, 8], true, 4, 10, 35_000);
+				break;
+			case QualityLevel.High:
+				SetQuality(1_000_000, 500_000, [1, 2, 4, 8], true, 4, 12, 60_000);
+				break;
+			case QualityLevel.Ultra:
+				SetQuality(2_000_000, 1_000_000, [1, 1, 2, 4], true, 6, 16, 120_000);
+				break;
+		}
+		NotifyPropertyListChanged(); // the inspector shows the new Advanced values
+	}
+
+	private void SetQuality(int rays, int merges, int[] intervals, bool smoothVisibility, int directions, int visibilityRes, int probes)
+	{
+		RayBudget = rays;
+		MergeBudget = merges;
+		UpdateIntervals = intervals;
+		SmoothVisibility = smoothVisibility;
+		DirectionResolution = directions;
+		VisibilityResolution = visibilityRes;
+		AutoProbeBudget = probes;
 	}
 
 	public override void _ExitTree()
@@ -532,12 +818,16 @@ public partial class GiScene : Node
 
 	private bool ShouldTrack(MeshInstance3D mi)
 	{
-		if (_level != null && _level.IsAncestorOf(mi))
-			return true;
+		if (IsAncestorOf(mi))
+			return false; // our own debug meshes
+		bool inGroup = false;
 		for (Node n = mi; n != null; n = n.GetParent())
-			if (n.IsInGroup(GiGroup))
-				return true;
-		return false;
+		{
+			if (n.IsInGroup(IgnoreGroup))
+				return false;
+			inGroup |= n.IsInGroup(GiGroup);
+		}
+		return inGroup || (_level != null && _level.IsAncestorOf(mi));
 	}
 
 	/// The material a surface really uses, seen through our own conversion (a node that left and came
