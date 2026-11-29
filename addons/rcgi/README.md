@@ -54,7 +54,11 @@ Building the level:
 - Characters (skinned meshes) receive GI; `CharactersAffectGi` decides whether they also block and
   bounce it (off = no flicker around them, capsule contact shadows instead).
 
-Large worlds: set **Load Distance** on RCGIScene (metres). Only volumes that close to the camera are built
+Large worlds: everything below is in RCGIScene's **Large world** group. **Camera Volume** adds a volume that
+follows the camera (size, spacing, step), **Level Volume** a coarse always-loaded one over the whole
+level, and **Terrain Meshes** lists ground meshes to trace as heightfields, all without placing nodes.
+
+Set **Load Distance** on RCGIScene (metres). Only volumes that close to the camera are built
 and use GPU memory. When the camera brings new volumes into range (or leaves old ones behind), the GI
 for the new set is built in the background while the current one keeps lighting, then takes over (a
 fraction of a second for a few rooms). Volumes unload a bit farther out than they load. Mark a coarse

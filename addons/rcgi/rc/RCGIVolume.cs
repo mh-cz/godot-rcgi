@@ -108,8 +108,13 @@ public partial class RCGIVolume : Node3D
 	}
 
 	/// Drawn in the editor right now: volumes shown, or this one selected.
+	/// Made by RCGIScene's Large World settings at start (not saved, not drawn in the editor).
+	public bool Generated;
+
 	public bool EditorDrawn()
 	{
+		if (Generated)
+			return false;
 #if TOOLS
 		return EditorShowVolumes || EditorInterface.Singleton.GetSelection().GetSelectedNodes().Contains(this);
 #else

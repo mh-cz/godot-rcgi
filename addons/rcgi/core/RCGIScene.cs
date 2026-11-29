@@ -123,6 +123,7 @@ public partial class RCGIScene : Node
 	/// occlusion is applied in the material shader, so it moves smoothly with the pose. 0 = none.
 	[Export(PropertyHint.Range, "0,1.5,0.05")] public float CharacterOcclusion = 1f;
 
+	[ExportGroup("Large world")]
 	/// Large worlds: only RCGIVolumes within this distance (m) of the camera are built and kept in GPU
 	/// memory; the others cost nothing, and where a fine volume isn't loaded, a coarser one under it (if
 	/// loaded) lights the area. Volumes marked AlwaysLoaded stay loaded. When the set of nearby volumes
@@ -135,6 +136,27 @@ public partial class RCGIScene : Node
 	/// that didn't change starts faster, and streaming rebuilds of volumes seen before skip placement.
 	/// Entries are keyed by everything they depend on, so edits just miss the cache.
 	[Export] public bool UseDiskCache = true;
+	/// A GI volume that moves with the camera (open areas; see RCGIVolume.FollowCamera): fine detail
+	/// around the camera at a fixed cost, however big the world. Placed RCGIVolumes still win where they
+	/// exist (it has a lower priority). Without placed volumes it is the only one, unless Level Volume is
+	/// on too (or the automatic whole-level volume takes its place when both are off).
+	[Export] public bool CameraVolume;
+	/// Extent (m) of the camera volume, centred on the camera.
+	[Export] public Vector3 CameraVolumeSize = new(48, 16, 48);
+	/// Level-0 probe spacing (m) of the camera volume.
+	[Export(PropertyHint.Range, "0.25,8,0.05,or_greater,suffix:m")] public float CameraVolumeSpacing = 0.75f;
+	/// How far (m) the camera moves before the camera volume re-centres (rebuilt in the background).
+	/// 0 = a quarter of its size.
+	[Export(PropertyHint.Range, "0,64,0.5,or_greater,suffix:m")] public float CameraVolumeStep;
+	/// A coarse volume over the whole level, always loaded and below everything else: GI everywhere,
+	/// also where no finer volume is loaded (beyond Load Distance, outside the camera volume).
+	[Export] public bool LevelVolume;
+	/// Level-0 probe spacing (m) of the level volume.
+	[Export(PropertyHint.Range, "0.5,16,0.25,or_greater,suffix:m")] public float LevelVolumeSpacing = 3f;
+	/// Ground meshes traced as heightfields (same as putting them in the "rcgi_terrain" group): far
+	/// cheaper than their triangles, and below them counts as solid ground. Static, height-map-shaped
+	/// ground only.
+	[Export] public Godot.Collections.Array<NodePath> TerrainMeshes = [];
 
 	[ExportGroup("Scene (found automatically)")]
 	/// Root of the level: every MeshInstance3D below it (boxes and meshes with a StandardMaterial3D /
@@ -539,6 +561,13 @@ public partial class RCGIScene : Node
 		if (_level == null)
 			GD.PushWarning($"GI: level node '{LevelPath}' not found; only nodes in the \"{GiGroup}\" group are traced.");
 		RCGIDiskCache.Init(UseDiskCache);
+		// The editor preview copy resolves paths from the node it copies (its parent).
+		Node pathBase = _isPreview && GetParent() != null ? GetParent() : this;
+		foreach (NodePath path in TerrainMeshes)
+			if (!path.IsEmpty && pathBase.GetNodeOrNull(path) is MeshInstance3D terrain)
+				_terrainNodes.Add(terrain); // not metadata: in the editor preview that would be saved
+			else if (!path.IsEmpty)
+				GD.PushWarning($"GI: terrain mesh '{path}' not found.");
 		long collectStart = System.Diagnostics.Stopwatch.GetTimestamp();
 		_initialCollect = true;
 		if (_level != null)
@@ -569,7 +598,40 @@ public partial class RCGIScene : Node
 			GD.Print($"GI: skinned meshes: {_skinnedBones} bone pieces before merging -> {_skinnedPieces} traced " +
 				$"(MinBonePieceSize {MinBonePieceSize} m, MergeLeafBones {MergeLeafBones})");
 		GD.Print($"GI: scene collected in {collectMs:0} ms (mesh BVHs {_blasMs:0} ms, texture averages {_textureMs:0} ms)");
+		AddLargeWorldVolumes();
 		AttachRc();
+	}
+
+	/// Camera Volume / Level Volume: generated RCGIVolumes, children of this node without an owner
+	/// (never saved).
+	private void AddLargeWorldVolumes()
+	{
+		if (CameraVolume)
+			AddChild(new RCGIVolume
+			{
+				Name = "CameraVolume",
+				Generated = true,
+				Size = CameraVolumeSize,
+				ProbeSpacing = CameraVolumeSpacing,
+				FollowCamera = true,
+				FollowStep = CameraVolumeStep,
+				Priority = -100,
+			});
+		if (LevelVolume)
+		{
+			Aabb bounds = StaticBounds().Grow(LevelVolumeSpacing);
+			var level = new RCGIVolume
+			{
+				Name = "LevelVolume",
+				Generated = true,
+				Size = bounds.Size,
+				ProbeSpacing = LevelVolumeSpacing,
+				AlwaysLoaded = true,
+				Priority = -200,
+			};
+			AddChild(level);
+			level.GlobalPosition = bounds.GetCenter();
+		}
 	}
 
 	/// Starts Radiance Cascades: an RCGIManager already in the scene (older scenes) or a new one under this
@@ -953,6 +1015,7 @@ public partial class RCGIScene : Node
 	}
 
 	private readonly List<TerrainSource> _terrains = [];
+	private readonly HashSet<Node> _terrainNodes = []; // TerrainMeshes
 	// Read by probe placement, possibly on a worker thread: replaced, never changed in place.
 	private TerrainSource[] _terrainSnapshot = [];
 	private byte[] _terrainInfo = new byte[RCGITerrain.InfoStride], _terrainHeights = new byte[16];
@@ -1345,7 +1408,9 @@ public partial class RCGIScene : Node
 		sb.Append(Cascades).Append(DirectionResolution).Append(IntervalFactor).Append(IntervalScale)
 			.Append(VisibilityResolution).Append(Clearance).Append(MaxRelocation).Append(FarFromSurface)
 			.Append(KeepAboveFloor).Append(EmissiveClearance).Append(AutoProbeBudget).Append(TriangleCapacity)
-			.Append(MinBonePieceSize).Append(MergeLeafBones).Append(LevelPath).Append(SunPath).Append(WorldEnvironmentPath);
+			.Append(MinBonePieceSize).Append(MergeLeafBones).Append(LevelPath).Append(SunPath).Append(WorldEnvironmentPath)
+			.Append(CameraVolume).Append(CameraVolumeSize).Append(CameraVolumeSpacing).Append(CameraVolumeStep)
+			.Append(LevelVolume).Append(LevelVolumeSpacing).Append(string.Join(",", TerrainMeshes));
 		foreach (Node n in root.FindChildren("*", "", true, false))
 			if (n is RCGIVolume v && v.IsVisibleInTree())
 				sb.Append('|').Append(v.GlobalPosition).Append(v.Size).Append(v.ProbeSpacing).Append(v.Priority).Append(v.BlendDistance);
@@ -1590,7 +1655,7 @@ public partial class RCGIScene : Node
 			return;
 		}
 
-		if (mi.IsInGroup(TerrainGroup) || (mi.HasMeta(TerrainGroup) && mi.GetMeta(TerrainGroup).AsBool()))
+		if (_terrainNodes.Contains(mi) || mi.IsInGroup(TerrainGroup) || (mi.HasMeta(TerrainGroup) && mi.GetMeta(TerrainGroup).AsBool()))
 		{
 			RegisterTerrain(mi, whole);
 			return;

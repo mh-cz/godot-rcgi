@@ -433,7 +433,7 @@ public partial class RCGIManager : Node
 	private void CollectRegions()
 	{
 		var nodes = new List<RCGIVolume>();
-		foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
+		foreach (Node n in GetTree().GetNodesInGroup(RCGIVolume.Group))
 			if (n is RCGIVolume v && v.IsVisibleInTree() && (Layout == null || Layout.ContainsKey(v)))
 				nodes.Add(v);
 		// Highest priority first; ties: denser region first. Shaders walk regions in this order.
