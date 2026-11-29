@@ -1,5 +1,6 @@
 // Pass 3 (per region, listed level-0 probes only): turn each probe's merged radiance into an octahedral irradiance tile (cosine-
-// weighted average over its directions, = irradiance / PI as Godot's ambient expects).
+// weighted average over its directions, each weighted by its texel's solid angle, = irradiance / PI as
+// Godot's ambient expects).
 // Alpha = probe valid (active, and not inside geometry that moved onto it).
 
 // IRR_PROBES probes per workgroup (RCGIManager.IrrProbesPerGroup), one thread per output texel: with
@@ -31,7 +32,7 @@ layout(set = 0, binding = 10, std430) restrict readonly buffer RaysMerged {
 layout(set = 0, binding = 3, rgba16f) uniform restrict image2D irradiance_atlas;
 
 shared vec3 s_radiance[IRR_PROBES * IRR_DIRS];
-shared vec3 s_dir[IRR_DIRS];
+shared vec4 s_dir[IRR_DIRS]; // xyz direction, w solid angle
 shared uint s_inside[IRR_PROBES];
 
 void main() {
@@ -49,7 +50,7 @@ void main() {
 	ivec2 tex = ivec2(texel % res, texel / res);
 	vec3 n = dir_from_texel(tex, res);
 	if (slot == 0) {
-		s_dir[texel] = n;
+		s_dir[texel] = vec4(n, texel_solid_angle(tex, res));
 	}
 	if (texel == 0) {
 		s_inside[slot] = 0u;
@@ -72,8 +73,10 @@ void main() {
 
 	vec3 acc = vec3(0.0);
 	float wsum = 0.0;
+	// Cosine-weighted average over the sphere: each direction counts with its texel's solid angle (an
+	// unweighted sum made the result depend on the direction resolution, by up to 25%).
 	for (int i = 0; i < IRR_DIRS; i++) {
-		float w = max(dot(n, s_dir[i]), 0.0);
+		float w = max(dot(n, s_dir[i].xyz), 0.0) * s_dir[i].w;
 		acc += s_radiance[slot * IRR_DIRS + i] * w;
 		wsum += w;
 	}

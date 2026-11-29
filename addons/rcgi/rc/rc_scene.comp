@@ -12,6 +12,95 @@ layout(set = 0, binding = 8, std430) restrict readonly buffer Lights {
 	Light lights[];
 };
 
+// Glowing boxes (RCGIScene.EmitterData): centre + box id, the three full-length world axes, emission.
+// A glowing box that covers less than a couple of a ray's direction texels can't be found reliably by
+// the rays: depending on how the direction grid lines up, thin light strips were hit by a few rays or
+// by none, so the light they gave changed with the direction resolution and probe spacing (by 3x).
+// Those are added to the rays analytically instead (splat_emitters), with their exact solid angle, and
+// ignored when a ray hits them (emitter_resolved), so each emitter counts once whatever the grid.
+struct Emitter {
+	vec4 center_id;
+	vec4 a0;
+	vec4 a1;
+	vec4 a2;
+	vec4 emission;
+};
+
+layout(set = 0, binding = 27, std430) restrict readonly buffer Emitters {
+	Emitter emitters[];
+};
+
+// Emitters smaller than this many direction texels of a ray are splatted; larger ones are found by rays.
+#define EMITTER_SPLAT_TEXELS 8.0
+
+// Solid angle of direction texel t at direction resolution res (rc_common texel_solid_angle).
+float texel_omega(ivec2 t, int res) {
+	return 4.0 / float(res * res) * texel_solid_angle(t, res);
+}
+
+float box_projected_area(vec3 e, vec3 a0, vec3 a1, vec3 a2) {
+	return abs(dot(e, cross(a1, a2))) + abs(dot(e, cross(a2, a0))) + abs(dot(e, cross(a0, a1)));
+}
+
+// Light of the small emitters in this ray's direction texel (tex at resolution res) whose centre lies
+// in the ray's interval [t0, t1), each spread over the 4 texels around its direction with bilinear
+// weights (sum 1) and scaled by its solid angle over the texel's: over all directions it adds exactly
+// emission x solid angle. One shadow ray per emitter that touches this texel.
+vec3 splat_emitters(vec3 o, ivec2 tex, int res, float t0, float t1) {
+	vec3 sum = vec3(0.0);
+	float omega_t = texel_omega(tex, res);
+	for (int k = 0; k < emitter_count(); k++) {
+		Emitter em = emitters[k];
+		vec3 to = em.center_id.xyz - o;
+		float dist = length(to);
+		if (dist < max(t0, 1e-3) || dist >= t1) {
+			continue;
+		}
+		vec3 e = to / dist;
+		float omega = min(box_projected_area(e, em.a0.xyz, em.a1.xyz, em.a2.xyz) / (dist * dist), 2.0 * PI);
+		if (omega >= omega_t * EMITTER_SPLAT_TEXELS) {
+			continue; // big enough: the rays find it
+		}
+		vec2 q = (oct_encode(e) * 0.5 + 0.5) * float(res) - 0.5;
+		vec2 w2 = max(vec2(1.0) - abs(q - vec2(tex)), vec2(0.0));
+		float w = w2.x * w2.y;
+		if (w <= 0.0) {
+			continue;
+		}
+		float tn, tf;
+		if (!intersect_box(int(em.center_id.w), o, e, tn, tf)) {
+			tn = dist;
+		}
+		float start = max(t0, 0.0);
+		if (tn - start > 1e-3 && occluded(o + e * start, e, tn - start - 1e-3)) {
+			continue;
+		}
+		sum += em.emission.rgb * (omega * w / omega_t);
+	}
+	return sum;
+}
+
+// True when a ray of direction texel tex (resolution res) from o hitting box `hit` should not take
+// its emission: the box is small enough to be splatted for this ray.
+bool emitter_splatted(uint hit, vec3 o, ivec2 tex, int res) {
+	if (is_terrain_id(hit) || (hit & GEO_MESH_BIT) != 0u || emitter_count() == 0) {
+		return false;
+	}
+	vec3 em = hit_emission(hit);
+	if (em.r + em.g + em.b <= 0.0) {
+		return false;
+	}
+	Box b = boxes[hit];
+	mat3 w2l = transpose(mat3(b.rows[0].xyz, b.rows[1].xyz, b.rows[2].xyz));
+	mat3 l2w = inverse(w2l);
+	vec3 center = l2w * -vec3(b.rows[0].w, b.rows[1].w, b.rows[2].w);
+	vec3 to = center - o;
+	float dist = max(length(to), 1e-3);
+	vec3 e = to / dist;
+	float omega = min(box_projected_area(e, l2w[0], l2w[1], l2w[2]) / (dist * dist), 2.0 * PI);
+	return omega < texel_omega(tex, res) * EMITTER_SPLAT_TEXELS;
+}
+
 // Sampled with hardware bilinear filtering (RCGIManager: linear, clamped): one fetch instead of four.
 layout(set = 0, binding = 3) uniform sampler2D irradiance_atlas;
 // Nearest-filtered sampler (RCGIManager): read with textureGather, see load_visibility_factor.

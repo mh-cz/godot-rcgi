@@ -1219,7 +1219,8 @@ public partial class RCGIScene : Node
 				SetQuality(1_000_000, 500_000, [1, 2, 4, 8], true, 4, 12, 60_000);
 				break;
 			case QualityLevel.Ultra:
-				SetQuality(2_000_000, 1_000_000, [1, 1, 2, 4], true, 6, 16, 120_000);
+				// 6 directions per side make every ray and merge 2.25x the work of 4: budgets scaled to match.
+				SetQuality(2_500_000, 2_500_000, [1, 1, 2, 4], true, 6, 16, 120_000);
 				break;
 		}
 		NotifyPropertyListChanged(); // the inspector shows the new Advanced values
@@ -2376,6 +2377,35 @@ public partial class RCGIScene : Node
 	// Change stamps: primitive i (box i, mesh m at box count + m) last changed (added, removed, moved,
 	// shown / hidden, recoloured) at refresh _primStamp[i]. The GI managers only look at primitives
 	// stamped after their last look, so their per-frame cost follows what changes, not the world size.
+	private byte[] _emitterData = new byte[EmitterStride];
+	private int _emitterCount;
+	public const int EmitterStride = 80; // rc_scene.comp Emitter
+	/// Glowing boxes for rc_scene's splat_emitters (same version as BoxData).
+	public byte[] EmitterData { get { RefreshGeometry(); return _emitterData; } }
+	public int EmitterCount { get { RefreshGeometry(); return _emitterCount; } }
+
+	private byte[] PackEmitters(int boxes, out int count)
+	{
+		var list = new List<int>();
+		for (int i = 0; i < boxes; i++)
+			if (_primAlive[i] && _primEmission[i].R + _primEmission[i].G + _primEmission[i].B > 0f)
+				list.Add(i);
+		count = list.Count;
+		var f = new float[Math.Max(count, 1) * EmitterStride / 4];
+		for (int k = 0; k < count; k++)
+		{
+			int i = list[k];
+			Transform3D xf = _primXf[i]; // unit cube -> world
+			int o = k * EmitterStride / 4;
+			PutVec4(f, o, xf.Origin, i);
+			PutVec4(f, o + 4, xf.Basis.Column0, 0);
+			PutVec4(f, o + 8, xf.Basis.Column1, 0);
+			PutVec4(f, o + 12, xf.Basis.Column2, 0);
+			PutColor(f, o + 16, _primEmission[i], 1);
+		}
+		return ToBytes(f);
+	}
+
 	private long _geometryClock;
 	private long[] _primStamp = [];
 	public long GeometryClock { get { RefreshGeometry(); return _geometryClock; } }
@@ -2765,6 +2795,7 @@ public partial class RCGIScene : Node
 			}
 			_boxData = boxBytes;
 			_instanceData = instBytes;
+			_emitterData = PackEmitters(boxes, out _emitterCount);
 			_geometryVersion++;
 		}
 

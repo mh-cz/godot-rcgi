@@ -24,7 +24,7 @@ layout(set = 0, binding = 0, std140) uniform Params {
 	vec4 misc2; // x region count, y parallax check applies to merges into levels < y,
 	            // z bounce light from the base (lowest-priority) region only,
 	            // w character clearance (fraction of the cascade's spacing; see rcgi_geometry geo_dynamic_min_t)
-	vec4 counts; // x traced primitives (boxes + mesh instances), y terrains
+	vec4 counts; // x traced primitives (boxes + mesh instances), y terrains, z emitters (rc_scene)
 }
 params;
 
@@ -54,6 +54,10 @@ int geometry_count() {
 
 int terrain_count() {
 	return int(params.counts.y + 0.5);
+}
+
+int emitter_count() {
+	return int(params.counts.z + 0.5);
 }
 
 int light_count() {
@@ -238,6 +242,20 @@ vec3 oct_decode(vec2 p) {
 		n.xz = (1.0 - abs(n.zx)) * sign_nz(n.xz);
 	}
 	return normalize(n);
+}
+
+// Solid angle of octahedral texel t, relative to dA (texel area in [-1, 1]^2 map space): for a point v of
+// the octahedron |x| + |y| + |z| = 1 the map is area-preserving onto the octahedron, which projects to
+// the sphere with dOmega = dA / |v|^3 (up to a constant). Texels near the middle of a face cover up to
+// 3^1.5 = 5.2x the solid angle of those at the axes: averages over directions must weight by this.
+float texel_solid_angle(ivec2 t, int res) {
+	vec2 p = (vec2(t) + 0.5) / float(res) * 2.0 - 1.0;
+	vec3 v = vec3(p, 1.0 - abs(p.x) - abs(p.y));
+	if (v.z < 0.0) {
+		v.xy = (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+	}
+	float l = length(v);
+	return 1.0 / (l * l * l);
 }
 
 vec3 dir_from_texel(ivec2 t, int res) {

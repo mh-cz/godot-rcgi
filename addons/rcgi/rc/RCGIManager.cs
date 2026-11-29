@@ -222,6 +222,7 @@ public partial class RCGIManager : Node
 	{
 		public int Entry;
 		public Vector3I Coord; // position in its entry's brick grid
+		public int MergeWait; // frames a flagged re-merge has been waiting for MergeBudget (ScheduleMerges)
 		public int[] Probes;
 		public long Cost; // rays
 		public Aabb Bounds;
@@ -297,8 +298,8 @@ public partial class RCGIManager : Node
 	// Render-thread resources (freed in dependency order in _ExitTree)
 	private RenderingDevice _rd;
 	private Rid _paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer;
-	private Rid _instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer;
-	private const int GeoBuffers = 10;
+	private Rid _instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer, _emitterBuffer;
+	private const int GeoBuffers = 11;
 	private uint[] _geoCaps = new uint[GeoBuffers];
 	private byte[] _sentLights;
 	private int _seenHitIdEpoch;
@@ -1874,6 +1875,8 @@ public partial class RCGIManager : Node
 	/// Top level down (the GPU merges in the same order, so a whole chain resolves in one frame): traced
 	/// bricks are merged anyway; others flagged for a re-merge are added nearest-first within MergeBudget.
 	/// Each merged brick flags the level below and, at level 0, wakes the next bounce generation.
+	private const float MergeAgeing = 0.5f; // metres per frame waited
+
 	private void ScheduleMerges(List<Brick>[] merged)
 	{
 		long budget = Math.Max(MergeBudget, 0), merges = 0;
@@ -1890,6 +1893,7 @@ public partial class RCGIManager : Node
 					{
 						int gen = Math.Max(b.UpdateGen, b.MergeGen);
 						b.MergeGen = 0;
+						b.MergeWait = 0;
 						merged[b.Entry].Add(b);
 						Propagate(b, gen, traced: true);
 						SettleSmoothing(b, traced: true);
@@ -1900,16 +1904,25 @@ public partial class RCGIManager : Node
 					}
 				}
 			}
+			// Nearest first, but a waiting brick moves up MergeAgeing metres per frame waited: bricks near
+			// the camera are flagged again every frame (characters, bounces), and with strict nearest-first
+			// the far ones never got their turn - with many directions (costly merges) whole areas kept the
+			// dark result of merging before their upper levels were traced.
 			foreach (Brick b in due)
-				b.CamDist = DistanceToAabb(_cam, b.Bounds);
+				b.CamDist = DistanceToAabb(_cam, b.Bounds) - b.MergeWait * MergeAgeing;
 			due.Sort((x, y) => x.CamDist.CompareTo(y.CamDist));
+			bool any = false;
 			foreach (Brick b in due)
 			{
-				if (merges + b.Cost > budget)
+				// At least one per level each frame, even a brick costing more than the whole budget.
+				if (any && merges + b.Cost > budget)
 				{
+					b.MergeWait++;
 					waiting++;
 					continue;
 				}
+				any = true;
+				b.MergeWait = 0;
 				merges += b.Cost;
 				int gen = b.MergeGen;
 				b.MergeGen = 0;
@@ -1966,7 +1979,7 @@ public partial class RCGIManager : Node
 		_traceSet = _rd.UniformSetCreate(
         [
             U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 2, _rawBuffer), Sampled(3, _linearSampler, _irrTex),
-			Sampled(4, _nearestSampler, _visTex), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 8, _lightBuffer),
+			Sampled(4, _nearestSampler, _visTex), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 8, _lightBuffer), U(Ssbo, 27, _emitterBuffer),
 			U(Ssbo, 13, _workListBuffer), U(Ssbo, 14, _regionBuffer), U(Ssbo, 17, _hitBuffer), U(Ssbo, 18, _directBuffer), U(Ssbo, 22, _brickRayBuffer),
 		], _traceShader, 0);
 		_mergeSet = _rd.UniformSetCreate(
@@ -2041,6 +2054,7 @@ public partial class RCGIManager : Node
 		Grow(ref _hitPageBuffer, ref _geoCaps[7], 1024);
 		Grow(ref _terrainBuffer, ref _geoCaps[8], RCGITerrain.InfoStride * 4);
 		Grow(ref _terrainHeightBuffer, ref _geoCaps[9], 1024);
+		Grow(ref _emitterBuffer, ref _geoCaps[10], RCGIScene.EmitterStride * 16);
 		// Per-ray caches for the cheap trace modes (hit box + 1, direct light); filled by the start-up full trace.
 		_hitBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
 		_directBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
@@ -2190,7 +2204,7 @@ public partial class RCGIManager : Node
 	}
 
 	private void Dispatch(byte[] paramsData, byte[] boxData, byte[] instanceData, byte[] bvhData, byte[] bvhPrimData,
-		byte[] blasData, byte[] triData, byte[] hitPageData, byte[] terrainData, byte[] terrainHeightData, byte[] lightData, int[] visBatch,
+		byte[] blasData, byte[] triData, byte[] hitPageData, byte[] terrainData, byte[] terrainHeightData, byte[] emitterData, byte[] lightData, int[] visBatch,
 		int[] maskList, int[] maskOffsets, int[] maskCounts, byte[] workList, int workLength, int[] traceOffsets, int[] traceCounts,
 		int[] mergeOffsets, int[] mergeCounts)
 	{
@@ -2219,6 +2233,7 @@ public partial class RCGIManager : Node
 		Upload(ref _hitPageBuffer, 7, hitPageData);
 		Upload(ref _terrainBuffer, 8, terrainData);
 		Upload(ref _terrainHeightBuffer, 9, terrainHeightData);
+		Upload(ref _emitterBuffer, 10, emitterData);
 		if (grown)
 			CreateUniformSets();
 
@@ -2428,7 +2443,7 @@ public partial class RCGIManager : Node
 		else
 			_sentLights = lightData;
 		// Boxes, mesh instances + top-level BVH only when they changed since our last upload.
-		byte[] boxData = [], instanceData = [], hitPageData = [];
+		byte[] boxData = [], instanceData = [], hitPageData = [], emitterData = [];
 		byte[] bvhData = [], bvhPrimData = [];
 		if (_scene.GeometryVersion != _uploadedGeometryVersion)
 		{
@@ -2436,6 +2451,7 @@ public partial class RCGIManager : Node
 			boxData = _scene.BoxData;
 			instanceData = _scene.InstanceData;
 			hitPageData = _scene.HitPageData;
+			emitterData = _scene.EmitterData;
 			bvhData = _scene.BvhNodes;
 			bvhPrimData = _scene.BvhPrims;
 		}
@@ -2465,7 +2481,7 @@ public partial class RCGIManager : Node
 		CpuScheduleMs = Mathf.Lerp(CpuScheduleMs, (float)((tSchedule - tDetect) * toMs), TimingSmoothing);
 		CpuPackMs = Mathf.Lerp(CpuPackMs, (float)((tEnd - tSchedule) * toMs), TimingSmoothing);
 		CpuMs = Mathf.Lerp(CpuMs, cpuMs, TimingSmoothing);
-		RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(paramsData, boxData, instanceData, bvhData, bvhPrimData, blasData, triData, hitPageData, terrainData, terrainHeightData, lightData, visBatch,
+		RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(paramsData, boxData, instanceData, bvhData, bvhPrimData, blasData, triData, hitPageData, terrainData, terrainHeightData, emitterData, lightData, visBatch,
 			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts)));
 	}
 
@@ -2497,6 +2513,7 @@ public partial class RCGIManager : Node
 		f[35] = CharacterClearance;
 		f[36] = _scene.PrimitiveCount;
 		f[37] = _scene.TerrainCount;
+		f[38] = _scene.EmitterCount;
 		return RCGIScene.ToBytes(f);
 	}
 
@@ -2534,7 +2551,7 @@ public partial class RCGIManager : Node
 		_tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline,
 		_traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader,
 		_paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer,
-		_instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer,
+		_instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer, _emitterBuffer,
 		_hitBuffer, _directBuffer,
 		_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer, _brickRayBuffer,
 		_irrTex, _visTex, _linearSampler, _nearestSampler,

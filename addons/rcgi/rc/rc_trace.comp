@@ -80,9 +80,18 @@ void main() {
 	}
 	geo_dynamic_min_t = 0.0; // shadow rays from the hit keep contact shadows
 
+	ivec2 tex = ivec2(d % res, d / res);
 	if (hit == GEO_NONE) {
 		bool top = c_upper(c) < 0;
-		rays_raw[out_index] = pack_ray(top ? sky(dir) : vec3(0.0), RAY_MISS);
+		// Small emitters' light is direct light: cached like it (misses don't use the cache otherwise).
+		vec3 splat;
+		if (mode == MODE_BOUNCE) {
+			splat = ray_rgb(direct_cache[out_index]);
+		} else {
+			splat = splat_emitters(o, tex, res, t0, t1);
+			direct_cache[out_index] = pack_ray(splat, RAY_MISS);
+		}
+		rays_raw[out_index] = pack_ray((top ? sky(dir) : vec3(0.0)) + splat, RAY_MISS);
 		return;
 	}
 	uint state = best < 1e-4 ? RAY_INSIDE : RAY_HIT;
@@ -97,6 +106,12 @@ void main() {
 		direct = ray_rgb(direct_cache[out_index]);
 	} else {
 		direct = direct_light(hit, p, n);
+		if (emitter_splatted(hit, o, tex, res)) {
+			direct -= hit_emission(hit); // its light comes from splat_emitters
+		}
+		// Small emitters in this direction's texel (their own shadow rays decide what blocks them; the
+		// hit may be the emitter itself, whose emission was left out above). Cached with the direct light.
+		direct += splat_emitters(o, tex, res, t0, t1);
 		direct_cache[out_index] = pack_ray(direct, RAY_HIT);
 	}
 	rays_raw[out_index] = pack_ray(direct + bounce_light(hit, p, n, dir), state);
