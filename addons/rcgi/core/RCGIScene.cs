@@ -161,6 +161,10 @@ public partial class RCGIScene : Node
 	[Export(PropertyHint.Range, "0,0.49")] public float MaxRelocation = 0.45f;
 	/// Level-0 probes farther than this x (spacing diagonal) from every surface are disabled.
 	[Export] public float FarFromSurface = 1.25f;
+	/// Free space level-0 probes keep around glowing surfaces (light strips, screens), in spacings (and at
+	/// most 1 m). A probe right next to one sees it as enormously bright and spreads that over its whole
+	/// cell: a blocky halo around the light, which comes and goes with where the probe grid happens to fall.
+	[Export(PropertyHint.Range, "0,0.49")] public float EmissiveClearance = 0.35f;
 	/// Exception to FarFromSurface: open-air probes up to this height (m) above the surface straight below them
 	/// stay enabled, so moving objects (characters) have probes around them anywhere they can walk.
 	/// 0 = disable all open-air probes.
@@ -366,6 +370,45 @@ public partial class RCGIScene : Node
 	private readonly Dictionary<ShaderMaterial, BaseMaterial3D> _sourceOf = [];
 	private readonly Dictionary<string, Variant> _materialParams = [];
 	private readonly List<Obb> _sdfBoxes = [];
+	private readonly List<Obb> _sdfEmissive = [];
+	private readonly List<Aabb> _sdfEmissiveBounds = [];
+	private Dictionary<Vector3I, List<int>> _emissiveGrid;
+	private const float EmissiveGridCell = 1f, EmissiveGridReach = 1f; // m
+
+	/// Distance from p to the nearest glowing box (as placed at load), capped at maxDistance (at most
+	/// EmissiveGridReach). Thread-safe after the first call from the main thread (probe placement).
+	public float EmissiveDistance(Vector3 p, float maxDistance)
+	{
+		_emissiveGrid ??= BuildEmissiveGrid();
+		float best = MathF.Min(maxDistance, EmissiveGridReach);
+		var cell = new Vector3I(Mathf.FloorToInt(p.X / EmissiveGridCell), Mathf.FloorToInt(p.Y / EmissiveGridCell),
+			Mathf.FloorToInt(p.Z / EmissiveGridCell));
+		if (_emissiveGrid.TryGetValue(cell, out List<int> list))
+			foreach (int i in list)
+				best = MathF.Min(best, ObbDistance(_sdfEmissive[i], p));
+		return best;
+	}
+
+	/// Cell -> glowing boxes within EmissiveGridReach of it.
+	private Dictionary<Vector3I, List<int>> BuildEmissiveGrid()
+	{
+		var grid = new Dictionary<Vector3I, List<int>>();
+		for (int i = 0; i < _sdfEmissiveBounds.Count; i++)
+		{
+			Aabb b = _sdfEmissiveBounds[i].Grow(EmissiveGridReach);
+			Vector3I lo = (Vector3I)(b.Position / EmissiveGridCell).Floor(), hi = (Vector3I)(b.End / EmissiveGridCell).Floor();
+			for (int z = lo.Z; z <= hi.Z; z++)
+			for (int y = lo.Y; y <= hi.Y; y++)
+			for (int x = lo.X; x <= hi.X; x++)
+			{
+				var c = new Vector3I(x, y, z);
+				if (!grid.TryGetValue(c, out List<int> l))
+					grid[c] = l = [];
+				l.Add(i);
+			}
+		}
+		return grid;
+	}
 	private readonly List<Light3D> _localLights = [];
 	private readonly List<ShaderMaterial> _levelMaterials = [];
 
@@ -910,12 +953,19 @@ public partial class RCGIScene : Node
 			{
 				// Probe placement's distance field: the boxes present at start.
 				Transform3D t = mi.GlobalTransform;
-				_sdfBoxes.Add(new Obb
+				var obb = new Obb
 				{
 					Center = t.Origin,
 					InvRotation = t.Basis.Orthonormalized().Transposed(),
 					Half = t.Basis.Scale.Abs() * box.Size * 0.5f,
-				});
+				};
+				_sdfBoxes.Add(obb);
+				if (source.EmissionEnergy > 0f && (source.Emission.R + source.Emission.G + source.Emission.B) > 0f)
+				{
+					_sdfEmissive.Add(obb); // glowing: probes keep EmissiveClearance from it
+					RCGIBoxBvh.BoxBounds(t * new Transform3D(Basis.FromScale(box.Size), Vector3.Zero), out Vector3 elo, out Vector3 ehi);
+					_sdfEmissiveBounds.Add(new Aabb(elo, ehi - elo));
+				}
 			}
 			return;
 		}

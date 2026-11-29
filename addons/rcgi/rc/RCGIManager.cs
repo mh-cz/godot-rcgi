@@ -51,6 +51,7 @@ public partial class RCGIManager : Node
 	public float MaxRelocation { get; private set; }
 	public float FarFromSurface { get; private set; }
 	public float KeepAboveFloor { get; private set; }
+	public float EmissiveClearance { get; private set; }
 
 	// Runtime settings live on RCGIScene (Radiance Cascades group); these forward to it.
 	public bool UseVisibility { get => Scene?.UseVisibility ?? true; set { if (Scene != null) Scene.UseVisibility = value; } }
@@ -292,6 +293,7 @@ public partial class RCGIManager : Node
 		MaxRelocation = _scene.MaxRelocation;
 		FarFromSurface = _scene.FarFromSurface;
 		KeepAboveFloor = _scene.KeepAboveFloor;
+		EmissiveClearance = _scene.EmissiveClearance;
 		CollectRegions();
 		if (_regions.Count == 0)
 		{
@@ -456,6 +458,8 @@ public partial class RCGIManager : Node
 			// Distances are only compared with the clearance and farLimit: no need to look farther.
 			float queryRange = Mathf.Max(farLimit, clearance) + 0.01f;
 			float step = s * MaxRelocation / 2f;
+			float emClear = Mathf.Min(EmissiveClearance * s, 1f);
+			_scene.EmissiveDistance(Vector3.Zero, 0f); // builds its lookup grid here, before the parallel loop
 
 			Parallel.For(0, e0.ProbeCount, i =>
 			{
@@ -463,11 +467,15 @@ public partial class RCGIManager : Node
 				Vector3 basePos = e0.Origin + p * s;
 				Vector3 offset = Vector3.Zero;
 				float d = _scene.SceneDistance(basePos, queryRange);
+				// Clear = far enough from every surface, and farther still from glowing ones (EmissiveClearance).
+				// Score: how clear the worse of the two is, relative to what's wanted (>= 1 = clear).
+				float Score(Vector3 at, float dist) => emClear <= 0f ? dist / MathF.Max(clearance, 1e-4f)
+					: MathF.Min(dist / MathF.Max(clearance, 1e-4f), _scene.EmissiveDistance(at, emClear) / emClear);
 
-				if (d < clearance)
+				if (Score(basePos, d) < 1f)
 				{
-					// Closest candidate (5x5x5 within MaxRelocation) with enough clearance, else the freest one.
-					float bestLenSq = float.MaxValue, fallbackD = d;
+					// Closest candidate (5x5x5 within MaxRelocation) that is clear, else the clearest one.
+					float bestLenSq = float.MaxValue, fallbackScore = Score(basePos, d);
 					Vector3 bestOff = Vector3.Zero, fallbackOff = Vector3.Zero;
 					bool found = false;
 					for (int z = -2; z <= 2; z++)
@@ -477,16 +485,16 @@ public partial class RCGIManager : Node
 						if (x == 0 && y == 0 && z == 0)
 							continue;
 						var off = new Vector3(x, y, z) * step;
-						float dd = _scene.SceneDistance(basePos + off, queryRange);
-						if (dd >= clearance && off.LengthSquared() < bestLenSq)
+						float score = Score(basePos + off, _scene.SceneDistance(basePos + off, queryRange));
+						if (score >= 1f && off.LengthSquared() < bestLenSq)
 						{
 							found = true;
 							bestLenSq = off.LengthSquared();
 							bestOff = off;
 						}
-						if (dd > fallbackD)
+						if (score > fallbackScore)
 						{
-							fallbackD = dd;
+							fallbackScore = score;
 							fallbackOff = off;
 						}
 					}
