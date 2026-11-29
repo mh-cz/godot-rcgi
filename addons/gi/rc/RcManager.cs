@@ -811,7 +811,7 @@ public partial class RcManager : Node
 			int m = slot - boxes.Count;
 			int k = isBox ? slot : GiScene.MaxBoxes + m;
 			MeshInstance3D node = isBox ? boxes[slot].Node : meshes[m].Node;
-			bool alive = (isBox ? boxes[slot].Alive : meshes[m].Alive) && IsInstanceValid(node);
+			bool alive = isBox ? boxes[slot].Alive && IsInstanceValid(node) : _scene.MeshTraced(m);
 			if (!alive)
 			{
 				if (_prevAlive[k] && !first)

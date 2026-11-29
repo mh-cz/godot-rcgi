@@ -118,6 +118,30 @@ public partial class GiScene : Node
 	[Export(PropertyHint.Range, "0,32,0.5,or_greater")] public float BounceWakeDistance = 8f;
 
 	[ExportSubgroup("Characters")]
+	/// Characters (skinned meshes) block and bounce light into the probes. Off = they only receive GI:
+	/// the probes never see them, so nothing flickers around them as they move (a probe's few rays
+	/// switch between wall and limb in single steps) and animating them costs no GI updates; their
+	/// direct shadows still come from the engine's shadow maps. Can be switched at runtime.
+	[Export]
+	public bool CharactersAffectGi
+	{
+		get => _charactersAffectGi;
+		set
+		{
+			if (_charactersAffectGi == value)
+				return;
+			_charactersAffectGi = value;
+			_structureChanged = true; // the traced set changes
+			_snapFrame = ulong.MaxValue;
+		}
+	}
+	private bool _charactersAffectGi = true;
+	/// With CharactersAffectGi off: how strongly characters darken the GI on nearby surfaces (feet on the
+	/// floor, a shoulder against a wall). Each traced bone piece acts as a capsule whose analytic
+	/// occlusion is applied in the material shader, so it moves smoothly with the pose. 0 = none.
+	[Export(PropertyHint.Range, "0,1.5,0.05")] public float CharacterOcclusion = 1f;
+	/// Capsule radius as a fraction of a bone piece's box (the boxes bound the limb loosely).
+	[Export(PropertyHint.Range, "0.3,1.2,0.05")] public float CharacterOcclusionRadius = 0.75f;
 	/// Hysteresis for probes that only characters (skinned meshes) disturbed. Their rigid pieces cross
 	/// the few rays of nearby probes in steps, which flickers the walls around them; this smooths that
 	/// while doors, lights and settings still update instantly. Smoothed probes keep being re-merged
@@ -415,6 +439,91 @@ public partial class GiScene : Node
 		foreach (MeshInstance3D mi in new List<MeshInstance3D>(_tracked))
 			if (!IsInstanceValid(mi))
 				Unregister(mi);
+		UpdateCapsules();
+	}
+
+	// ---------------------------------------------------------------- character occlusion capsules
+
+	private const int MaxCapsules = 64;
+	private readonly float[] _capsules = new float[MaxCapsules * 8], _capsulesUploaded = new float[MaxCapsules * 8];
+	private ImageTexture _capsuleTexture;
+	private int _capsuleCount = -1;
+	private Vector4 _capsuleBounds;
+	private float _capsuleStrength = -1f;
+
+	/// Capsules for the material's character occlusion (gi_surface: gi_capsules, 2 texels each:
+	/// end a + radius, end b), from the skinned pieces' boxes at their current pose. Only while
+	/// CharactersAffectGi is off (otherwise the probes already see the characters).
+	private void UpdateCapsules()
+	{
+		int n = 0;
+		Vector3 lo = Vector3.Inf, hi = -Vector3.Inf;
+		if (!_charactersAffectGi && CharacterOcclusion > 0f)
+		{
+			int boxes = _boxes.Count;
+			for (int i = 0; i < _meshes.Count && n < MaxCapsules; i++)
+			{
+				MeshSource m = _meshes[i];
+				if (!m.Alive || m.Skeleton == null || !IsInstanceValid(m.Node) || !PrimVisible(boxes + i))
+					continue;
+				Transform3D xf = MeshTransform(i);
+				Vector3 h = (m.Blas.Hi - m.Blas.Lo) * 0.5f;
+				Vector3 c = xf * ((m.Blas.Lo + m.Blas.Hi) * 0.5f);
+				Vector3 ax = xf.Basis.Column0 * h.X, ay = xf.Basis.Column1 * h.Y, az = xf.Basis.Column2 * h.Z;
+				float lx = ax.Length(), ly = ay.Length(), lz = az.Length();
+				Vector3 axis;
+				float len, r;
+				if (lx >= ly && lx >= lz) { axis = ax; len = lx; r = 0.5f * (ly + lz); }
+				else if (ly >= lz) { axis = ay; len = ly; r = 0.5f * (lx + lz); }
+				else { axis = az; len = lz; r = 0.5f * (lx + ly); }
+				r *= CharacterOcclusionRadius;
+				Vector3 dir = len > 1e-5f ? axis / len : Vector3.Up;
+				float half = Mathf.Max(len - r, 0f);
+				Vector3 a = c - dir * half, b = c + dir * half;
+				int o = n * 8;
+				_capsules[o] = a.X; _capsules[o + 1] = a.Y; _capsules[o + 2] = a.Z; _capsules[o + 3] = r;
+				_capsules[o + 4] = b.X; _capsules[o + 5] = b.Y; _capsules[o + 6] = b.Z; _capsules[o + 7] = 0f;
+				Vector3 ext = Vector3.One * (half + r);
+				lo = lo.Min(c - ext);
+				hi = hi.Max(c + ext);
+				n++;
+			}
+		}
+		if (n != _capsuleCount)
+		{
+			_capsuleCount = n;
+			SetMaterialParam("gi_capsule_count", n);
+		}
+		if (n == 0)
+			return;
+		// Shading skips points outside this sphere: the occlusion is negligible beyond ~4 radii.
+		Vector3 centre = (lo + hi) * 0.5f;
+		var bounds = new Vector4(centre.X, centre.Y, centre.Z, (hi - lo).Length() * 0.5f + 1.5f);
+		if (bounds != _capsuleBounds) // per material: only when it changed
+		{
+			_capsuleBounds = bounds;
+			SetMaterialParam("gi_capsule_bounds", bounds);
+		}
+		if (CharacterOcclusion != _capsuleStrength)
+		{
+			_capsuleStrength = CharacterOcclusion;
+			SetMaterialParam("gi_capsule_strength", CharacterOcclusion);
+		}
+		if (_capsuleTexture != null && _capsules.AsSpan(0, n * 8).SequenceEqual(_capsulesUploaded.AsSpan(0, n * 8)))
+			return;
+		Array.Copy(_capsules, _capsulesUploaded, n * 8);
+		var bytes = new byte[MaxCapsules * 8 * 4];
+		Buffer.BlockCopy(_capsules, 0, bytes, 0, bytes.Length);
+		Image img = Image.CreateFromData(MaxCapsules * 2, 1, false, Image.Format.Rgbaf, bytes);
+		if (_capsuleTexture == null)
+		{
+			_capsuleTexture = ImageTexture.CreateFromImage(img);
+			SetMaterialParam("gi_capsules", _capsuleTexture);
+		}
+		else
+		{
+			_capsuleTexture.Update(img);
+		}
 	}
 
 	private bool ShouldTrack(MeshInstance3D mi)
@@ -526,6 +635,8 @@ public partial class GiScene : Node
 				continue;
 			ShaderMaterial sm = Convert(src);
 			mi.SetSurfaceOverrideMaterial(surface, sm);
+			if (IsSkinned(mi.Mesh, surface))
+				sm.SetShaderParameter("gi_capsule_receive", false); // characters: no capsule self-occlusion (SSAO's job)
 			if (src.Transparency != BaseMaterial3D.TransparencyEnum.Disabled)
 			{
 				// Hair cards, eyelashes, foliage...: mostly see-through, so tracing them as solid
@@ -1163,6 +1274,13 @@ public partial class GiScene : Node
 		emission = _primEmission[_boxes.Count + i];
 	}
 
+	/// Whether mesh instance i is traced: alive, and not a character while CharactersAffectGi is off.
+	public bool MeshTraced(int i)
+	{
+		MeshSource m = _meshes[i];
+		return m.Alive && IsInstanceValid(m.Node) && (_charactersAffectGi || m.Skeleton == null);
+	}
+
 	/// Box i's node transform this frame (alive boxes only).
 	public Transform3D BoxTransform(int i)
 	{
@@ -1367,7 +1485,7 @@ public partial class GiScene : Node
 			bool isBox = i < boxes;
 			bool alive = isBox
 				? _boxes[i].Alive && IsInstanceValid(_boxes[i].Node)
-				: _meshes[i - boxes].Alive && IsInstanceValid(_meshes[i - boxes].Node);
+				: MeshTraced(i - boxes);
 			Transform3D xf = default;
 			if (alive)
 				xf = isBox ? _boxXf[i] * new Transform3D(Basis.FromScale(_boxes[i].Size), Vector3.Zero) : MeshTransform(i - boxes);
