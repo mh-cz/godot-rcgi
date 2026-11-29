@@ -1773,6 +1773,11 @@ public partial class RCGIManager : Node
 		// Raw traced rays and merged results, one uint each per ray (shared-exponent rgb + state, rc_common).
 		_rawBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
 		_mergedBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
+		// New GPU buffers aren't zeroed: in the editor one often reuses the memory a previous preview just
+		// freed, and before every probe is traced once, merges would read that as radiance (with another
+		// probe layout it's garbage: a scene flooded with light). Zero = no light, a miss.
+		foreach (Rid b in new[] { _hitBuffer, _directBuffer, _rawBuffer, _mergedBuffer })
+			_rd.BufferClear(b, 0, (uint)(TotalRays * 4));
 		// Merge masks start as "all visible" until computed (a few frames at start).
 		_linkBuffer = _rd.StorageBufferCreate((uint)(_linkCount * 4), Filled(_linkCount * 4, 0xFF));
 		// Parallax masks: one byte per ray, packed 4 per uint.
