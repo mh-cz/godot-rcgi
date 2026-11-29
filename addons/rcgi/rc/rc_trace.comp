@@ -54,7 +54,7 @@ void main() {
 	}
 	int probe = work_list[pc.cascade.y + entry];
 	int d = idx % dirs;
-	int out_index = c_ray_offset(c) + probe * dirs + d;
+	int out_index = ray_index(c, probe, d);
 	if (!probe_active(c, probe)) {
 		rays_raw[out_index] = pack_ray(vec3(0.0), RAY_INSIDE); // disabled cascade-0 probe: never used
 		hit_cache[out_index] = GEO_NONE;

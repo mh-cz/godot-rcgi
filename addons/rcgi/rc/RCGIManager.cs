@@ -161,19 +161,21 @@ public partial class RCGIManager : Node
 		public Vector3I Counts;
 		public int DirRes;
 		public float TStart, TEnd;
-		public long RayOffset;
+		public int BrickOffset; // first entry of its bricks in the brick ray table (AllocateRays)
 		public int LinkOffset;
 		public int ProbeCount;
 		public int Level, Region, Upper; // Upper = next coarser entry of the region, -1 at the top
 		public int PdOffset; // first global level-0 probe (level 0 only)
 		public int Dirs => DirRes * DirRes;
-		public long RayCount => (long)ProbeCount * Dirs;
+		public Vector3I BrickCounts => new((Counts.X + BrickSize - 1) / BrickSize, (Counts.Y + BrickSize - 1) / BrickSize,
+			(Counts.Z + BrickSize - 1) / BrickSize);
 		public bool IsTop => Upper < 0;
 	}
 
 	private sealed class Brick
 	{
 		public int Entry;
+		public Vector3I Coord; // position in its entry's brick grid
 		public int[] Probes;
 		public long Cost; // rays
 		public Aabb Bounds;
@@ -250,6 +252,8 @@ public partial class RCGIManager : Node
 	private RenderingDevice _rd;
 	private Rid _paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer;
 	private Rid _instanceBuffer, _blasBuffer, _triBuffer;
+	private Rid _brickRayBuffer;
+	private uint[] _brickTable = [];
 	private Rid _hitBuffer, _directBuffer;
 	private Rid _linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer;
 	private Rid _irrTex, _visTex;
@@ -320,6 +324,7 @@ public partial class RCGIManager : Node
 			if (_probeData[gp * 4 + 3] > 0.5f)
 				EnqueueVisibility(gp);
 
+		_brickOfProbe = null; // a previous start's bricks; the new ones come from BuildBricks
 		_maskQueue = new Queue<int>[_entries.Length];
 		_maskPending = new bool[_entries.Length][];
 		for (int e = 0; e < _entries.Length; e++)
@@ -377,7 +382,6 @@ public partial class RCGIManager : Node
 	private void BuildEntries()
 	{
 		var entries = new List<Entry>();
-		long rayOffset = 0;
 		int linkOffset = 0, pdOffset = 0;
 		float scale = IntervalScale;
 		bool linear = Mathf.IsEqualApprox(scale, 1f);
@@ -405,7 +409,6 @@ public partial class RCGIManager : Node
 					// The top level traces to infinity: a miss there really is sky. (A finite top interval
 					// made small regions treat everything beyond their reach as sky, so they came out brighter.)
 					TEnd = top ? TopRayLength : linear ? interval0 * (l + 1) : interval0 * (Mathf.Pow(scale, l + 1) - 1f) / (scale - 1f),
-					RayOffset = rayOffset,
 					LinkOffset = top ? 0 : linkOffset,
 					ProbeCount = counts.X * counts.Y * counts.Z,
 					Level = l,
@@ -414,7 +417,6 @@ public partial class RCGIManager : Node
 					PdOffset = l == 0 ? pdOffset : 0,
 				};
 				entries.Add(e);
-				rayOffset += e.RayCount;
 				if (!top)
 					linkOffset += e.ProbeCount;
 				if (l == 0)
@@ -422,21 +424,58 @@ public partial class RCGIManager : Node
 			}
 		}
 		_entries = entries.ToArray();
-		TotalRays = rayOffset;
 		_linkCount = Mathf.Max(linkOffset, 1);
 		ProbeCount0 = pdOffset;
 
-		GD.Print($"RC: {_regions.Count} regions, {Cascades} levels each, {TotalRays} rays total ({TotalRays * 17 / (1024 * 1024)} MB)");
+	}
+
+	/// Ray storage, sparse: only bricks that are traced get rays, one slot per grid probe of the brick (a
+	/// probe's rays at the brick's first ray + local slot * dirs). Level-0 bricks need an active probe (BuildBricks), coarser ones a kept
+	/// brick below that merges from them (LinkBricks). Dense storage reserved rays for every grid probe,
+	/// mostly inside walls or in empty air. The brick table maps (entry, brick grid cell) to the brick's first ray.
+	/// Probes in a brick: 4x4x4, fewer at the far edges of the grid (rc_common ray_base).
+	private static int BrickProbeSlots(Entry e, Vector3I coord)
+	{
+		Vector3I d = (e.Counts - coord * BrickSize).Min(new Vector3I(BrickSize, BrickSize, BrickSize));
+		return d.X * d.Y * d.Z;
+	}
+
+	private void AllocateRays()
+	{
+		int tableSize = 0;
+		for (int ei = 0; ei < _entries.Length; ei++)
+		{
+			_entries[ei].BrickOffset = tableSize;
+			Vector3I nb = _entries[ei].BrickCounts;
+			tableSize += nb.X * nb.Y * nb.Z;
+		}
+		_brickTable = new uint[Math.Max(tableSize, 1)];
+		long rays = 0, dense = 0;
+		for (int ei = 0; ei < _entries.Length; ei++)
+		{
+			Entry e = _entries[ei];
+			dense += (long)e.ProbeCount * e.Dirs;
+			Vector3I nb = e.BrickCounts;
+			foreach (Brick b in _bricksByEntry[ei])
+			{
+				_brickTable[e.BrickOffset + b.Coord.X + nb.X * (b.Coord.Y + nb.Y * b.Coord.Z)] = (uint)Math.Min(rays, uint.MaxValue);
+				rays += (long)BrickProbeSlots(e, b.Coord) * e.Dirs;
+			}
+		}
+		TotalRays = Math.Max(rays, 1);
+
+		GD.Print($"RC: {_regions.Count} regions, {Cascades} levels each, {TotalRays} rays ({TotalRays * 17 / (1024 * 1024)} MB; " +
+			$"{dense} if every grid probe had rays)");
 		foreach (RegionInfo region in _regions)
 		{
 			Entry e0 = _entries[region.FirstEntry];
-			Entry top = _entries[region.FirstEntry + Cascades - 1];
 			Entry belowTop = _entries[region.FirstEntry + Cascades - 2];
-			long rays = 0;
+			long regionRays = 0;
 			for (int l = 0; l < Cascades; l++)
-				rays += _entries[region.FirstEntry + l].RayCount;
+				foreach (Brick b in _bricksByEntry[region.FirstEntry + l])
+					regionRays += (long)BrickProbeSlots(_entries[region.FirstEntry + l], b.Coord) * _entries[region.FirstEntry + l].Dirs;
 			GD.Print($"  {region.Node.Name}: level 0 {e0.Counts.X}x{e0.Counts.Y}x{e0.Counts.Z} @ {e0.Spacing:0.##} m, " +
-				$"levels reach {belowTop.TEnd:0} m (top level: unlimited), {rays} rays, priority {region.Node.Priority}");
+				$"levels reach {belowTop.TEnd:0} m (top level: unlimited), {regionRays} rays, priority {region.Node.Priority}");
 		}
 		long rayMb = TotalRays * 4 * 4 / (1024 * 1024); // raw, merged, hit and direct caches
 		if (TotalRays >= 1L << 30)
@@ -610,6 +649,7 @@ public partial class RCGIManager : Node
 				var brick = new Brick
 				{
 					Entry = ei,
+					Coord = new Vector3I(bx / BrickSize, by / BrickSize, bz / BrickSize),
 					Probes = probes.ToArray(),
 					Cost = (long)probes.Count * e.Dirs,
 					Bounds = new Aabb(lo, Vector3.One * (BrickSize * e.Spacing)),
@@ -618,10 +658,26 @@ public partial class RCGIManager : Node
 				};
 				_bricks.Add(brick);
 				_bricksByEntry[ei].Add(brick);
-				_workListCapacity += probes.Count;
 			}
 		}
 		LinkBricks();
+		_workListCapacity = 0;
+		foreach (Brick b in _bricks)
+			_workListCapacity += b.Probes.Length;
+		AllocateRays();
+		// Probes of dropped bricks have no rays: no merge masks for them either.
+		for (int e = 0; e < _entries.Length; e++)
+		{
+			if (_maskQueue[e] == null)
+				continue;
+			var kept = new Queue<int>();
+			foreach (int p in _maskQueue[e])
+				if (_brickOfProbe[e][p] != null)
+					kept.Enqueue(p);
+				else
+					_maskPending[e][p] = false;
+			_maskQueue[e] = kept;
+		}
 		// Every level-0 brick's bounce wake list now, in parallel: built on first use they cost a few ms
 		// on the first frame something changed (a door opening).
 		ulong tw = Time.GetTicksMsec();
@@ -643,6 +699,37 @@ public partial class RCGIManager : Node
 	/// Probe -> brick maps, each brick's lower-level dependents, and the spatial hash for bounce wake-ups.
 	private void LinkBricks()
 	{
+		// A lower probe merges from the upper probes within one upper spacing of it (level-0 probes are
+		// relocated by less than half a level-0 spacing), so growing by the upper spacing is conservative.
+		// Level by level upwards, an upper brick is kept only if a kept brick below merges from it: the
+		// rest (above empty air, inside solid ground) would be traced and stored for nothing.
+		int dropped = 0;
+		for (int ei = 0; ei < _entries.Length; ei++)
+		{
+			Entry e = _entries[ei];
+			if (e.Level == 0)
+				continue;
+			int lower = ei - 1; // a region's levels are consecutive entries
+			var kept = new List<Brick>();
+			foreach (Brick b in _bricksByEntry[ei])
+			{
+				Aabb reach = b.Bounds.Grow(e.Spacing);
+				b.Below = _bricksByEntry[lower].Where(l => l.Bounds.Intersects(reach)).ToArray();
+				if (b.Below.Length > 0)
+					kept.Add(b);
+				else
+					dropped++;
+			}
+			_bricksByEntry[ei] = kept;
+		}
+		if (dropped > 0)
+		{
+			var live = new HashSet<Brick>();
+			foreach (List<Brick> list in _bricksByEntry)
+				live.UnionWith(list);
+			_bricks.RemoveAll(b => !live.Contains(b));
+		}
+
 		_brickOfProbe = new Brick[_entries.Length][];
 		for (int ei = 0; ei < _entries.Length; ei++)
 		{
@@ -650,21 +737,6 @@ public partial class RCGIManager : Node
 			foreach (Brick b in _bricksByEntry[ei])
 				foreach (int p in b.Probes)
 					_brickOfProbe[ei][p] = b;
-		}
-
-		// A lower probe merges from the upper probes within one upper spacing of it (level-0 probes are
-		// relocated by less than half a level-0 spacing), so growing by the upper spacing is conservative.
-		for (int ei = 0; ei < _entries.Length; ei++)
-		{
-			Entry e = _entries[ei];
-			if (e.Level == 0)
-				continue;
-			int lower = ei - 1; // a region's levels are consecutive entries
-			foreach (Brick b in _bricksByEntry[ei])
-			{
-				Aabb reach = b.Bounds.Grow(e.Spacing);
-				b.Below = _bricksByEntry[lower].Where(l => l.Bounds.Intersects(reach)).ToArray();
-			}
 		}
 
 		_brickHash.Clear();
@@ -816,6 +888,8 @@ public partial class RCGIManager : Node
 		Entry entry = _entries[e];
 		if (entry.IsTop)
 			return;
+		if (_brickOfProbe != null && _brickOfProbe[e][probe] == null)
+			return; // its brick was dropped (no rays)
 		if (entry.Level == 0 && _probeData[(entry.PdOffset + probe) * 4 + 3] < 0.5f)
 			return; // disabled level-0 probe: never merged
 		if (_maskPending[e][probe])
@@ -1778,6 +1852,7 @@ public partial class RCGIManager : Node
 		// probe layout it's garbage: a scene flooded with light). Zero = no light, a miss.
 		foreach (Rid b in new[] { _hitBuffer, _directBuffer, _rawBuffer, _mergedBuffer })
 			_rd.BufferClear(b, 0, (uint)(TotalRays * 4));
+		_brickRayBuffer = _rd.StorageBufferCreate((uint)(_brickTable.Length * 4), UintBytes(_brickTable));
 		// Merge masks start as "all visible" until computed (a few frames at start).
 		_linkBuffer = _rd.StorageBufferCreate((uint)(_linkCount * 4), Filled(_linkCount * 4, 0xFF));
 		// Parallax masks: one byte per ray, packed 4 per uint.
@@ -1834,7 +1909,7 @@ public partial class RCGIManager : Node
 		_parallaxSet = _rd.UniformSetCreate(
         [
             U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer),
-			U(Ssbo, 11, _parallaxBuffer), U(Ssbo, 12, _maskListBuffer),
+			U(Ssbo, 11, _parallaxBuffer), U(Ssbo, 12, _maskListBuffer), U(Ssbo, 22, _brickRayBuffer),
 		], _parallaxShader, 0);
 		_visSet = _rd.UniformSetCreate(
         [
@@ -1845,17 +1920,17 @@ public partial class RCGIManager : Node
         [
             U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 2, _rawBuffer), Sampled(3, _linearSampler, _irrTex),
 			Sampled(4, _nearestSampler, _visTex), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 8, _lightBuffer),
-			U(Ssbo, 13, _workListBuffer), U(Ssbo, 14, _regionBuffer), U(Ssbo, 17, _hitBuffer), U(Ssbo, 18, _directBuffer),
+			U(Ssbo, 13, _workListBuffer), U(Ssbo, 14, _regionBuffer), U(Ssbo, 17, _hitBuffer), U(Ssbo, 18, _directBuffer), U(Ssbo, 22, _brickRayBuffer),
 		], _traceShader, 0);
 		_mergeSet = _rd.UniformSetCreate(
         [
             U(Ubo, 0, _paramsBuffer), U(Ssbo, 2, _rawBuffer), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer),
-			U(Ssbo, 7, _linkBuffer), U(Ssbo, 10, _mergedBuffer), U(Ssbo, 11, _parallaxBuffer), U(Ssbo, 13, _workListBuffer),
+			U(Ssbo, 7, _linkBuffer), U(Ssbo, 10, _mergedBuffer), U(Ssbo, 11, _parallaxBuffer), U(Ssbo, 13, _workListBuffer), U(Ssbo, 22, _brickRayBuffer),
 		], _mergeShader, 0);
 		_irrSet = _rd.UniformSetCreate(
         [
             U(Ubo, 0, _paramsBuffer), U(Ssbo, 2, _rawBuffer), U(Img, 3, _irrTex), U(Ssbo, 5, _cascadeBuffer),
-			U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 10, _mergedBuffer), U(Ssbo, 13, _workListBuffer),
+			U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 10, _mergedBuffer), U(Ssbo, 13, _workListBuffer), U(Ssbo, 22, _brickRayBuffer),
 		], _irrShader, 0);
 
 		_irradianceTexture.TextureRdRid = _irrTex;
@@ -1879,7 +1954,7 @@ public partial class RCGIManager : Node
 			RCGIScene.PutVec4(f, o + 4, new Vector3(e.Counts.X, e.Counts.Y, e.Counts.Z), e.DirRes);
 			f[o + 8] = e.TStart;
 			f[o + 9] = e.TEnd;
-			f[o + 10] = ExactInt(e.RayOffset); // as floats they lost precision past 16.7M rays
+			f[o + 10] = ExactInt(e.BrickOffset); // first brick in the brick ray table
 			f[o + 11] = e.ProbeCount;
 			f[o + 12] = ExactInt(e.LinkOffset);
 			f[o + 13] = e.Level;
@@ -1894,6 +1969,8 @@ public partial class RCGIManager : Node
 		var src = new System.Text.StringBuilder("#version 450\n");
 		src.Append($"#define RC_N0 {DirectionResolution}\n");
 		src.Append($"#define RC_VIS {VisibilityResolution}\n");
+		if (name is "rc_trace" or "rc_merge" or "rc_irradiance" or "rc_parallax")
+			src.Append("#define RC_BRICK_RAYS\n");
 		foreach (string part in parts)
 			src.Append(FileAccess.GetFileAsString(part.Contains('/') ? $"{RCGIPaths.Root}/{part}.comp" : $"{RCGIPaths.Rc}/{part}.comp")).Append('\n');
 
@@ -1925,6 +2002,13 @@ public partial class RCGIManager : Node
 		for (int i = 0; i < data.Length; i += texel.Length)
 			Buffer.BlockCopy(texel, 0, data, i, texel.Length);
 		return _rd.TextureCreate(format, new RDTextureView(), [data]);
+	}
+
+	private static byte[] UintBytes(uint[] values)
+	{
+		var bytes = new byte[Math.Max(values.Length, 1) * 4];
+		Buffer.BlockCopy(values, 0, bytes, 0, values.Length * 4);
+		return bytes;
 	}
 
 	private static byte[] Filled(int length, byte value)
@@ -2227,7 +2311,7 @@ public partial class RCGIManager : Node
 		_paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer,
 		_instanceBuffer, _blasBuffer, _triBuffer,
 		_hitBuffer, _directBuffer,
-		_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer,
+		_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer, _brickRayBuffer,
 		_irrTex, _visTex, _linearSampler, _nearestSampler,
 	];
 

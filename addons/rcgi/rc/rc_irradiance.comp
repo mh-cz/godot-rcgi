@@ -56,7 +56,7 @@ void main() {
 	}
 	barrier();
 
-	int base = c_ray_offset(c) + probe * IRR_DIRS;
+	int base = ray_base(c, probe);
 	vec3 radiance = vec3(0.0);
 	if (live) {
 		radiance = ray_rgb(rays_merged[base + texel]);

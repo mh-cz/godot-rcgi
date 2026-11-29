@@ -97,7 +97,7 @@ int c_exact(float f) {
 	return floatBitsToInt(f) & 0x3FFFFFFF;
 }
 
-int c_ray_offset(int c) {
+int c_brick_offset(int c) {
 	return c_exact(cascade_data[c * 4 + 2].z);
 }
 
@@ -265,3 +265,28 @@ ivec2 probe_tile(int gp) {
 ivec2 vis_tile(int gp) {
 	return rc_slot_tile(probe_slot(gp)) * RC_VIS;
 }
+
+#ifdef RC_BRICK_RAYS
+// Sparse ray storage (RCGIManager.AllocateRays): every kept 4x4x4 brick of probes owns (its probes) * dirs rays;
+// this table maps an entry's brick grid cell to its first ray. Dropped bricks are never traced or read.
+layout(set = 0, binding = 22, std430) restrict readonly buffer BrickRays {
+	uint brick_rays[];
+};
+
+int ray_base(int c, int probe) {
+	ivec3 p = c_probe_coords(c, probe);
+	ivec3 n = c_counts(c);
+	ivec3 nb = (n + 3) >> 2;
+	ivec3 b = p >> 2;
+	int bi = b.x + nb.x * (b.y + nb.y * b.z);
+	ivec3 dim = min(ivec3(4), n - b * 4); // edge bricks are smaller (RCGIManager.BrickProbeSlots)
+	ivec3 l = p & 3;
+	int local = l.x + dim.x * (l.y + dim.y * l.z);
+	int dr = c_dir_res(c);
+	return int(brick_rays[c_brick_offset(c) + bi]) + local * dr * dr;
+}
+
+int ray_index(int c, int probe, int d) {
+	return ray_base(c, probe) + d;
+}
+#endif

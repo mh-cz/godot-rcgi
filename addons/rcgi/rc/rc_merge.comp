@@ -48,7 +48,7 @@ void main() {
 	}
 	int probe = work_list[pc.cascade.y + entry] & 0xFFFFFF; // top 8 bits: irradiance hysteresis (level 0)
 	int d = idx % dirs;
-	int out_index = c_ray_offset(c) + probe * dirs + d;
+	int out_index = ray_index(c, probe, d);
 	uint raw = rays_raw[out_index];
 	if (c_upper(c) < 0 || ray_state(raw) != RAY_MISS) {
 		rays_merged[out_index] = raw; // top cascade, or opaque hit
@@ -85,7 +85,7 @@ void main() {
 		}
 		ivec3 off = ivec3(i, i >> 1, i >> 2) & 1;
 		vec3 tri = mix(1.0 - alpha, alpha, vec3(off));
-		int ubase = c_ray_offset(u) + c_probe_index(u, base + off) * ures * ures;
+		int ubase = ray_base(u, c_probe_index(u, base + off));
 		// The 4 child directions; rays that start inside geometry (a coarse probe inside a pillar) carry
 		// no light: left out, and the neighbour counts by its share of usable rays.
 		vec3 acc = vec3(0.0);

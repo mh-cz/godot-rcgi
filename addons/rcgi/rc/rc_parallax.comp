@@ -35,7 +35,7 @@ void main() {
 	}
 	int probe = dirty_list[pc.job.y + entry];
 	int d = idx % dirs;
-	int out_index = c_ray_offset(c) + probe * dirs + d;
+	int out_index = ray_index(c, probe, d);
 	if (!probe_active(c, probe)) {
 		store_mask(out_index, 0u);
 		return;
