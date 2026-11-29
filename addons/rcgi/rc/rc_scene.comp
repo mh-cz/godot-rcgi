@@ -13,11 +13,13 @@ layout(set = 0, binding = 8, std430) restrict readonly buffer Lights {
 };
 
 // Glowing boxes (RCGIScene.EmitterData): centre + box id, the three full-length world axes, emission.
-// A glowing box that covers less than a couple of a ray's direction texels can't be found reliably by
-// the rays: depending on how the direction grid lines up, thin light strips were hit by a few rays or
-// by none, so the light they gave changed with the direction resolution and probe spacing (by 3x).
-// Those are added to the rays analytically instead (splat_emitters), with their exact solid angle, and
-// ignored when a ray hits them (emitter_resolved), so each emitter counts once whatever the grid.
+// Rays find small bright things only by luck: a light strip covering about one direction texel was hit
+// by a few rays or none depending on how the direction grid lined up, so its light changed with the
+// direction resolution and probe spacing (up to 3x). Instead every glowing box is added analytically to
+// the level-0 rays (splat_emitters: its exact solid angle, from each level-0 probe, at any distance, with
+// a shadow ray) and ignored where any ray hits it (emitter_splatted). Level 0 only: adding them per
+// cascade interval from each level's own probe positions left arcs where a strip crossed an interval
+// boundary. Glowing meshes are still found by the rays.
 struct Emitter {
 	vec4 center_id;
 	vec4 a0;
@@ -30,8 +32,10 @@ layout(set = 0, binding = 27, std430) restrict readonly buffer Emitters {
 	Emitter emitters[];
 };
 
-// Emitters smaller than this many direction texels of a ray are splatted; larger ones are found by rays.
-#define EMITTER_SPLAT_TEXELS 8.0
+// Emitters below this solid angle (sr) from a probe are left out (too far to matter; their light still
+// arrives as bounce light off what they lit).
+#define EMITTER_MIN_OMEGA 5e-4
+#define EMITTER_MAX_PIECES 64
 
 // Solid angle of direction texel t at direction resolution res (rc_common texel_solid_angle).
 float texel_omega(ivec2 t, int res) {
@@ -42,63 +46,76 @@ float box_projected_area(vec3 e, vec3 a0, vec3 a1, vec3 a2) {
 	return abs(dot(e, cross(a1, a2))) + abs(dot(e, cross(a2, a0))) + abs(dot(e, cross(a0, a1)));
 }
 
-// Light of the small emitters in this ray's direction texel (tex at resolution res) whose centre lies
-// in the ray's interval [t0, t1), each spread over the 4 texels around its direction with bilinear
-// weights (sum 1) and scaled by its solid angle over the texel's: over all directions it adds exactly
-// emission x solid angle. One shadow ray per emitter that touches this texel.
-vec3 splat_emitters(vec3 o, ivec2 tex, int res, float t0, float t1) {
+// Glowing boxes' light in this level-0 ray's direction texel (tex at resolution res). Each box is cut
+// along its axes into pieces about a texel across as seen from o (a long strip lights along its whole
+// length, not from its centre), each piece spread over the 4 texels around its direction with bilinear
+// weights (sum 1) and scaled by its solid angle over the texel's: summed over all directions a box adds
+// exactly emission x solid angle. One shadow ray per piece that touches this texel.
+vec3 splat_emitters(vec3 o, ivec2 tex, int res) {
 	vec3 sum = vec3(0.0);
 	float omega_t = texel_omega(tex, res);
+	float texel_angle = sqrt(omega_t);
 	for (int k = 0; k < emitter_count(); k++) {
 		Emitter em = emitters[k];
 		vec3 to = em.center_id.xyz - o;
 		float dist = length(to);
-		if (dist < max(t0, 1e-3) || dist >= t1) {
+		if (dist < 1e-3) {
 			continue;
 		}
 		vec3 e = to / dist;
-		float omega = min(box_projected_area(e, em.a0.xyz, em.a1.xyz, em.a2.xyz) / (dist * dist), 2.0 * PI);
-		if (omega >= omega_t * EMITTER_SPLAT_TEXELS) {
-			continue; // big enough: the rays find it
-		}
-		vec2 q = (oct_encode(e) * 0.5 + 0.5) * float(res) - 0.5;
-		vec2 w2 = max(vec2(1.0) - abs(q - vec2(tex)), vec2(0.0));
-		float w = w2.x * w2.y;
-		if (w <= 0.0) {
+		vec3 axes[3] = vec3[3](em.a0.xyz, em.a1.xyz, em.a2.xyz);
+		if (box_projected_area(e, axes[0], axes[1], axes[2]) / (dist * dist) < EMITTER_MIN_OMEGA) {
 			continue;
 		}
-		float tn, tf;
-		if (!intersect_box(int(em.center_id.w), o, e, tn, tf)) {
-			tn = dist;
+		// Pieces per axis: the axis' extent across the view direction, in texels (at most 64 in all).
+		ivec3 n;
+		for (int a = 0; a < 3; a++) {
+			float across = length(axes[a] - dot(axes[a], e) * e) / dist;
+			n[a] = clamp(int(ceil(2.0 * across / texel_angle)), 1, 16);
 		}
-		float start = max(t0, 0.0);
-		if (tn - start > 1e-3 && occluded(o + e * start, e, tn - start - 1e-3)) {
-			continue;
+		while (n.x * n.y * n.z > EMITTER_MAX_PIECES) {
+			n = max(n / 2, ivec3(1));
 		}
-		sum += em.emission.rgb * (omega * w / omega_t);
+		float share = 1.0 / float(n.x * n.y * n.z);
+		int box_id = int(em.center_id.w);
+		for (int z = 0; z < n.z; z++)
+		for (int y = 0; y < n.y; y++)
+		for (int x = 0; x < n.x; x++) {
+			vec3 f = (vec3(x, y, z) + 0.5) / vec3(n) - 0.5;
+			vec3 tc = em.center_id.xyz + axes[0] * f.x + axes[1] * f.y + axes[2] * f.z - o;
+			float dc = length(tc);
+			if (dc < 1e-3) {
+				continue;
+			}
+			vec3 ec = tc / dc;
+			vec2 q = (oct_encode(ec) * 0.5 + 0.5) * float(res) - 0.5;
+			vec2 w2 = max(vec2(1.0) - abs(q - vec2(tex)), vec2(0.0));
+			float w = w2.x * w2.y;
+			if (w <= 0.0) {
+				continue;
+			}
+			// This piece's share of the box as seen along its own direction.
+			float omega_c = min(box_projected_area(ec, axes[0], axes[1], axes[2]) * share / (dc * dc), 2.0 * PI);
+			float tn, tf;
+			if (!intersect_box(box_id, o, ec, tn, tf)) {
+				tn = dc;
+			}
+			if (tn > 1e-3 && occluded(o, ec, tn - 1e-3)) {
+				continue;
+			}
+			sum += em.emission.rgb * (omega_c * w / omega_t);
+		}
 	}
 	return sum;
 }
 
-// True when a ray of direction texel tex (resolution res) from o hitting box `hit` should not take
-// its emission: the box is small enough to be splatted for this ray.
-bool emitter_splatted(uint hit, vec3 o, ivec2 tex, int res) {
+// Glowing boxes' emission is added by splat_emitters (level 0) only: rays hitting one ignore it.
+bool emitter_splatted(uint hit) {
 	if (is_terrain_id(hit) || (hit & GEO_MESH_BIT) != 0u || emitter_count() == 0) {
 		return false;
 	}
 	vec3 em = hit_emission(hit);
-	if (em.r + em.g + em.b <= 0.0) {
-		return false;
-	}
-	Box b = boxes[hit];
-	mat3 w2l = transpose(mat3(b.rows[0].xyz, b.rows[1].xyz, b.rows[2].xyz));
-	mat3 l2w = inverse(w2l);
-	vec3 center = l2w * -vec3(b.rows[0].w, b.rows[1].w, b.rows[2].w);
-	vec3 to = center - o;
-	float dist = max(length(to), 1e-3);
-	vec3 e = to / dist;
-	float omega = min(box_projected_area(e, l2w[0], l2w[1], l2w[2]) / (dist * dist), 2.0 * PI);
-	return omega < texel_omega(tex, res) * EMITTER_SPLAT_TEXELS;
+	return em.r + em.g + em.b > 0.0;
 }
 
 // Sampled with hardware bilinear filtering (RCGIManager: linear, clamped): one fetch instead of four.
