@@ -31,6 +31,7 @@ using RDUniforms = Godot.Collections.Array<Godot.RDUniform>;
 ///     start is behind a wall from this ray's end (parallax). Both are cached masks, computed at start
 ///     (spread over frames) and recomputed only near boxes that moved.
 /// Region layout is fixed after _Ready; box transforms, lights and emission are live.
+[Tool] // runs in the editor for RCGIScene's editor preview; does nothing until RCGIScene attaches it
 public partial class RCGIManager : Node
 {
 	private const int ProbeDataWidth = 1024; // must match RC_PROBE_DATA_WIDTH in rc_sample.gdshaderinc
@@ -1509,7 +1510,7 @@ public partial class RCGIManager : Node
 	/// The list is a pooled byte buffer of `length` ints; Dispatch returns it to ArrayPool<byte>.Shared.
 	private byte[] BuildWorkList(out int length, out int[] traceOffsets, out int[] traceCounts, out int[] mergeOffsets, out int[] mergeCounts)
 	{
-		Vector3 cam = GetViewport()?.GetCamera3D()?.GlobalPosition ?? Vector3.Zero;
+		Vector3 cam = ViewCamera()?.GlobalPosition ?? Vector3.Zero;
 		bool sleep = SleepWhenSettled;
 		List<(float Score, Brick B)> candidates = _candidates;
 		candidates.Clear();
@@ -2188,25 +2189,53 @@ public partial class RCGIManager : Node
 
 	// ---------------------------------------------------------------- teardown
 
+	/// The camera bricks are prioritised around: the game's, or in the editor the main 3D viewport's.
+	private Camera3D ViewCamera()
+	{
+#if TOOLS
+		if (Engine.IsEditorHint())
+			return EditorInterface.Singleton.GetEditorViewport3D(0)?.GetCamera3D();
+#endif
+		return GetViewport()?.GetCamera3D();
+	}
+
+	/// Frees the GPU resources right now (editor: before a C# assembly reload, when no deferred call may
+	/// be left behind). _ExitTree then has nothing left to do.
+	public void ShutdownNow()
+	{
+		_gpuReady = false;
+		_irradianceTexture.TextureRdRid = new Rid();
+		_visibilityTexture.TextureRdRid = new Rid();
+		if (_rd == null)
+			return;
+		foreach (Rid rid in AllRids())
+			if (rid.IsValid)
+				_rd.FreeRid(rid);
+		_rd = null;
+	}
+
+	private Rid[] AllRids() =>
+	[
+		_traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet,
+		_tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline,
+		_traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader,
+		_paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer,
+		_instanceBuffer, _blasBuffer, _triBuffer,
+		_hitBuffer, _directBuffer,
+		_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer,
+		_irrTex, _visTex, _linearSampler, _nearestSampler,
+	];
+
 	public override void _ExitTree()
 	{
 		_gpuReady = false;
 		_irradianceTexture.TextureRdRid = new Rid();
 		_visibilityTexture.TextureRdRid = new Rid();
 		RenderingDevice rd = _rd;
+		_rd = null;
 		if (rd == null)
 			return;
-		Rid[] rids =
-		{
-			_traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet,
-			_tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline,
-			_traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader,
-			_paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer,
-			_instanceBuffer, _blasBuffer, _triBuffer,
-			_hitBuffer, _directBuffer,
-			_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer,
-			_irrTex, _visTex, _linearSampler, _nearestSampler,
-		};
+		Rid[] rids = AllRids();
 		RenderingServer.CallOnRenderThread(Callable.From(() =>
 		{
 			foreach (Rid rid in rids)

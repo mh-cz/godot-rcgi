@@ -32,6 +32,12 @@ Editing volumes in the 3D view (plugin enabled):
 - a selected volume shows tinted faces and six dots: drag a dot to move that face, the opposite face
   stays; hold **Ctrl** to snap the face to 0.25 m. Ctrl+Z undoes.
 
+GI in the editor: the **GI preview** toggle in the 3D toolbar runs the GI in the editor viewport, live -
+move lights, boxes or doors and the light follows; changing volumes or probe-layout settings rebuilds it
+after you stop editing (~0.5 s). Nothing is written into the scene (the GI materials are set on the
+renderer only). While it's on, the editor redraws continuously. It runs in a hidden copy of RCGIScene
+that is stopped before every C# rebuild.
+
 Building the level:
 - Meshes need `StandardMaterial3D` / `ORMMaterial3D`; RCGIScene swaps them for the GI material at start.
   `BoxMesh` instances are traced as exact boxes (cheapest), any other mesh as triangles.

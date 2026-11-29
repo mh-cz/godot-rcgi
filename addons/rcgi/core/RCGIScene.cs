@@ -467,14 +467,14 @@ public partial class RCGIScene : Node
 
 	public override void _Ready()
 	{
-		if (Engine.IsEditorHint())
-			return; // [Tool] only for the inspector tooltips
+		if (Engine.IsEditorHint() && !_isPreview)
+			return; // in the editor the GI runs in a hidden preview copy (see ManagePreview)
 		// Empty paths: the level is this node's parent, the sun and environment the first ones found.
 		_level = LevelPath.IsEmpty ? GetParent() : GetNodeOrNull(LevelPath);
 		Sun = !SunPath.IsEmpty ? GetNodeOrNull<DirectionalLight3D>(SunPath)
-			: FindFirst<DirectionalLight3D>(_level) ?? FindFirst<DirectionalLight3D>(GetTree().CurrentScene);
+			: FindFirst<DirectionalLight3D>(_level) ?? FindFirst<DirectionalLight3D>(SearchRoot);
 		WorldEnvironment env = !WorldEnvironmentPath.IsEmpty ? GetNodeOrNull<WorldEnvironment>(WorldEnvironmentPath)
-			: FindFirst<WorldEnvironment>(GetTree().CurrentScene);
+			: FindFirst<WorldEnvironment>(SearchRoot);
 		Environment = env?.Environment ?? GetViewport()?.World3D?.Environment;
 		if (_level == null)
 			GD.PushWarning($"GI: level node '{LevelPath}' not found; only nodes in the \"{GiGroup}\" group are traced.");
@@ -492,10 +492,12 @@ public partial class RCGIScene : Node
 				Register(n as MeshInstance3D);
 		}
 		_initialCollect = false;
-		GetTree().NodeAdded += OnNodeAdded;
-		GetTree().NodeRemoved += OnNodeRemoved;
+		// By method name, not C# events: in the editor a C# rebuild reloads the assembly, and a delegate
+		// connection into the old one crashes the editor.
+		GetTree().Connect(SceneTree.SignalName.NodeAdded, new Callable(this, MethodName.OnNodeAdded));
+		GetTree().Connect(SceneTree.SignalName.NodeRemoved, new Callable(this, MethodName.OnNodeRemoved));
 		double collectMs = (System.Diagnostics.Stopwatch.GetTimestamp() - collectStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-		foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
+		foreach (Node n in (SearchRoot ?? GetTree().Root).FindChildren("*", "", true, false))
 			if (n is OmniLight3D or SpotLight3D)
 				_localLights.Add((Light3D)n);
 		SetMaterialParam("rcgi_mode", EffectiveMode);
@@ -513,13 +515,14 @@ public partial class RCGIScene : Node
 	/// node. Started from here, so the order of nodes in the tree doesn't matter.
 	private void AttachRc()
 	{
-		foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
-			if (n is RCGIManager existing)
-			{
-				Rc = existing;
-				existing.Attach(this);
-				return;
-			}
+		if (!_isPreview) // the editor preview always runs its own (a saved one belongs to the scene)
+			foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
+				if (n is RCGIManager existing)
+				{
+					Rc = existing;
+					existing.Attach(this);
+					return;
+				}
 		Rc = new RCGIManager { Name = "RCGIManager" };
 		Rc.Attach(this); // before AddChild: its _Ready starts it
 		AddChild(Rc);
@@ -742,14 +745,201 @@ public partial class RCGIScene : Node
 
 	public override void _ExitTree()
 	{
-		if (Engine.IsEditorHint())
-			return; // [Tool] only for the inspector tooltips
-		GetTree().NodeAdded -= OnNodeAdded;
-		GetTree().NodeRemoved -= OnNodeRemoved;
+		if (Engine.IsEditorHint() && !_isPreview)
+		{
+			StopPreview(); // the scene closes, or this node is deleted
+			return;
+		}
+		Callable added = new(this, MethodName.OnNodeAdded), removed = new(this, MethodName.OnNodeRemoved);
+		if (GetTree().IsConnected(SceneTree.SignalName.NodeAdded, added))
+			GetTree().Disconnect(SceneTree.SignalName.NodeAdded, added);
+		if (GetTree().IsConnected(SceneTree.SignalName.NodeRemoved, removed))
+			GetTree().Disconnect(SceneTree.SignalName.NodeRemoved, removed);
+		if (_isPreview)
+			RestoreEditorMaterials();
 	}
 
 	// Nodes entering the tree are registered next frame (once their subtree, skeleton and materials are
 	// in place); leaving nodes are dropped right away.
+	// ---------------------------------------------------------------- editor preview
+
+	/// Where scene-wide searches (lights, sun, environment) look: the edited scene for the editor preview.
+	private Node SearchRoot => _isPreview ? _previewRoot : GetTree().CurrentScene;
+
+	private bool _isPreview; // this node is the hidden editor preview copy
+	private Node _previewRoot; // preview: the edited scene's root
+	private RCGIScene _preview; // editor: the running preview copy of this node
+	private string _previewLayout = "";
+	private ulong _restartAt;
+	private int _reapplyFrame, _syncFrame;
+	private readonly List<(MeshInstance3D Mi, int Surface, ShaderMaterial Sm)> _rsOverrides = [];
+	private static readonly HashSet<RCGIScene> PreviewOwners = [];
+
+	/// Whether the editor preview is on (RCGIPlugin's "GI preview" toggle). Kept on the main loop object, not in a C#
+	/// static, so it survives the assembly reload after a C# build.
+	public static bool EditorPreviewEnabled
+	{
+		get => Engine.GetMainLoop().HasMeta("rcgi_editor_preview") && Engine.GetMainLoop().GetMeta("rcgi_editor_preview").AsBool();
+		set => Engine.GetMainLoop().SetMeta("rcgi_editor_preview", value);
+	}
+
+	/// A GI material on a surface: on the node at runtime; in the editor preview only on the renderer's
+	/// instance, so nothing reaches the saved scene.
+	private void UseGiMaterial(MeshInstance3D mi, int surface, ShaderMaterial sm)
+	{
+		if (!_isPreview)
+		{
+			mi.SetSurfaceOverrideMaterial(surface, sm);
+			return;
+		}
+		RenderingServer.InstanceSetSurfaceOverrideMaterial(mi.GetInstance(), surface, sm.GetRid());
+		_rsOverrides.Add((mi, surface, sm));
+	}
+
+	private void DropWholeOverride(MeshInstance3D mi)
+	{
+		if (!_isPreview)
+			mi.MaterialOverride = null;
+		else
+			RenderingServer.InstanceGeometrySetMaterialOverride(mi.GetInstance(), new Rid());
+	}
+
+	private void ReapplyEditorMaterials()
+	{
+		foreach (var (mi, surface, sm) in _rsOverrides)
+		{
+			if (!IsInstanceValid(mi) || !mi.IsInsideTree())
+				continue;
+			RenderingServer.InstanceSetSurfaceOverrideMaterial(mi.GetInstance(), surface, sm.GetRid());
+			if (mi.MaterialOverride != null)
+				RenderingServer.InstanceGeometrySetMaterialOverride(mi.GetInstance(), new Rid());
+		}
+	}
+
+	/// Editor preview stopping: every mesh gets its own materials back on the renderer.
+	private void RestoreEditorMaterials()
+	{
+		foreach (var (mi, surface, _) in _rsOverrides)
+		{
+			if (!IsInstanceValid(mi) || !mi.IsInsideTree())
+				continue;
+			Material own = mi.GetSurfaceOverrideMaterial(surface);
+			RenderingServer.InstanceSetSurfaceOverrideMaterial(mi.GetInstance(), surface, own?.GetRid() ?? new Rid());
+			RenderingServer.InstanceGeometrySetMaterialOverride(mi.GetInstance(), mi.MaterialOverride?.GetRid() ?? new Rid());
+		}
+		_rsOverrides.Clear();
+	}
+
+	/// Editor, on the RCGIScene in the edited scene: runs, restarts and stops the hidden preview copy.
+	private void ManagePreview()
+	{
+#if TOOLS
+		Node root = EditorInterface.Singleton.GetEditedSceneRoot();
+		bool want = EditorPreviewEnabled && root != null && (root == this || root.IsAncestorOf(this));
+		if (!want)
+		{
+			StopPreview();
+			return;
+		}
+		string layout = LayoutSignature(root);
+		if (_preview == null)
+		{
+			_previewLayout = layout;
+			StartPreview(root);
+			return;
+		}
+		if (layout != _previewLayout)
+		{
+			// Volumes or the probe layout changed: rebuild once the editing settles (dragging a dot changes
+			// it every frame).
+			_previewLayout = layout;
+			_restartAt = Time.GetTicksMsec() + 400;
+		}
+		if (_restartAt != 0 && Time.GetTicksMsec() >= _restartAt)
+		{
+			_restartAt = 0;
+			StopPreview();
+			StartPreview(root);
+			return;
+		}
+		if (++_syncFrame % 10 == 0)
+			CopySettings(this, _preview);
+#endif
+	}
+
+	private void StartPreview(Node root)
+	{
+		var p = new RCGIScene { Name = "RCGIEditorPreview", _isPreview = true, _previewRoot = root };
+		CopySettings(this, p);
+		// Paths resolved against this node, made absolute for the copy (it sits one level lower).
+		Node level = LevelPath.IsEmpty ? GetParent() : GetNodeOrNull(LevelPath);
+		p.LevelPath = (level ?? root).GetPath();
+		p.SunPath = SunPath.IsEmpty ? new NodePath() : GetNodeOrNull(SunPath)?.GetPath() ?? new NodePath();
+		p.WorldEnvironmentPath = WorldEnvironmentPath.IsEmpty ? new NodePath()
+			: GetNodeOrNull(WorldEnvironmentPath)?.GetPath() ?? new NodePath();
+		_preview = p;
+		PreviewOwners.Add(this);
+		AddChild(p, false, InternalMode.Back); // no owner: never saved; internal: not in the scene dock
+	}
+
+	/// Stops this node's preview. `now`: also free its GPU resources right here (before an assembly reload,
+	/// when nothing may be left for later).
+	private void StopPreview(bool now = false)
+	{
+		PreviewOwners.Remove(this);
+		_restartAt = 0;
+		RCGIScene p = _preview;
+		_preview = null;
+		if (p == null || !IsInstanceValid(p))
+			return;
+		if (now)
+			p.Rc?.ShutdownNow();
+		if (p.GetParent() == this)
+			RemoveChild(p); // exits the tree now: materials restored before a new copy applies its own
+		p.Free(); // and gone now: nothing of it left outside the tree
+	}
+
+	/// Before a C# assembly reload (RCGIPlugin): stop every preview and free everything immediately.
+	public static void StopAllPreviews()
+	{
+		foreach (RCGIScene owner in new List<RCGIScene>(PreviewOwners))
+			if (IsInstanceValid(owner))
+				owner.StopPreview(now: true);
+		PreviewOwners.Clear();
+	}
+
+	/// Copies this node's settings (every saved script property but Quality and the scene paths) to the
+	/// preview, only where they differ (several setters do work).
+	private static void CopySettings(RCGIScene from, RCGIScene to)
+	{
+		foreach (Godot.Collections.Dictionary prop in from.GetPropertyList())
+		{
+			var usage = (PropertyUsageFlags)prop["usage"].AsInt32();
+			if ((usage & PropertyUsageFlags.ScriptVariable) == 0 || (usage & PropertyUsageFlags.Storage) == 0)
+				continue;
+			string name = prop["name"].AsString();
+			if (name is "Quality" or "LevelPath" or "SunPath" or "WorldEnvironmentPath")
+				continue;
+			Variant value = from.Get(name);
+			if (to.Get(name).ToString() != value.ToString())
+				to.Set(name, value);
+		}
+	}
+
+	/// What a preview restart depends on: the volumes and the startup-only settings.
+	private string LayoutSignature(Node root)
+	{
+		var sb = new System.Text.StringBuilder();
+		sb.Append(Cascades).Append(DirectionResolution).Append(IntervalFactor).Append(IntervalScale)
+			.Append(VisibilityResolution).Append(Clearance).Append(MaxRelocation).Append(FarFromSurface)
+			.Append(KeepAboveFloor).Append(EmissiveClearance).Append(AutoProbeBudget).Append(TriangleCapacity)
+			.Append(MinBonePieceSize).Append(MergeLeafBones).Append(LevelPath).Append(SunPath).Append(WorldEnvironmentPath);
+		foreach (Node n in root.FindChildren("*", "", true, false))
+			if (n is RCGIVolume v && v.IsVisibleInTree())
+				sb.Append('|').Append(v.GlobalPosition).Append(v.Size).Append(v.ProbeSpacing).Append(v.Priority).Append(v.BlendDistance);
+		return sb.ToString();
+	}
+
 	private void OnNodeAdded(Node node)
 	{
 		if (node is MeshInstance3D mi && !_tracked.Contains(mi))
@@ -769,8 +959,15 @@ public partial class RCGIScene : Node
 	/// drops nodes that were freed without leaving the tree first.
 	public override void _Process(double delta)
 	{
-		if (Engine.IsEditorHint())
-			return; // [Tool] only for the inspector tooltips
+		if (Engine.IsEditorHint() && !_isPreview)
+		{
+			ManagePreview();
+			return;
+		}
+		// The editor re-sends a node's own materials to the renderer whenever it touches the node (e.g.
+		// editing a material): put the GI ones back now and then.
+		if (_isPreview && ++_reapplyFrame % 30 == 0)
+			ReapplyEditorMaterials();
 		if (_pendingAdd.Count > 0)
 		{
 			var pending = new List<MeshInstance3D>(_pendingAdd);
@@ -873,10 +1070,12 @@ public partial class RCGIScene : Node
 	{
 		if (IsAncestorOf(mi))
 			return false; // our own debug meshes
+		if (_isPreview && mi.Owner == null)
+			return false; // editor helpers (volume outlines, gizmos): not part of the edited scene
 		bool inGroup = false;
 		for (Node n = mi; n != null; n = n.GetParent())
 		{
-			if (n.IsInGroup(IgnoreGroup))
+			if (n.IsInGroup(IgnoreGroup) || n is RCGIVolume)
 				return false;
 			inGroup |= n.IsInGroup(GiGroup);
 		}
@@ -935,9 +1134,9 @@ public partial class RCGIScene : Node
 			if (src == null)
 				return;
 			ShaderMaterial sm = Convert(src);
-			mi.SetSurfaceOverrideMaterial(0, sm);
+			UseGiMaterial(mi, 0, sm);
 			if (whole != null)
-				mi.MaterialOverride = null;
+				DropWholeOverride(mi);
 			int slot = _freeBoxes.Count > 0 ? _freeBoxes.Pop() : _boxes.Count < MaxBoxes ? _boxes.Count : -1;
 			if (slot < 0)
 			{
@@ -989,7 +1188,7 @@ public partial class RCGIScene : Node
 			if (src == null)
 				continue;
 			ShaderMaterial sm = Convert(src);
-			mi.SetSurfaceOverrideMaterial(surface, sm);
+			UseGiMaterial(mi, surface, sm);
 			if (IsSkinned(mi.Mesh, surface))
 				sm.SetShaderParameter("rcgi_capsule_receive", false); // characters: no capsule self-occlusion (SSAO's job)
 			if (src.Transparency != BaseMaterial3D.TransparencyEnum.Disabled)
@@ -1035,7 +1234,7 @@ public partial class RCGIScene : Node
 			});
 		}
 		if (whole != null)
-			mi.MaterialOverride = null; // the per-surface GI materials take over
+			DropWholeOverride(mi); // the per-surface GI materials take over
 	}
 
 	private bool AddMeshPiece(MeshSource piece)
