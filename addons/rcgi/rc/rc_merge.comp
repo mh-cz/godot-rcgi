@@ -46,7 +46,7 @@ void main() {
 	if (entry >= pc.cascade.z) {
 		return;
 	}
-	int probe = work_list[pc.cascade.y + entry] & 0xFFFFFF; // top 8 bits: irradiance hysteresis (level 0)
+	int probe = work_list[pc.cascade.y + entry] & 0x7FFFFF; // top 9 bits: irradiance flags (level 0)
 	int d = idx % dirs;
 	int out_index = ray_index(c, probe, d);
 	uint raw = rays_raw[out_index];

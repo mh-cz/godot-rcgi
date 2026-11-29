@@ -45,6 +45,9 @@ public partial class RCGIManager : Node
 	// is copied once at start: buffers and shaders are built for it.
 	public int Cascades { get; private set; }
 	public int DirectionResolution { get; private set; }
+	/// Irradiance atlas tile size (rc_common RC_IRR): at least 8, so surfaces read light from close to
+	/// their own normal even with few probe directions.
+	public int IrradianceResolution => Math.Max(DirectionResolution, 8);
 	public float IntervalFactor { get; private set; }
 	public float IntervalScale { get; private set; }
 	public int VisibilityResolution { get; private set; }
@@ -222,6 +225,7 @@ public partial class RCGIManager : Node
 	{
 		public int Entry;
 		public Vector3I Coord; // position in its entry's brick grid
+		public ulong RelitFrame = ulong.MaxValue; // last frame traced in ModeFull / ModeRelight (emitter light redone)
 		public int MergeWait; // frames a flagged re-merge has been waiting for MergeBudget (ScheduleMerges)
 		public int[] Probes;
 		public long Cost; // rays
@@ -308,7 +312,7 @@ public partial class RCGIManager : Node
 	private uint[] _brickTable = [];
 	private Rid _hitBuffer, _directBuffer;
 	private Rid _linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer;
-	private Rid _irrTex, _visTex;
+	private Rid _irrTex, _visTex, _emitTex;
 	private Rid _linearSampler; // trace pass: hardware bilinear lookups into the irradiance atlas
 	private Rid _nearestSampler; // trace pass: textureGather on the visibility atlas
 	private Rid _traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader;
@@ -563,6 +567,12 @@ public partial class RCGIManager : Node
 			GD.Print($"  {region.Name}: level 0 {e0.Counts.X}x{e0.Counts.Y}x{e0.Counts.Z} @ {e0.Spacing:0.##} m, " +
 				$"levels reach {belowTop.TEnd:0} m (top level: unlimited), {regionRays} rays, priority {region.Priority}");
 		}
+		foreach (Entry e in _entries)
+			if (e.ProbeCount >= 1 << 23) // work-list items keep 23 bits for the probe (rc_irradiance flags)
+			{
+				_layoutOk = false;
+				GD.PushError($"RC: a volume has {e.ProbeCount} probes on one level (max 8M); use a coarser ProbeSpacing. RC is disabled.");
+			}
 		long rayMb = TotalRays * 4 * 4 / (1024 * 1024); // raw, merged, hit and direct caches
 		if (TotalRays >= 1L << 30)
 		{
@@ -716,7 +726,7 @@ public partial class RCGIManager : Node
 
 	private void ComputeAtlasLayout()
 	{
-		int tile = Mathf.Max(VisibilityResolution, DirectionResolution);
+		int tile = Mathf.Max(VisibilityResolution, IrradianceResolution);
 		int n = Mathf.Max(ActiveProbes0, 1);
 		// 2D Morton layout (rc_slot_tile): slots below 2^(2k) fill a 2^k x 2^k square, below 2^(2k-1) its
 		// upper half (x bits are the even ones).
@@ -925,7 +935,7 @@ public partial class RCGIManager : Node
 		_scene.SetMaterialParam("rc_region_count", _regions.Count);
 		_scene.SetMaterialParam("rc_vis_res", VisibilityResolution);
 		_scene.SetMaterialParam("rc_vis_range", VisibilityRange);
-		_scene.SetMaterialParam("rc_tile", DirectionResolution);
+		_scene.SetMaterialParam("rc_tile", IrradianceResolution);
 		_scene.SetMaterialParam("rc_normal_bias", NormalBias);
 		_scene.SetMaterialParam("rc_view_bias", ViewBias);
 		_scene.SetMaterialParam("rc_use_visibility", UseVisibility);
@@ -1786,6 +1796,8 @@ public partial class RCGIManager : Node
 			b.Mode = ModeBounce;
 			b.LastUpdate = _frame;
 			b.TracedFrame = _frame;
+			if (mode != ModeBounce)
+				b.RelitFrame = _frame;
 		}
 		RaysFullPerFrame = modeRays[ModeFull];
 		RaysRelitPerFrame = modeRays[ModeRelight];
@@ -1849,8 +1861,9 @@ public partial class RCGIManager : Node
 			{
 				if (level0)
 				{
-					// Level-0 merge lists feed the irradiance pass: top 8 bits = the update's hysteresis.
-					int q = Math.Clamp(Mathf.RoundToInt(b.H * 255f), 0, 255) << 24;
+					// Level-0 merge lists feed the irradiance pass: top 8 bits = the update's hysteresis, bit 23 =
+					// direct light changed (its emitter light is recomputed, else read from the emitter atlas).
+					int q = Math.Clamp(Mathf.RoundToInt(b.H * 255f), 0, 255) << 24 | (b.RelitFrame == _frame ? 1 << 23 : 0);
 					foreach (int p in b.Probes)
 						dst[pos++] = p | q;
 				}
@@ -1979,7 +1992,7 @@ public partial class RCGIManager : Node
 		_traceSet = _rd.UniformSetCreate(
         [
             U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 2, _rawBuffer), Sampled(3, _linearSampler, _irrTex),
-			Sampled(4, _nearestSampler, _visTex), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 8, _lightBuffer), U(Ssbo, 27, _emitterBuffer),
+			Sampled(4, _nearestSampler, _visTex), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 8, _lightBuffer),
 			U(Ssbo, 13, _workListBuffer), U(Ssbo, 14, _regionBuffer), U(Ssbo, 17, _hitBuffer), U(Ssbo, 18, _directBuffer), U(Ssbo, 22, _brickRayBuffer),
 		], _traceShader, 0);
 		_mergeSet = _rd.UniformSetCreate(
@@ -1991,6 +2004,9 @@ public partial class RCGIManager : Node
         [
             U(Ubo, 0, _paramsBuffer), U(Ssbo, 2, _rawBuffer), U(Img, 3, _irrTex), U(Ssbo, 5, _cascadeBuffer),
 			U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 10, _mergedBuffer), U(Ssbo, 13, _workListBuffer), U(Ssbo, 22, _brickRayBuffer),
+			U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer),
+			U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer),
+			U(Ssbo, 27, _emitterBuffer), U(Img, 28, _emitTex),
 		], _irrShader, 0);
 	}
 
@@ -2019,7 +2035,7 @@ public partial class RCGIManager : Node
 
 		_traceShader = CompileShader("rc_trace", "rc_common", "rc_regions", "core/rcgi_geometry", "rc_scene", "rc_trace");
 		_mergeShader = CompileShader("rc_merge", "rc_common", "rc_merge");
-		_irrShader = CompileShader("rc_irradiance", "rc_common", "rc_irradiance");
+		_irrShader = CompileShader("rc_irradiance", "rc_common", "rc_static_geometry", "core/rcgi_geometry", "rc_emitters", "rc_irradiance");
 		_linksShader = CompileShader("rc_links", "rc_common", "rc_static_geometry", "core/rcgi_geometry", "rc_links");
 		_parallaxShader = CompileShader("rc_parallax", "rc_common", "rc_static_geometry", "core/rcgi_geometry", "rc_parallax");
 		_visShader = CompileShader("rc_visibility", "rc_common", "rc_regions", "rc_static_geometry", "core/rcgi_geometry", "rc_visibility");
@@ -2076,7 +2092,9 @@ public partial class RCGIManager : Node
 		_workListBuffer = _rd.StorageBufferCreate((uint)(Math.Max(_workListCapacity, 1) * 2 * 4)); // trace + merge lists
 		_visListBuffer = _rd.StorageBufferCreate((uint)(Math.Max(VisibilityProbesPerFrame, 1) * 4));
 
-		_irrTex = CreateAtlas(_tilesPerRow * DirectionResolution, _rows * DirectionResolution,
+		_emitTex = CreateAtlas(_tilesPerRow * IrradianceResolution, _rows * IrradianceResolution,
+			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
+		_irrTex = CreateAtlas(_tilesPerRow * IrradianceResolution, _rows * IrradianceResolution,
 			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
 		// Visibility starts as "nothing within range" until each probe's map is traced.
 		_visTex = CreateAtlas(_tilesPerRow * VisibilityResolution, _rows * VisibilityResolution,
@@ -2145,6 +2163,8 @@ public partial class RCGIManager : Node
 		var src = new System.Text.StringBuilder("#version 450\n");
 		src.Append($"#define RC_N0 {DirectionResolution}\n");
 		src.Append($"#define RC_VIS {VisibilityResolution}\n");
+		src.Append($"#define RC_IRR {IrradianceResolution}\n");
+		src.Append($"#define RC_IRR_PROBES {IrrProbesPerGroup}\n");
 		if (name is "rc_trace" or "rc_merge" or "rc_irradiance" or "rc_parallax")
 			src.Append("#define RC_BRICK_RAYS\n");
 		foreach (string part in parts)
@@ -2319,7 +2339,15 @@ public partial class RCGIManager : Node
 	private static long GroupsFor(long items, int perGroup) => (items + perGroup - 1) / perGroup;
 
 	/// Level-0 probes per rc_irradiance workgroup (must match IRR_PROBES in rc_irradiance.comp).
-	private const int IrrProbesPerGroup = 4;
+	// Probes per irradiance workgroup (rc_irradiance RC_IRR_PROBES): threads per probe = max(inputs, outputs).
+	private int IrrProbesPerGroup
+	{
+		get
+		{
+			int t = Math.Max(DirectionResolution * DirectionResolution, IrradianceResolution * IrradianceResolution);
+			return t >= 256 ? 1 : t >= 128 ? 2 : 4;
+		}
+	}
 
 	private long BeginList(Rid pipeline, Rid set)
 	{
@@ -2554,7 +2582,7 @@ public partial class RCGIManager : Node
 		_instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer, _emitterBuffer,
 		_hitBuffer, _directBuffer,
 		_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer, _brickRayBuffer,
-		_irrTex, _visTex, _linearSampler, _nearestSampler,
+		_irrTex, _visTex, _emitTex, _linearSampler, _nearestSampler,
 	];
 
 	public override void _ExitTree()

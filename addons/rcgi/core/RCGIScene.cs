@@ -2384,24 +2384,43 @@ public partial class RCGIScene : Node
 	public byte[] EmitterData { get { RefreshGeometry(); return _emitterData; } }
 	public int EmitterCount { get { RefreshGeometry(); return _emitterCount; } }
 
+	/// Glowing boxes and (non-skinned) mesh instances as boxes for rc_emitters.comp: centre, full-length
+	/// world axes, emission. A mesh is its bounding box, its emission scaled by mesh area / box area so
+	/// the box gives out the mesh's power. Must match rc_scene emitter_splatted.
 	private byte[] PackEmitters(int boxes, out int count)
 	{
 		var list = new List<int>();
-		for (int i = 0; i < boxes; i++)
-			if (_primAlive[i] && _primEmission[i].R + _primEmission[i].G + _primEmission[i].B > 0f)
+		for (int i = 0; i < _primAlive.Length; i++)
+			if (_primAlive[i] && _primEmission[i].R + _primEmission[i].G + _primEmission[i].B > 0f
+				&& (i < boxes || _meshes[i - boxes].Skeleton == null))
 				list.Add(i);
 		count = list.Count;
 		var f = new float[Math.Max(count, 1) * EmitterStride / 4];
 		for (int k = 0; k < count; k++)
 		{
 			int i = list[k];
-			Transform3D xf = _primXf[i]; // unit cube -> world
+			Transform3D xf = _primXf[i];
+			Color emission = _primEmission[i];
+			Vector3 center = xf.Origin, a0 = xf.Basis.Column0, a1 = xf.Basis.Column1, a2 = xf.Basis.Column2;
+			if (i >= boxes)
+			{
+				// Mesh: xf is mesh -> world; its bounding box instead of the unit cube.
+				RCGIMeshBlas blas = _meshes[i - boxes].Blas;
+				Vector3 size = (blas.Hi - blas.Lo).Max(new Vector3(0.01f, 0.01f, 0.01f));
+				center = xf * ((blas.Lo + blas.Hi) * 0.5f);
+				a0 *= size.X;
+				a1 *= size.Y;
+				a2 *= size.Z;
+				float scale2 = Mathf.Pow(Mathf.Abs(xf.Basis.Determinant()), 2f / 3f);
+				float boxArea = 2f * (a0.Cross(a1).Length() + a1.Cross(a2).Length() + a2.Cross(a0).Length());
+				emission *= Mathf.Clamp(blas.Area * scale2 / Mathf.Max(boxArea, 1e-6f), 0f, 1f);
+			}
 			int o = k * EmitterStride / 4;
-			PutVec4(f, o, xf.Origin, i);
-			PutVec4(f, o + 4, xf.Basis.Column0, 0);
-			PutVec4(f, o + 8, xf.Basis.Column1, 0);
-			PutVec4(f, o + 12, xf.Basis.Column2, 0);
-			PutColor(f, o + 16, _primEmission[i], 1);
+			PutVec4(f, o, center, 0);
+			PutVec4(f, o + 4, a0, 0);
+			PutVec4(f, o + 8, a1, 0);
+			PutVec4(f, o + 12, a2, 0);
+			PutColor(f, o + 16, emission, 1);
 		}
 		return ToBytes(f);
 	}

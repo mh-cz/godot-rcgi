@@ -6,9 +6,12 @@
 // IRR_PROBES probes per workgroup (RCGIManager.IrrProbesPerGroup), one thread per output texel: with
 // RC_N0 = 4 a probe alone would make a 16-thread group, leaving most of a GPU wave idle. Each thread
 // loads one ray into shared memory, then sums its probe's rays from there.
-#define IRR_PROBES 4
+// Inputs: the probe's RC_N0^2 level-0 directions; outputs: RC_IRR^2 tile texels (RC_IRR >= RC_N0).
+#define IRR_PROBES RC_IRR_PROBES
 #define IRR_DIRS (RC_N0 * RC_N0)
-layout(local_size_x = IRR_DIRS * IRR_PROBES, local_size_y = 1, local_size_z = 1) in;
+#define IRR_OUT (RC_IRR * RC_IRR)
+#define IRR_T (IRR_OUT > IRR_DIRS ? IRR_OUT : IRR_DIRS) // threads per probe
+layout(local_size_x = IRR_T * IRR_PROBES, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant, std430) uniform Push {
 	ivec4 job; // x = level-0 cascade entry of the region, y/z = work-list offset/count
@@ -30,46 +33,110 @@ layout(set = 0, binding = 10, std430) restrict readonly buffer RaysMerged {
 };
 
 layout(set = 0, binding = 3, rgba16f) uniform restrict image2D irradiance_atlas;
+// Emitter light per tile texel (same layout), recomputed only when the probe's direct light changed.
+layout(set = 0, binding = 28, rgba16f) uniform restrict image2D emitter_atlas;
 
 shared vec3 s_radiance[IRR_PROBES * IRR_DIRS];
 shared vec4 s_dir[IRR_DIRS]; // xyz direction, w solid angle
 shared uint s_inside[IRR_PROBES];
+// Visible emitter pieces per probe (rc_emitters.comp): direction + solid angle, emitter index.
+#define IRR_MAX_PIECES 160
+shared vec4 s_piece[IRR_PROBES * IRR_MAX_PIECES];
+shared int s_piece_em[IRR_PROBES * IRR_MAX_PIECES];
+shared uint s_pieces[IRR_PROBES];
 
 void main() {
 	int local = int(gl_LocalInvocationID.x);
-	int slot = local / IRR_DIRS;
-	int texel = local % IRR_DIRS; // = y * RC_N0 + x, also this thread's ray index within the probe
+	int slot = local / IRR_T;
+	int texel = local % IRR_T; // input: ray index within the probe (< IRR_DIRS); output: tile texel (< IRR_OUT)
 	int entry = int(flat_group()) * IRR_PROBES + slot;
 	int c = pc.job.x;
 	// Merge-list entry: probe index in the low 24 bits, this update's hysteresis x 255 in the top 8
 	// (RCGIManager: the global Hysteresis, or CharacterHysteresis where only characters changed things).
 	int item = entry < pc.job.z ? work_list[pc.job.y + entry] : 0;
-	int probe = item & 0xFFFFFF;
+	int probe = item & 0x7FFFFF;
+	bool relit = ((item >> 23) & 1) != 0; // direct light changed: emitter light redone
 	bool live = entry < pc.job.z && probe_active(c, probe); // disabled probes have no atlas tile
-	const int res = RC_N0;
-	ivec2 tex = ivec2(texel % res, texel / res);
-	vec3 n = dir_from_texel(tex, res);
-	if (slot == 0) {
-		s_dir[texel] = vec4(n, texel_solid_angle(tex, res));
+	bool is_input = texel < IRR_DIRS, is_output = texel < IRR_OUT;
+	ivec2 in_tex = ivec2(texel % RC_N0, texel / RC_N0);
+	if (slot == 0 && is_input) {
+		s_dir[texel] = vec4(dir_from_texel(in_tex, RC_N0), texel_solid_angle(in_tex, RC_N0));
 	}
 	if (texel == 0) {
 		s_inside[slot] = 0u;
+		s_pieces[slot] = 0u;
 	}
 	barrier();
 
-	int base = ray_base(c, probe);
-	vec3 radiance = vec3(0.0);
-	if (live) {
-		radiance = ray_rgb(rays_merged[base + texel]);
-		if (ray_state(rays_raw[base + texel]) == RAY_INSIDE) {
-			atomicAdd(s_inside[slot], 1u); // ray started inside geometry
+	if (is_input) {
+		int base = ray_base(c, probe);
+		vec3 radiance = vec3(0.0);
+		if (live) {
+			radiance = ray_rgb(rays_merged[base + texel]);
+			if (ray_state(rays_raw[base + texel]) == RAY_INSIDE) {
+				atomicAdd(s_inside[slot], 1u); // ray started inside geometry
+			}
+		}
+		s_radiance[slot * IRR_DIRS + texel] = radiance;
+	}
+
+	// Glowing objects, spread over this probe's threads: cut into pieces, one shadow ray each (static
+	// geometry), visible ones listed for the sum below.
+	if (live && relit) {
+		vec3 o = probe_world(c, probe);
+		for (int k = texel; k < emitter_count(); k += IRR_T) {
+			Emitter em = emitters[k];
+			vec3 axes[3] = vec3[3](em.a0.xyz, em.a1.xyz, em.a2.xyz);
+			vec3 to = em.center.xyz - o;
+			float dist = length(to);
+			if (dist < 1e-3) {
+				continue;
+			}
+			vec3 e = to / dist;
+			if (box_projected_area(e, axes[0], axes[1], axes[2]) / (dist * dist) < EMITTER_MIN_OMEGA) {
+				continue;
+			}
+			ivec3 n3;
+			for (int a = 0; a < 3; a++) {
+				float across = length(axes[a] - dot(axes[a], e) * e) / dist;
+				n3[a] = clamp(int(ceil(across / EMITTER_PIECE_ANGLE)), 1, 16);
+			}
+			while (n3.x * n3.y * n3.z > EMITTER_MAX_PIECES) {
+				n3 = max(n3 / 2, ivec3(1));
+			}
+			float share = 1.0 / float(n3.x * n3.y * n3.z);
+			for (int z = 0; z < n3.z; z++)
+			for (int y = 0; y < n3.y; y++)
+			for (int x = 0; x < n3.x; x++) {
+				vec3 f = (vec3(x, y, z) + 0.5) / vec3(n3) - 0.5;
+				vec3 tc = em.center.xyz + axes[0] * f.x + axes[1] * f.y + axes[2] * f.z - o;
+				float dc = length(tc);
+				if (dc < 1e-3) {
+					continue;
+				}
+				vec3 ec = tc / dc;
+				float omega = min(box_projected_area(ec, axes[0], axes[1], axes[2]) * share / (dc * dc), 2.0 * PI);
+				float tn;
+				if (!emitter_entry(em, o, ec, tn)) {
+					tn = dc;
+				}
+				if (tn > 1e-3 && occluded(o, ec, tn - 1e-3)) {
+					continue;
+				}
+				uint i = atomicAdd(s_pieces[slot], 1u);
+				if (i < uint(IRR_MAX_PIECES)) {
+					s_piece[slot * IRR_MAX_PIECES + int(i)] = vec4(ec, omega);
+					s_piece_em[slot * IRR_MAX_PIECES + int(i)] = k;
+				}
+			}
 		}
 	}
-	s_radiance[local] = radiance;
 	barrier();
-	if (!live) {
+	if (!live || !is_output) {
 		return;
 	}
+	ivec2 tex = ivec2(texel % RC_IRR, texel / RC_IRR);
+	vec3 n = dir_from_texel(tex, RC_IRR);
 
 	vec3 acc = vec3(0.0);
 	float wsum = 0.0;
@@ -81,10 +148,25 @@ void main() {
 		wsum += w;
 	}
 	vec3 result = wsum > 0.0 ? acc / wsum : vec3(0.0);
+	// Emitters, exact for this texel's direction: irradiance / PI like the rest. Cached in the emitter
+	// atlas between changes of the probe's direct light.
+	ivec2 coord = probe_tile(c_pd_offset(c) + probe) + tex;
+	vec3 emit = vec3(0.0);
+	if (relit) {
+		int pieces = min(int(s_pieces[slot]), IRR_MAX_PIECES);
+		for (int i = 0; i < pieces; i++) {
+			vec4 pc = s_piece[slot * IRR_MAX_PIECES + i];
+			emit += emitters[s_piece_em[slot * IRR_MAX_PIECES + i]].emission.rgb * (pc.w * max(dot(n, pc.xyz), 0.0));
+		}
+		emit /= PI;
+		imageStore(emitter_atlas, coord, vec4(emit, 1.0));
+	} else {
+		emit = imageLoad(emitter_atlas, coord).rgb;
+	}
+	result += emit;
 	float valid = float(s_inside[slot]) < float(IRR_DIRS) * params.misc.x ? 1.0 : 0.0;
 
 	float hysteresis = float((item >> 24) & 0xFF) / 255.0;
-	ivec2 coord = probe_tile(c_pd_offset(c) + probe) + tex;
 	vec4 prev = imageLoad(irradiance_atlas, coord);
 	float h = prev.a > 0.0 ? hysteresis : 0.0;
 	imageStore(irradiance_atlas, coord, vec4(mix(result, prev.rgb, h), valid));

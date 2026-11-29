@@ -17,7 +17,7 @@ uniform vec4 rc_region_table[64];
 uniform int rc_region_count = 0;
 uniform int rc_vis_res = 12;
 uniform float rc_vis_range = 2.0; // fraction of the region's level-0 spacing
-uniform int rc_tile = 4; // directions per side of a level-0 probe = atlas tile size
+uniform int rc_tile = 8; // irradiance atlas tile size (RCGIManager.IrradianceResolution)
 uniform float rc_normal_bias = 0.25; // fraction of the region's level-0 spacing
 uniform float rc_view_bias = 0.25; // fraction of the region's level-0 spacing
 uniform bool rc_use_visibility = true; // debug: switch the per-probe visibility test off

@@ -20,6 +20,7 @@ public sealed class RCGIMeshBlas
 	/// Live traced pieces using this BVH (RCGIScene); at 0 its space can be reclaimed.
 	public int Users;
 	public Vector3 Lo, Hi; // mesh-space bounds
+	public float Area; // mesh-space surface area (glowing meshes: RCGIScene.PackEmitters)
 
 	/// One surface triangle, oriented outward (cross(B - A, C - A) points out), with its vertex indices.
 	private struct Tri
@@ -307,6 +308,18 @@ public sealed class RCGIMeshBlas
 		};
 		nodeBuffer.AddRange(p.Nodes);
 		triBuffer.AddRange(p.Tris);
+		ReadOnlySpan<byte> t = p.Tris;
+		double area = 0;
+		for (int k = 0; k < p.Count; k++)
+		{
+			ReadOnlySpan<byte> s = t.Slice(k * TriangleStride, TriangleStride);
+			var e1 = new Vector3(BinaryPrimitives.ReadSingleLittleEndian(s.Slice(16)), BinaryPrimitives.ReadSingleLittleEndian(s.Slice(20)),
+				BinaryPrimitives.ReadSingleLittleEndian(s.Slice(24)));
+			var e2 = new Vector3(BinaryPrimitives.ReadSingleLittleEndian(s.Slice(32)), BinaryPrimitives.ReadSingleLittleEndian(s.Slice(36)),
+				BinaryPrimitives.ReadSingleLittleEndian(s.Slice(40)));
+			area += 0.5 * e1.Cross(e2).Length();
+		}
+		blas.Area = (float)area;
 		return blas;
 	}
 

@@ -278,9 +278,12 @@ ivec2 rc_slot_tile(int slot) {
 	return ivec2(rc_morton_compact(slot), rc_morton_compact(slot >> 1));
 }
 
-// Irradiance atlas: one RC_N0 x RC_N0 tile per ACTIVE level-0 probe (by slot), all regions.
+// Irradiance atlas: one RC_IRR x RC_IRR tile per ACTIVE level-0 probe (by slot), all regions. RC_IRR is
+// at least 8 whatever the direction resolution: a 4x4 tile's texels lie up to 35 degrees off the
+// directions they stand for, so surfaces read light from beside and behind them (bright ceilings next to
+// light strips, more so the fewer directions).
 ivec2 probe_tile(int gp) {
-	return rc_slot_tile(probe_slot(gp)) * RC_N0;
+	return rc_slot_tile(probe_slot(gp)) * RC_IRR;
 }
 
 // Visibility atlas: one RC_VIS x RC_VIS tile of hit distances per ACTIVE level-0 probe (by slot).
