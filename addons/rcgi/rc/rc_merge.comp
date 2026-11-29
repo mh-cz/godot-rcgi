@@ -64,12 +64,17 @@ void main() {
 	ivec3 base = upper_base(c, pos, alpha);
 	ivec2 child = t * 2;
 
-	uint mask = 0xFFu;
-	if (params.misc.w > 0.5) {
-		mask &= links[c_link_offset(c) + probe];
-	}
+	uint parallax = 0xFFu;
 	if (float(c_level(c)) < params.misc2.y) {
-		mask &= parallax_mask(parallax_masks[out_index >> 2], out_index);
+		parallax = parallax_mask(parallax_masks[out_index >> 2], out_index);
+	}
+	uint mask = parallax;
+	if (params.misc.w > 0.5) {
+		uint linked = mask & links[c_link_offset(c) + probe];
+		// Every neighbour cut off by line of sight: right in a closed room, but next to a pillar or under
+		// a slab it means the coarse probes sit inside geometry (they aren't moved out of it), and the
+		// probe would get no far light at all - a dark blob. Fall back to the per-ray parallax mask.
+		mask = linked != 0u ? linked : mask;
 	}
 
 	vec3 sum = vec3(0.0);
@@ -80,13 +85,23 @@ void main() {
 		}
 		ivec3 off = ivec3(i, i >> 1, i >> 2) & 1;
 		vec3 tri = mix(1.0 - alpha, alpha, vec3(off));
-		float w = tri.x * tri.y * tri.z;
 		int ubase = c_ray_offset(u) + c_probe_index(u, base + off) * ures * ures;
-		vec3 avg = 0.25 * (ray_rgb(rays_merged[ubase + child.y * ures + child.x])
-				+ ray_rgb(rays_merged[ubase + child.y * ures + child.x + 1])
-				+ ray_rgb(rays_merged[ubase + (child.y + 1) * ures + child.x])
-				+ ray_rgb(rays_merged[ubase + (child.y + 1) * ures + child.x + 1]));
-		sum += avg * w;
+		// The 4 child directions; rays that start inside geometry (a coarse probe inside a pillar) carry
+		// no light: left out, and the neighbour counts by its share of usable rays.
+		vec3 acc = vec3(0.0);
+		float n = 0.0;
+		for (int k = 0; k < 4; k++) {
+			uint r = rays_merged[ubase + (child.y + (k >> 1)) * ures + child.x + (k & 1)];
+			if (ray_state(r) != RAY_INSIDE) {
+				acc += ray_rgb(r);
+				n += 1.0;
+			}
+		}
+		if (n == 0.0) {
+			continue;
+		}
+		float w = tri.x * tri.y * tri.z * (n * 0.25);
+		sum += (acc / n) * w;
 		wsum += w;
 	}
 	vec3 far_light = wsum > 1e-4 ? sum / wsum : vec3(0.0);
