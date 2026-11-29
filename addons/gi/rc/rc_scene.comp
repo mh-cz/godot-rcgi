@@ -1,0 +1,189 @@
+// Scene shading for the RC trace pass: omni/spot lights, sky, and last frame's level-0 irradiance of
+// every region for multi-bounce. Needs rc_regions and core/gi_geometry. Light layout matches GiScene.WriteLight.
+
+struct Light {
+	vec4 position_range; // xyz position, w range
+	vec4 color_decay; // rgb colour (energy * PI * indirect energy), a distance attenuation exponent
+	vec4 direction_cone; // xyz spot direction, w cos(spot angle); w < -1.5 = omni
+	vec4 spot; // x cone attenuation exponent
+};
+
+layout(set = 0, binding = 8, std430) restrict readonly buffer Lights {
+	Light lights[];
+};
+
+// Sampled with hardware bilinear filtering (RcManager: linear, clamped): one fetch instead of four.
+layout(set = 0, binding = 3) uniform sampler2D irradiance_atlas;
+layout(set = 0, binding = 4, r16f) uniform restrict readonly image2D visibility_atlas;
+
+vec3 sky(vec3 d) {
+	if (d.y >= 0.0) {
+		return mix(params.sky_horizon.rgb, params.sky_top.rgb, sqrt(d.y));
+	}
+	return mix(params.sky_horizon.rgb, params.sky_ground.rgb, sqrt(-d.y));
+}
+
+// ---------------------------------------------------------------- last frame's RC irradiance
+
+vec4 load_irradiance(int gp, vec3 dir) {
+	// Bilinear between this probe's texel centres only (clamped half a texel inside its tile).
+	vec2 t = clamp((oct_encode(dir) * 0.5 + 0.5) * float(RC_N0), vec2(0.5), vec2(float(RC_N0) - 0.5));
+	return textureLod(irradiance_atlas, (vec2(probe_tile(gp)) + t) / vec2(textureSize(irradiance_atlas, 0)), 0.0);
+}
+
+float load_visibility(int gp, vec3 dir) {
+	ivec2 t = clamp(ivec2((oct_encode(dir) * 0.5 + 0.5) * float(RC_VIS)), ivec2(0), ivec2(RC_VIS - 1));
+	return imageLoad(visibility_atlas, vis_tile(gp) + t).x;
+}
+
+// Same algorithm as rc_sample_region() in rc_sample.gdshaderinc - keep them in sync.
+// Level-0 entry e of a region; returns rgb = irradiance, a = total probe weight (0 = no usable probe).
+vec4 sample_region(int e, vec3 P, vec3 N, vec3 V) {
+	float s = c_spacing(e);
+	vec3 Pb = P + N * (params.bias.x * s) + V * (params.bias.y * s);
+	ivec3 counts = c_counts(e);
+	vec3 rel = (Pb - c_origin(e)) / s;
+	ivec3 base = clamp(ivec3(floor(rel)), ivec3(0), counts - 2);
+	vec3 alpha = clamp(rel - vec3(base), 0.0, 1.0);
+	float range = vis_range(e);
+
+	vec3 sum = vec3(0.0);
+	float wsum = 0.0;
+	for (int i = 0; i < 8; i++) {
+		ivec3 off = ivec3(i, i >> 1, i >> 2) & 1;
+		int gp = c_pd_offset(e) + c_probe_index(e, base + off);
+		vec4 pd = probe_data[gp];
+		if (pd.w < 0.5) {
+			continue; // disabled probe
+		}
+		vec3 pp = c_probe_pos(e, base + off) + pd.xyz;
+		vec3 tri = mix(1.0 - alpha, alpha, vec3(off));
+
+		vec3 to_probe = normalize(pp - P);
+		float wrap = (dot(to_probe, N) + 1.0) * 0.5;
+		float w = wrap * wrap + 0.2;
+
+		// Visibility map: if the probe sees a surface closer than the shading point in that
+		// direction, the point is behind it.
+		vec3 d = Pb - pp;
+		float dist = length(d);
+		float hit = load_visibility(gp, d / max(dist, 1e-4));
+		if (params.misc.z > 0.5 && hit < range * 0.999) {
+			float vis = clamp((hit - dist) / (0.1 * s) + 1.0, 0.0, 1.0);
+			w *= vis * vis;
+		}
+		w = max(w, 1e-6);
+		if (w < 0.2) {
+			w *= w * w / 0.04;
+		}
+
+		vec4 irr = load_irradiance(gp, N);
+		w *= tri.x * tri.y * tri.z * irr.a; // a = probe valid
+		sum += irr.rgb * w;
+		wsum += w;
+	}
+	return wsum > 1e-5 ? vec4(sum / wsum, wsum) : vec4(0.0);
+}
+
+// Same algorithm as rc_sample() in rc_sample.gdshaderinc. Regions are sorted by priority; each takes
+// its share (fading out over its blend distance at its faces) of what higher-priority regions left.
+vec3 sample_rc(vec3 P, vec3 N, vec3 V) {
+	vec3 result = vec3(0.0);
+	float remaining = 1.0;
+	int n = region_count();
+	for (int r = 0; r < n && remaining > 1e-4; r++) {
+		vec3 bmin = region_min(r);
+		vec3 bmax = region_max(r);
+		if (any(lessThan(P, bmin)) || any(greaterThan(P, bmax))) {
+			continue;
+		}
+		vec4 s = sample_region(region_entry0(r), P, N, V);
+		if (s.a <= 1e-5) {
+			continue;
+		}
+		vec3 e = min(P - bmin, bmax - P);
+		float edge = smoothstep(0.0, 1.0, min(e.x, min(e.y, e.z)) / max(region_blend(r), 1e-3));
+		float take = remaining * max(edge, 1e-3);
+		result += s.rgb * take;
+		remaining -= take;
+	}
+	float used = 1.0 - remaining;
+	return used > 1e-6 ? result / used : vec3(0.0);
+}
+
+// Bounce lookup at ray hits from the base region only: the lowest-priority region containing the hit.
+// Keeps the multi-bounce feedback loop identical across regions, so overlapping fine regions don't
+// amplify their small differences (with reflectance near 1 the loop multiplies indirect light ~4-5x).
+vec3 sample_rc_base(vec3 P, vec3 N, vec3 V) {
+	for (int r = region_count() - 1; r >= 0; r--) {
+		if (any(lessThan(P, region_min(r))) || any(greaterThan(P, region_max(r)))) {
+			continue;
+		}
+		vec4 s = sample_region(region_entry0(r), P, N, V);
+		if (s.a > 1e-5) {
+			return s.rgb;
+		}
+	}
+	return vec3(0.0);
+}
+
+// ---------------------------------------------------------------- shading
+
+float light_attenuation(float dist, float range, float decay) {
+	float nd = dist / range;
+	nd *= nd;
+	nd *= nd;
+	nd = max(1.0 - nd, 0.0);
+	nd *= nd;
+	return nd * pow(max(dist, 0.0001), -decay);
+}
+
+// Outgoing radiance at hit `hit` (gi_geometry id; point p, normal n) from emission + sun + lamps. Changes only
+// when lights, emission or geometry change, so rc_trace caches it per ray.
+vec3 direct_light(uint hit, vec3 p, vec3 n) {
+	vec3 albedo = hit_albedo(hit);
+	vec3 radiance = hit_emission(hit);
+	vec3 surface = p + n * 0.01;
+
+	// Sun: colour includes Godot's PI factor, cancelling the Lambert 1/PI.
+	if (params.sun_dir.w > 0.5) {
+		float ndl = dot(n, params.sun_dir.xyz);
+		if (ndl > 0.0 && !occluded(surface, params.sun_dir.xyz, FAR_DIST)) {
+			radiance += albedo * params.sun_color.rgb * ndl;
+		}
+	}
+
+	int light_n = light_count();
+	for (int l = 0; l < light_n; l++) {
+		vec3 to_light = lights[l].position_range.xyz - p;
+		float dist = length(to_light);
+		float range = lights[l].position_range.w;
+		if (dist >= range || dist < 1e-4) {
+			continue;
+		}
+		vec3 ldir = to_light / dist;
+		float ndl = dot(n, ldir);
+		if (ndl <= 0.0) {
+			continue;
+		}
+		float att = light_attenuation(dist, range, lights[l].color_decay.a);
+		float cone = lights[l].direction_cone.w;
+		if (cone > -1.5) {
+			float scos = max(dot(-ldir, lights[l].direction_cone.xyz), cone);
+			float rim = max(1e-4, (1.0 - scos) / (1.0 - cone));
+			att *= 1.0 - pow(rim, lights[l].spot.x);
+		}
+		if (att <= 1e-5 || occluded(surface, ldir, dist - 0.02)) {
+			continue;
+		}
+		radiance += albedo * lights[l].color_decay.rgb * ndl * att;
+	}
+	return radiance;
+}
+
+// Multi-bounce part of the outgoing radiance (arriving along ray direction d): last frame's RC
+// irradiance at the hit. Reflectance capped below 1.
+vec3 bounce_light(uint hit, vec3 p, vec3 n, vec3 d) {
+	vec3 bounce_albedo = min(hit_albedo(hit) * params.bias.z, vec3(0.95));
+	return bounce_albedo * (params.misc2.z > 0.5 ? sample_rc_base(p, n, -d) : sample_rc(p, n, -d));
+}

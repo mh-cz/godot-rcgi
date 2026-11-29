@@ -1,0 +1,245 @@
+using Godot;
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+
+/// Bottom-level BVH of one mesh surface for core/gi_geometry.comp: built once at load in the mesh's local
+/// space and shared by every MeshInstance3D that uses that surface.
+public sealed class MeshBlas
+{
+	public const int TriangleStride = 48; // bytes: vec4 v0, vec4 e1, vec4 e2
+	/// Hit ids keep 21 bits for the triangle (gi_geometry.comp).
+	public const int MaxTriangles = 1 << 21;
+	/// AABB padding (m) so float error in the slab test never culls a grazing hit on a flat triangle.
+	private const float Pad = 1e-4f;
+
+	public int NodeBase; // first node in the shared node buffer (moves when GiScene compacts the buffers)
+	public int TriBase; // first triangle in the shared triangle buffer (likewise)
+	public int NodeCount;
+	public int TriCount;
+	/// Live traced pieces using this BVH (GiScene); at 0 its space can be reclaimed.
+	public int Users;
+	public Vector3 Lo, Hi; // mesh-space bounds
+
+	/// One surface triangle, oriented outward (cross(B - A, C - A) points out), with its vertex indices.
+	private struct Tri
+	{
+		public Vector3 A, B, C;
+		public int I0, I1, I2;
+	}
+
+	/// Appends the surface's BVH nodes and triangles (leaf order) to the shared buffers. Returns null
+	/// (with a reason) when the surface can't be traced.
+	public static MeshBlas Build(Mesh mesh, int surface, List<byte> nodeBuffer, List<byte> triBuffer, out string error)
+	{
+		if (!ReadSurface(mesh, surface, out Godot.Collections.Array _, out List<Tri> tris, out error))
+			return null;
+		return FromTriangles(tris, nodeBuffer, triBuffer, out error);
+	}
+
+	/// Decides the rigid pieces of a skinned surface: given each skin bind's triangle bounds (mesh space),
+	/// returns for each bind to keep the piece it belongs to and the mesh-space -> piece-space transform
+	/// (that piece's bind pose). Binds left out are dropped.
+	public delegate Dictionary<int, (int Piece, Transform3D Space)> PieceMapper(Dictionary<int, Aabb> bindBounds);
+
+	/// Skinned surface, approximated as rigid pieces: each triangle goes to the skin bind with the most
+	/// weight on its vertices, `mapPieces` groups binds into pieces (e.g. small bones into their parent),
+	/// and each piece's triangles get their own BVH in the piece's space, so an instance placed at the
+	/// piece bone's pose follows the animation. Returns piece -> BVH.
+	public static Dictionary<int, MeshBlas> BuildSkinned(Mesh mesh, int surface, PieceMapper mapPieces,
+		List<byte> nodeBuffer, List<byte> triBuffer, out string error)
+	{
+		var result = new Dictionary<int, MeshBlas>();
+		if (!ReadSurface(mesh, surface, out Godot.Collections.Array arrays, out List<Tri> tris, out error))
+			return result;
+		Variant bonesVar = arrays[(int)Mesh.ArrayType.Bones], weightsVar = arrays[(int)Mesh.ArrayType.Weights];
+		if (bonesVar.VariantType == Variant.Type.Nil || weightsVar.VariantType == Variant.Type.Nil)
+		{
+			error = "no bone weights";
+			return result;
+		}
+		int[] bones = bonesVar.AsInt32Array();
+		float[] weights = weightsVar.AsFloat32Array();
+		int vertexCount = arrays[(int)Mesh.ArrayType.Vertex].AsVector3Array().Length;
+		int per = vertexCount > 0 ? bones.Length / vertexCount : 0; // 4 or 8 influences per vertex
+		if (per == 0 || weights.Length != bones.Length)
+		{
+			error = "unexpected bone weight layout";
+			return result;
+		}
+
+		var byBind = new Dictionary<int, List<Tri>>();
+		var score = new Dictionary<int, float>();
+		foreach (Tri t in tris)
+		{
+			score.Clear();
+			foreach (int v in new[] { t.I0, t.I1, t.I2 })
+				for (int k = 0; k < per; k++)
+				{
+					float w = weights[v * per + k];
+					if (w > 0f)
+						score[bones[v * per + k]] = score.GetValueOrDefault(bones[v * per + k]) + w;
+				}
+			int bind = -1;
+			float best = 0f;
+			foreach (var (b, w) in score)
+				if (w > best || (w == best && b < bind))
+				{
+					best = w;
+					bind = b;
+				}
+			if (bind < 0)
+				continue; // unweighted triangle
+			if (!byBind.TryGetValue(bind, out List<Tri> list))
+				byBind[bind] = list = [];
+			list.Add(t);
+		}
+
+		var bindBounds = new Dictionary<int, Aabb>();
+		foreach (var (bind, list) in byBind)
+		{
+			var box = new Aabb(list[0].A, Vector3.Zero);
+			foreach (Tri t in list)
+				box = box.Expand(t.A).Expand(t.B).Expand(t.C);
+			bindBounds[bind] = box;
+		}
+		Dictionary<int, (int Piece, Transform3D Space)> plan = mapPieces(bindBounds);
+
+		var byPiece = new Dictionary<int, List<Tri>>();
+		foreach (var (bind, list) in byBind)
+		{
+			if (!plan.TryGetValue(bind, out var target))
+				continue;
+			Transform3D bp = target.Space;
+			bool mirrored = bp.Basis.Determinant() < 0f; // keeps cross(e1, e2) pointing out
+			if (!byPiece.TryGetValue(target.Piece, out List<Tri> pieceTris))
+				byPiece[target.Piece] = pieceTris = [];
+			foreach (Tri t in list)
+			{
+				Vector3 a = bp * t.A, b = bp * t.B, c = bp * t.C;
+				pieceTris.Add(mirrored ? new Tri { A = a, B = c, C = b } : new Tri { A = a, B = b, C = c });
+			}
+		}
+		foreach (var (piece, list) in byPiece)
+		{
+			MeshBlas blas = FromTriangles(list, nodeBuffer, triBuffer, out string e);
+			if (blas != null)
+				result[piece] = blas;
+			else
+				error = e;
+		}
+		if (result.Count == 0 && error == null)
+			error = "no weighted triangles";
+		return result;
+	}
+
+	private static bool ReadSurface(Mesh mesh, int surface, out Godot.Collections.Array arrays, out List<Tri> tris, out string error)
+	{
+		error = null;
+		arrays = null;
+		tris = null;
+		// Only ArrayMesh can hold other primitive types; PrimitiveMeshes (sphere, cylinder, ...) are triangles.
+		if (mesh is ArrayMesh am && am.SurfaceGetPrimitiveType(surface) != Mesh.PrimitiveType.Triangles)
+		{
+			error = "not a triangle surface";
+			return false;
+		}
+		arrays = mesh.SurfaceGetArrays(surface);
+		Vector3[] verts = arrays[(int)Mesh.ArrayType.Vertex].AsVector3Array();
+		Variant normalsVar = arrays[(int)Mesh.ArrayType.Normal];
+		Vector3[] normals = normalsVar.VariantType == Variant.Type.Nil ? null : normalsVar.AsVector3Array();
+		if (normals != null && normals.Length != verts.Length)
+			normals = null;
+		Variant indexVar = arrays[(int)Mesh.ArrayType.Index];
+		int[] indices = indexVar.VariantType == Variant.Type.Nil ? [] : indexVar.AsInt32Array();
+		int triCount = (indices.Length > 0 ? indices.Length : verts.Length) / 3;
+
+		// Triangles oriented outward: cross(e1, e2) agrees with the vertex normals. Without normals use
+		// Godot's winding (clockwise front faces, so the right-hand cross product points inward).
+		tris = new List<Tri>(triCount);
+		for (int t = 0; t < triCount; t++)
+		{
+			int i0 = indices.Length > 0 ? indices[3 * t] : 3 * t;
+			int i1 = indices.Length > 0 ? indices[3 * t + 1] : 3 * t + 1;
+			int i2 = indices.Length > 0 ? indices[3 * t + 2] : 3 * t + 2;
+			Vector3 a = verts[i0], b = verts[i1], c = verts[i2];
+			Vector3 n = (b - a).Cross(c - a);
+			if (n.LengthSquared() < 1e-20f)
+				continue; // degenerate
+			bool flip = normals != null ? n.Dot(normals[i0] + normals[i1] + normals[i2]) < 0f : true;
+			tris.Add(flip ? new Tri { A = a, B = c, C = b, I0 = i0, I1 = i2, I2 = i1 } : new Tri { A = a, B = b, C = c, I0 = i0, I1 = i1, I2 = i2 });
+		}
+		if (tris.Count == 0)
+		{
+			error = "no triangles";
+			return false;
+		}
+		return true;
+	}
+
+	private static MeshBlas FromTriangles(List<Tri> tris, List<byte> nodeBuffer, List<byte> triBuffer, out string error)
+	{
+		error = null;
+		int count = tris.Count;
+		var v0 = new List<Vector3>(count);
+		var e1 = new List<Vector3>(count);
+		var e2 = new List<Vector3>(count);
+		foreach (Tri t in tris)
+		{
+			v0.Add(t.A);
+			e1.Add(t.B - t.A);
+			e2.Add(t.C - t.A);
+		}
+		if (count > MaxTriangles)
+		{
+			error = $"{count} triangles (max {MaxTriangles})";
+			return null;
+		}
+
+		var lo = new Vector3[count];
+		var hi = new Vector3[count];
+		var pad = new Vector3(Pad, Pad, Pad);
+		Vector3 mlo = v0[0], mhi = v0[0];
+		for (int t = 0; t < count; t++)
+		{
+			Vector3 a = v0[t], b = a + e1[t], c = a + e2[t];
+			lo[t] = a.Min(b).Min(c) - pad;
+			hi[t] = a.Max(b).Max(c) + pad;
+			mlo = mlo.Min(lo[t]);
+			mhi = mhi.Max(hi[t]);
+		}
+		var order = new int[count];
+		byte[] nodes = BoxBvh.Build(lo, hi, order);
+
+		var blas = new MeshBlas
+		{
+			NodeBase = nodeBuffer.Count / BoxBvh.NodeStride,
+			TriBase = triBuffer.Count / TriangleStride,
+			NodeCount = nodes.Length / BoxBvh.NodeStride,
+			TriCount = count,
+			Lo = mlo,
+			Hi = mhi,
+		};
+		nodeBuffer.AddRange(nodes);
+		var tri = new byte[count * TriangleStride];
+		Span<byte> all = tri;
+		for (int k = 0; k < count; k++)
+		{
+			int t = order[k];
+			Span<byte> s = all.Slice(k * TriangleStride, TriangleStride);
+			PutVec3(s, v0[t]);
+			PutVec3(s.Slice(16), e1[t]);
+			PutVec3(s.Slice(32), e2[t]);
+		}
+		triBuffer.AddRange(tri);
+		return blas;
+	}
+
+	private static void PutVec3(Span<byte> s, Vector3 v)
+	{
+		BinaryPrimitives.WriteSingleLittleEndian(s, v.X);
+		BinaryPrimitives.WriteSingleLittleEndian(s.Slice(4), v.Y);
+		BinaryPrimitives.WriteSingleLittleEndian(s.Slice(8), v.Z);
+		BinaryPrimitives.WriteSingleLittleEndian(s.Slice(12), 0f);
+	}
+}

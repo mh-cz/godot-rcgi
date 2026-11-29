@@ -1,0 +1,46 @@
+// Cached merge masks, part 1 (only for probes in the dirty list: all at start, then near moved boxes):
+// for each listed probe of entry c (not a region's top level), test the straight line to each of the
+// 8 upper-entry probes it merges from. Bit i set = neighbour i visible.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform Push {
+	ivec4 job; // x = lower cascade entry, y = first entry in the dirty list, z = entry count
+}
+pc;
+
+layout(set = 0, binding = 7, std430) restrict writeonly buffer Links {
+	uint links[];
+};
+
+layout(set = 0, binding = 12, std430) restrict readonly buffer DirtyList {
+	int dirty_list[];
+};
+
+void main() {
+	int entry = int(flat_group() * 64u + gl_LocalInvocationID.x);
+	if (entry >= pc.job.z) {
+		return;
+	}
+	int c = pc.job.x;
+	int probe = dirty_list[pc.job.y + entry];
+	int out_index = c_link_offset(c) + probe;
+	if (!probe_active(c, probe)) {
+		links[out_index] = 0u;
+		return;
+	}
+	vec3 pos = probe_world(c, probe);
+	vec3 alpha;
+	ivec3 base = upper_base(c, pos, alpha);
+
+	uint mask = 0u;
+	for (int i = 0; i < 8; i++) {
+		ivec3 off = ivec3(i, i >> 1, i >> 2) & 1;
+		vec3 to = c_probe_pos(c_upper(c), base + off) - pos;
+		float len = length(to);
+		if (len < 1e-4 || !occluded(pos, to / len, len)) {
+			mask |= 1u << uint(i);
+		}
+	}
+	links[out_index] = mask;
+}

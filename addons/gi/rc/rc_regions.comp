@@ -1,0 +1,36 @@
+// Region table (RcManager.PackRegions), 2 vec4 per region, sorted by priority (highest first):
+//   [0] xyz region min, w blend distance (m)
+//   [1] xyz region max, w level-0 cascade entry of the region
+
+layout(set = 0, binding = 14, std430) restrict readonly buffer Regions {
+	vec4 region_data[];
+};
+
+vec3 region_min(int r) {
+	return region_data[r * 2].xyz;
+}
+
+float region_blend(int r) {
+	return region_data[r * 2].w;
+}
+
+vec3 region_max(int r) {
+	return region_data[r * 2 + 1].xyz;
+}
+
+int region_entry0(int r) {
+	return int(region_data[r * 2 + 1].w + 0.5);
+}
+
+// Level-0 entry that owns global level-0 probe gp.
+int entry_of_global_probe(int gp) {
+	int n = region_count();
+	for (int r = 0; r < n; r++) {
+		int e = region_entry0(r);
+		int first = c_pd_offset(e);
+		if (gp >= first && gp < first + c_probe_count(e)) {
+			return e;
+		}
+	}
+	return region_entry0(0);
+}

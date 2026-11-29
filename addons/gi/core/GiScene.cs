@@ -1,0 +1,1654 @@
+using Godot;
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+
+/// Scene data for the Radiance Cascades GI (RcManager). Must come before it in the tree.
+///
+/// Tracks every MeshInstance3D under LevelPath, or under a node in the "gi" group, with StandardMaterial3D
+/// or ORMMaterial3D materials - at start and whenever one enters or leaves the tree (spawned characters,
+/// props) - and switches them to gi_surface (albedo texture, transparency and culling carried over):
+/// BoxMesh instances are traced as oriented boxes, any other triangle mesh as mesh instances (one per
+/// surface, with a BVH per mesh surface built the first time that surface is seen). Skinned surfaces
+/// are split into rigid per-bone pieces that follow the skeleton's pose. Boxes and mesh pieces live in
+/// stable slots (RC caches hit ids per ray), freed slots are reused. Transforms are re-read every frame,
+/// so moving boxes and meshes work. It also collects every OmniLight3D/SpotLight3D in the scene.
+/// RcManager switches the materials to its GI (Mode) once its probe layout is ready.
+[Tool]
+public partial class GiScene : Node
+{
+#if TOOLS
+	/// Inspector tooltips from the /// comments above each setting (see EditorDocs).
+	public string _get_property_warning(StringName property) => EditorDocs.Describe(this, property);
+#endif
+
+	public const int MaxBoxes = 512;
+	public const int BoxStride = 64; // bytes: 3 vec4 rows of world_to_local + albedo/emission as halves
+	/// Traced mesh instances (one per MeshInstance3D surface); hit ids keep 10 bits for them.
+	public const int MaxMeshInstances = 1024;
+	public const int MaxPrimitives = MaxBoxes + MaxMeshInstances;
+	public const int InstanceStride = 80; // bytes: 3 vec4 rows + albedo/emission halves + ivec4 BVH offsets
+	public const int MaxLights = 64;
+	public const int LightFloats = 16; // 4 vec4 per light
+
+	public const int ModeOff = 0; // engine ambient
+	public const int ModeRc = 1; // Radiance Cascades
+
+	private bool _giEnabled = true;
+	/// Master switch for the global illumination (Radiance Cascades). Off = materials use the
+	/// engine's ambient light and the GI stops all its per-frame work (tracing, change detection). Changes
+	/// made while it is off (doors, lights, spawned objects) are caught up when it is switched back on.
+	[Export]
+	public bool GiEnabled
+	{
+		get => _giEnabled;
+		set
+		{
+			_giEnabled = value;
+			SetMaterialParam("gi_mode", EffectiveMode);
+		}
+	}
+
+	/// Root of the level geometry: every MeshInstance3D below it (boxes and meshes with a StandardMaterial3D /
+	/// ORMMaterial3D) gets a GI material and is traced. Nodes added or removed at runtime are picked up.
+	[Export] public NodePath LevelPath = "../Level";
+	/// The DirectionalLight3D used as the sun for GI direct light (its energy, indirect energy and colour count).
+	[Export] public NodePath SunPath = "../Sun";
+	/// WorldEnvironment whose sky colours light rays that escape the level.
+	[Export] public NodePath WorldEnvironmentPath = "../WorldEnvironment";
+	/// Omni/spot lights feed GI unless their light_bake_mode is Disabled.
+	[Export] public bool IncludeLocalLights = true;
+	/// Skinned meshes are traced as one rigid piece per bone. Bones whose piece is smaller than this (m,
+	/// longest side, at load) are merged into their parent when the parent has geometry of its own in the
+	/// same mesh - fingers into the hand, face bones into the head - so a character needs far fewer
+	/// pieces. 0 = one piece per weighted bone.
+	[Export] public float MinBonePieceSize = 0.3f;
+	/// Also merge every leaf bone (no child bones: finger tips, toes, eyes, lips, twist bones like
+	/// ROT_Forearm) into its parent, whatever its size. Off = leaves only merge when below MinBonePieceSize.
+	/// Careful with rigs whose head or a held prop hangs off a leaf bone: it would then follow the parent.
+	[Export] public bool MergeLeafBones = false;
+	/// Skinned pieces take their bone poses every this many frames (1 = every frame). Everything traced -
+	/// GPU geometry, RC change detection, the debug view - uses the same paced transforms, so an
+	/// animated character wakes the GI a third as often at 3; the indirect shadow lags slightly in fast
+	/// motion.
+	[Export(PropertyHint.Range, "1,15")] public int SkinnedUpdateInterval = 3;
+	/// GPU space for mesh triangles (all mesh surfaces ever traced, ~112 bytes each with their BVH nodes).
+	/// Fixed when the GI starts; a mesh that doesn't fit is lit but not traced.
+	[Export] public int TriangleCapacity = 262144;
+	/// Name of the group that makes a subtree tracked outside LevelPath (e.g. a spawned character).
+	public const string GiGroup = "gi";
+	/// Group (or bool metadata of the same name) that marks a light as moving: flashlights, lamps carried
+	/// or swinging. See DynamicLightReach / DynamicLightHysteresis.
+	public const string DynamicLightGroup = "gi_dynamic";
+
+	[ExportGroup("Radiance Cascades")]
+	// All of these can be changed while the game runs (HUD toggles, or the Remote scene tree's inspector).
+	[ExportSubgroup("Look")]
+	/// Multiplier on RC's indirect light at the surface.
+	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float Energy = 1.5f;
+	/// Indirect at each bounce; reflectance (albedo x this) is capped at 0.95.
+	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float BounceEnergy = 2f;
+	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
+	/// Keep them below half the thinnest wall's thickness.
+	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.25f;
+	[Export(PropertyHint.Range, "0,0.5,0.01")] public float ViewBias = 0.25f;
+	/// Bounce light at ray hits comes from the base (lowest-priority) region containing the hit, so the
+	/// multi-bounce loop is the same everywhere and overlapping fine regions don't come out brighter.
+	/// Off = from the highest-priority region (more detail in bounces, but regions can disagree).
+	[Export] public bool BounceFromBaseRegion = true;
+
+	[ExportSubgroup("Smoothing")]
+	/// Temporal smoothing of RC's irradiance: each time a probe is updated it keeps this fraction of its
+	/// old value (0 = none; RC is deterministic, so it only smooths sudden changes). Counted per update,
+	/// not per second. With SleepWhenSettled a brick stops updating SettleUpdates + 1 updates after a
+	/// change, leaving Hysteresis^(SettleUpdates + 1) of the old light in place until something wakes it
+	/// again - keep it at about 0.5 or below unless you also raise SettleUpdates or turn sleeping off.
+	[Export(PropertyHint.Range, "0,0.99")] public float Hysteresis = 0f;
+	/// Settled RC bricks sleep: they are re-traced only when something near them changes, and then for
+	/// SettleUpdates bounce generations that spread the change outward, one hop per update. Levels below
+	/// an updated brick are re-merged (no re-trace) within MergeBudget.
+	/// Off = every brick is refreshed on its UpdateIntervals period forever.
+	[Export] public bool SleepWhenSettled = true;
+	/// Bounce generations after a change: a changed brick wakes the bricks that see its probes with one
+	/// generation less, and so on. Higher = multi-bounce light travels further after a change (and
+	/// Hysteresis has more updates to converge in).
+	[Export(PropertyHint.Range, "1,16")] public int SettleUpdates = 4;
+	/// Bounce wake-ups only reach bricks this close (m) to an updated level-0 brick (and within their
+	/// level's ray reach): bounce light from a small change fades quickly with distance.
+	[Export(PropertyHint.Range, "0,32,0.5,or_greater")] public float BounceWakeDistance = 8f;
+
+	[ExportSubgroup("Characters")]
+	/// Hysteresis for probes that only characters (skinned meshes) disturbed. Their rigid pieces cross
+	/// the few rays of nearby probes in steps, which flickers the walls around them; this smooths that
+	/// while doors, lights and settings still update instantly. Smoothed probes keep being re-merged
+	/// until they have converged (to 2%), so nothing freezes halfway: about 38 frames at 0.9, 77 at
+	/// 0.95. 0 = off (characters use Hysteresis like everything else).
+	[Export(PropertyHint.Range, "0,0.99")] public float CharacterHysteresis = 0.9f;
+	/// Probe rays ignore character (skinned mesh) hits closer than this, in probe spacings. A probe a few
+	/// cm from a sunlit hand sees mostly skin and would paint that colour over its whole cell of wall,
+	/// blinking as the hand passes from probe to probe. Farther hits still block and bounce light.
+	/// 0 = characters count at any distance; 1 = they only affect probes a full spacing away.
+	[Export(PropertyHint.Range, "0,1.5,0.05")] public float CharacterClearance = 0.5f;
+	/// Characters (skinned meshes) only update bricks within this distance (m) of where they moved, for
+	/// their own change and their shadows. A person changes the light of nearby walls and floor, not of a
+	/// room 20 m away; a larger reach keeps far more of the level awake while they animate.
+	[Export(PropertyHint.Range, "0.5,30,0.5,or_greater")] public float CharacterReach = 4f;
+	/// SettleUpdates for changes that only come from characters or moving lights. 1 = only the bricks they
+	/// marked update; each step more also re-lights the bricks within BounceWakeDistance of the last ones,
+	/// so with 4 an animating character kept the whole level re-tracing for a small indirect effect.
+	[Export(PropertyHint.Range, "1,16")] public int SmoothedSettleUpdates = 1;
+	/// Moving objects smaller than this (m, longest side of the area they moved through) only wake bricks
+	/// within SmallObjectReach x their size, for their own change and their shadows. A person barely
+	/// changes what a probe 30 m away sees, and the coarse levels' unlimited reach would otherwise wake
+	/// the whole scene every frame they move. Bigger objects (doors, platforms) keep full reach.
+	[Export(PropertyHint.Range, "0,10,0.1,or_greater")] public float SmallObjectSize = 2.5f;
+	[Export(PropertyHint.Range, "1,40,0.5,or_greater")] public float SmallObjectReach = 12f;
+
+	[ExportSubgroup("Moving lights")]
+	/// Lights flagged as moving (group "gi_dynamic", or metadata gi_dynamic = true; e.g. a flashlight) only
+	/// update bricks within this distance (m) of the space they light when they move or turn, instead of
+	/// every brick whose rays could reach it: their bounce light keeps up near the player rather than
+	/// the whole region relighting every frame. Switching one on / off or changing its colour or energy
+	/// still updates everything it reaches. Spot lights (flagged or not) only update around their cone.
+	[Export(PropertyHint.Range, "0.5,30,0.5,or_greater")] public float DynamicLightReach = 6f;
+	/// Hysteresis for bricks that only a moving light changed, so its bounce light blends along instead of
+	/// popping as the beam sweeps (smoothed probes keep updating until converged, like CharacterHysteresis).
+	/// 0 = no smoothing.
+	[Export(PropertyHint.Range, "0,0.99")] public float DynamicLightHysteresis = 0.8f;
+
+	[ExportSubgroup("Leak prevention")]
+	/// Per-probe visibility test at shading (rejects probes behind walls).
+	[Export] public bool UseVisibility = true;
+	/// Visibility map ray length, in level-0 spacings (must cover probe-to-point distances, ~1.75).
+	/// Changing it re-traces the visibility maps.
+	[Export(PropertyHint.Range, "1,4,0.05")] public float VisibilityRange = 2f;
+	/// Ignore upper probes behind walls when merging.
+	[Export] public bool UseMergeLinks = true;
+	/// Per-direction parallax check when merging (blocks light from behind walls that the probe-to-probe
+	/// check misses). Masks are cached, so this costs nothing per frame.
+	[Export] public bool UseMergeParallax = true;
+	/// Levels (from 0) that get the parallax check; 2 = merges into levels 0 and 1.
+	/// Merging happens into levels 0..Cascades-2, so Cascades - 1 checks every merge.
+	[Export(PropertyHint.Range, "0,6")] public int MergeParallaxCascades = 2;
+	/// Probe counts as inside geometry when more than this fraction of its level-0 rays start inside a box.
+	[Export(PropertyHint.Range, "0,1,0.01")] public float BackfaceThreshold = 0.25f;
+
+	[ExportSubgroup("Performance")]
+	/// Rays traced per frame. Probes are updated in 4x4x4 bricks picked by priority until this is used up:
+	/// bricks near a change (box, lamp, sun) first, then the most overdue ones.
+	[Export(PropertyHint.Range, "50000,4000000,50000,or_greater")] public int RayBudget = 1_000_000;
+	/// Probe directions re-merged per frame without re-tracing (levels below updated bricks, and probes
+	/// converging under CharacterHysteresis). A top-level update re-merges its whole region; this
+	/// spreads that over a few frames.
+	[Export(PropertyHint.Range, "50000,4000000,50000,or_greater")] public int MergeBudget = 500_000;
+	/// RayBudget cost of a cached-hit update relative to a full trace (BVH traversal + shading):
+	/// relight = one box test + direct light + bounce, bounce = one box test + bounce lookup.
+	/// Tune from the trace timings: lower values let more cheap updates through per frame.
+	[Export(PropertyHint.Range, "0.05,1")] public float RelightCost = 0.6f;
+	[Export(PropertyHint.Range, "0.05,1")] public float BounceCost = 0.3f;
+	/// Refresh period in frames per level near the camera (index = level; missing entries double the last).
+	/// With SleepWhenSettled it only applies to awake bricks: a brick woken after sleeping is usually
+	/// overdue already, so bounce generations run as fast as RayBudget allows.
+	[Export] public int[] UpdateIntervals = { 1, 2, 4, 8 };
+	/// A brick's target refresh period grows by its level's interval for every DistanceFalloff metres from
+	/// the camera (with SleepWhenSettled: awake bricks only).
+	[Export(PropertyHint.Range, "2,64,1,or_greater")] public float DistanceFalloff = 16f;
+	/// Level-0 probes whose visibility map is (re)traced per frame.
+	[Export(PropertyHint.Range, "256,65536,256,or_greater")] public int VisibilityProbesPerFrame = 8192;
+	/// Merge-mask work per frame, in probe directions (links + parallax are cached and recomputed only at
+	/// start and near boxes that moved).
+	[Export(PropertyHint.Range, "16384,2097152,16384,or_greater")] public int MaskRaysPerFrame = 262144;
+
+	private float _emissionScale = 1f;
+	[ExportGroup("")] // ends the group above
+	/// Multiplier on every traced material's emission, both on screen and as a GI light source.
+	[Export]
+	public float EmissionScale
+	{
+		get => _emissionScale;
+		set
+		{
+			_emissionScale = value;
+			foreach (BoxSource b in _boxes)
+				b.Material?.SetShaderParameter("emission_energy", b.EmissionEnergy * _emissionScale);
+			foreach (MeshSource m in _meshes)
+				m.Material?.SetShaderParameter("emission_energy", m.EmissionEnergy * _emissionScale);
+		}
+	}
+
+	/// Bounce light takes the colour of the surfaces it reflects off (a red wall tints the light around it).
+	/// Off = every surface reflects as grey of the same brightness, so bounce light keeps the colour of the
+	/// light that hit it. Only the GI changes: surfaces still render in their own colours. Emissive surfaces
+	/// keep their colour. Takes effect immediately (the GI relights).
+	[Export] public bool ColorTransfer = true;
+	/// Like ColorTransfer for characters (skinned meshes) only: off = their skin and clothes don't tint the
+	/// walls and floor around them; they still block and reflect light.
+	[Export] public bool CharacterColorTransfer = true;
+
+	public struct BoxSource
+	{
+		public bool Alive; // false: free slot (removed node), parked where nothing can hit it
+		public MeshInstance3D Node;
+		public Vector3 Size;
+		public Color Albedo; // linear
+		public Color Emission; // linear, without energy
+		public float EmissionEnergy;
+		public ShaderMaterial Material;
+	}
+
+	/// One traced surface of a non-box MeshInstance3D, or (skinned meshes) the part of a surface that
+	/// follows one bone.
+	public struct MeshSource
+	{
+		public bool Alive; // false: free slot (removed node), parked where nothing can hit it
+		public MeshInstance3D Node;
+		public int Surface;
+		public MeshBlas Blas;
+		public Skeleton3D Skeleton; // skinned: the BVH is in bone space and follows Bone's pose
+		public int Bone;
+		/// Open geometry: hitting a triangle from behind is a normal hit, not "inside the mesh". Set for
+		/// skinned meshes (clothing has openings, the per-bone split cuts every mesh open) and for nodes
+		/// with the metadata gi_two_sided = true.
+		public bool TwoSided;
+		public Color Albedo; // linear
+		public Color Emission; // linear, without energy
+		public float EmissionEnergy;
+		public ShaderMaterial Material;
+	}
+
+	private struct Obb
+	{
+		public Vector3 Center;
+		public Basis InvRotation;
+		public Vector3 Half;
+	}
+
+	// Slot arrays: index = slot, dead slots kept (Alive = false) and reused from the free lists.
+	private readonly List<BoxSource> _boxes = [];
+	private readonly List<MeshSource> _meshes = [];
+	private readonly Stack<int> _freeBoxes = new(), _freeMeshes = new();
+	private readonly HashSet<MeshInstance3D> _tracked = [];
+	private readonly HashSet<MeshInstance3D> _pendingAdd = [];
+	private bool _structureChanged;
+	private bool _initialCollect;
+	private Node _level;
+	private readonly List<byte> _blasNodeList = [], _triangleList = [];
+	private readonly Dictionary<(Mesh, int), MeshBlas> _blasCache = [];
+	private readonly Dictionary<(Mesh, int, Skin), Dictionary<int, MeshBlas>> _skinnedCache = [];
+	/// Cache keys whose BVH didn't fit TriangleCapacity: not retried until some BVH loses its last user.
+	private readonly HashSet<object> _noRoom = [];
+	private readonly Dictionary<BaseMaterial3D, ShaderMaterial> _converted = [];
+	private readonly Dictionary<ShaderMaterial, BaseMaterial3D> _sourceOf = [];
+	private readonly Dictionary<string, Variant> _materialParams = [];
+	private readonly List<Obb> _sdfBoxes = [];
+	private readonly List<Light3D> _localLights = [];
+	private readonly List<ShaderMaterial> _levelMaterials = [];
+
+	/// Box slots (check Alive). Index = box slot = its hit id.
+	public IReadOnlyList<BoxSource> Boxes => _boxes;
+	/// Mesh piece slots (check Alive). Index = instance slot.
+	public IReadOnlyList<MeshSource> Meshes => _meshes;
+	/// Box slots + mesh slots: the top-level BVH's primitive index space (p < Boxes.Count = box p).
+	public int PrimitiveCount => _boxes.Count + _meshes.Count;
+	/// Mesh BVH nodes and triangles of every mesh surface traced so far (binding 20 / 21); only grows.
+	/// GI managers re-upload when BlasVersion changes, into buffers sized from TriangleCapacity.
+	/// Published from RefreshGeometry together with InstanceData, so a compaction that moves BVHs never
+	/// reaches the GPU with instances still pointing at the old offsets.
+	public byte[] BlasNodeData { get { RefreshGeometry(); return _blasNodeData; } }
+	public byte[] TriangleData { get { RefreshGeometry(); return _triangleData; } }
+	public int BlasVersion { get { RefreshGeometry(); return _blasVersion; } }
+	private byte[] _blasNodeData = [], _triangleData = [];
+	private int _blasVersion;
+	private bool _blasDirty;
+	public IReadOnlyList<Light3D> LocalLights => _localLights;
+	public IReadOnlyList<ShaderMaterial> LevelMaterials => _levelMaterials;
+	public DirectionalLight3D Sun { get; private set; }
+	public Godot.Environment Environment { get; private set; }
+
+	public const int DebugOff = 0;
+	public const int DebugGiOnly = 1;
+	public const int DebugRegions = 2;
+
+	private int _debugView;
+	/// Debug view of the level materials: DebugGiOnly = only the GI (indirect) light, without direct
+	/// light; DebugRegions = which RC region shades each point (blend bands show as gradients).
+	public int DebugView
+	{
+		get => _debugView;
+		set
+		{
+			_debugView = value;
+			SetMaterialParam("gi_debug", value);
+		}
+	}
+
+	private int _mode = ModeOff;
+	/// What the level materials sample: ModeOff (engine ambient) or ModeRc.
+	/// What the materials use: Mode, or engine ambient while GiEnabled is off.
+	private int EffectiveMode => _giEnabled ? _mode : ModeOff;
+
+	public int Mode
+	{
+		get => _mode;
+		set
+		{
+			_mode = value;
+			SetMaterialParam("gi_mode", EffectiveMode);
+		}
+	}
+
+	public override void _Ready()
+	{
+		if (Engine.IsEditorHint())
+			return; // [Tool] only for the inspector tooltips
+		Sun = GetNodeOrNull<DirectionalLight3D>(SunPath);
+		Environment = GetNodeOrNull<WorldEnvironment>(WorldEnvironmentPath)?.Environment;
+		long collectStart = System.Diagnostics.Stopwatch.GetTimestamp();
+		_level = GetNodeOrNull(LevelPath);
+		_initialCollect = true;
+		if (_level != null)
+			foreach (Node n in _level.FindChildren("*", "MeshInstance3D", true, false))
+				Register(n as MeshInstance3D);
+		foreach (Node root in GetTree().GetNodesInGroup(GiGroup))
+		{
+			if (root is MeshInstance3D rootMesh)
+				Register(rootMesh);
+			foreach (Node n in root.FindChildren("*", "MeshInstance3D", true, false))
+				Register(n as MeshInstance3D);
+		}
+		_initialCollect = false;
+		GetTree().NodeAdded += OnNodeAdded;
+		GetTree().NodeRemoved += OnNodeRemoved;
+		double collectMs = (System.Diagnostics.Stopwatch.GetTimestamp() - collectStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+		foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
+			if (n is OmniLight3D or SpotLight3D)
+				_localLights.Add((Light3D)n);
+		SetMaterialParam("gi_mode", EffectiveMode);
+		GD.Print($"GI scene: {_boxes.Count} boxes, {_meshes.Count} mesh pieces ({_triangleList.Count / MeshBlas.TriangleStride} of {TriangleCapacity} triangles), " +
+			$"{_untracedTransparent} transparent surfaces lit but not traced, " +
+			$"{_localLights.Count} omni/spot lights, {_levelMaterials.Count} materials");
+		if (_skinnedBones > 0)
+			GD.Print($"GI: skinned meshes: {_skinnedBones} bone pieces before merging -> {_skinnedPieces} traced " +
+				$"(MinBonePieceSize {MinBonePieceSize} m, MergeLeafBones {MergeLeafBones})");
+		GD.Print($"GI: scene collected in {collectMs:0} ms (mesh BVHs {_blasMs:0} ms, texture averages {_textureMs:0} ms)");
+	}
+
+	public override void _ExitTree()
+	{
+		if (Engine.IsEditorHint())
+			return; // [Tool] only for the inspector tooltips
+		GetTree().NodeAdded -= OnNodeAdded;
+		GetTree().NodeRemoved -= OnNodeRemoved;
+	}
+
+	// Nodes entering the tree are registered next frame (once their subtree, skeleton and materials are
+	// in place); leaving nodes are dropped right away.
+	private void OnNodeAdded(Node node)
+	{
+		if (node is MeshInstance3D mi && !_tracked.Contains(mi))
+			_pendingAdd.Add(mi);
+	}
+
+	private void OnNodeRemoved(Node node)
+	{
+		if (node is MeshInstance3D mi)
+		{
+			_pendingAdd.Remove(mi);
+			Unregister(mi);
+		}
+	}
+
+	/// Runs before the GI managers (GiScene comes first in the tree): registers last frame's arrivals and
+	/// drops nodes that were freed without leaving the tree first.
+	public override void _Process(double delta)
+	{
+		if (Engine.IsEditorHint())
+			return; // [Tool] only for the inspector tooltips
+		if (_pendingAdd.Count > 0)
+		{
+			var pending = new List<MeshInstance3D>(_pendingAdd);
+			_pendingAdd.Clear();
+			foreach (MeshInstance3D mi in pending)
+				if (IsInstanceValid(mi) && mi.IsInsideTree() && ShouldTrack(mi))
+					Register(mi);
+		}
+		foreach (MeshInstance3D mi in new List<MeshInstance3D>(_tracked))
+			if (!IsInstanceValid(mi))
+				Unregister(mi);
+	}
+
+	private bool ShouldTrack(MeshInstance3D mi)
+	{
+		if (_level != null && _level.IsAncestorOf(mi))
+			return true;
+		for (Node n = mi; n != null; n = n.GetParent())
+			if (n.IsInGroup(GiGroup))
+				return true;
+		return false;
+	}
+
+	/// The material a surface really uses, seen through our own conversion (a node that left and came
+	/// back still carries the gi_surface material we gave it).
+	private BaseMaterial3D SourceMaterial(Material m)
+	{
+		if (m is BaseMaterial3D b)
+			return b;
+		return m is ShaderMaterial sm && _sourceOf.TryGetValue(sm, out BaseMaterial3D src) ? src : null;
+	}
+
+	private ShaderMaterial Convert(BaseMaterial3D src)
+	{
+		if (_converted.TryGetValue(src, out ShaderMaterial sm))
+			return sm;
+		sm = new ShaderMaterial { Shader = SurfaceShader(src) };
+		sm.SetShaderParameter("albedo", src.AlbedoColor);
+		if (src.AlbedoTexture != null)
+			sm.SetShaderParameter("albedo_texture", src.AlbedoTexture);
+		if (src.NormalEnabled && src.NormalTexture != null)
+		{
+			sm.SetShaderParameter("normal_texture", src.NormalTexture);
+			sm.SetShaderParameter("normal_scale", src.NormalScale);
+		}
+		sm.SetShaderParameter("uv1_scale", src.Uv1Scale);
+		sm.SetShaderParameter("uv1_offset", src.Uv1Offset);
+		sm.SetShaderParameter("alpha_scissor_threshold", src.AlphaScissorThreshold);
+		sm.SetShaderParameter("roughness", src.Roughness);
+		sm.SetShaderParameter("emission_color", src.Emission);
+		sm.SetShaderParameter("emission_energy", (src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f) * _emissionScale);
+		// Everything the GI managers set so far (mode, probe textures, energy, debug view...).
+		foreach (var (name, value) in _materialParams)
+			sm.SetShaderParameter(name, value);
+		_converted[src] = sm;
+		_sourceOf[sm] = src;
+		_levelMaterials.Add(sm);
+		return sm;
+	}
+
+	/// Starts tracking a mesh instance: converts its materials and adds its box / mesh pieces.
+	private void Register(MeshInstance3D mi)
+	{
+		if (mi == null || mi.Mesh == null || !_tracked.Add(mi))
+			return;
+		_structureChanged = true;
+		_snapFrame = ulong.MaxValue;
+		BaseMaterial3D whole = SourceMaterial(mi.MaterialOverride);
+		if (mi.Mesh is BoxMesh box)
+		{
+			BaseMaterial3D src = whole ?? SourceMaterial(mi.GetSurfaceOverrideMaterial(0)) ?? SourceMaterial(box.Material);
+			if (src == null)
+				return;
+			ShaderMaterial sm = Convert(src);
+			mi.SetSurfaceOverrideMaterial(0, sm);
+			if (whole != null)
+				mi.MaterialOverride = null;
+			int slot = _freeBoxes.Count > 0 ? _freeBoxes.Pop() : _boxes.Count < MaxBoxes ? _boxes.Count : -1;
+			if (slot < 0)
+			{
+				GD.PushWarning($"GI: more than {MaxBoxes} boxes; {mi.Name} is lit but not traced.");
+				return;
+			}
+			var source = new BoxSource
+			{
+				Alive = true,
+				Node = mi,
+				Size = box.Size,
+				Albedo = TracedAlbedo(src),
+				Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
+				EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
+				Material = sm,
+			};
+			if (slot == _boxes.Count)
+				_boxes.Add(source);
+			else
+				_boxes[slot] = source;
+
+			if (_initialCollect)
+			{
+				// Probe placement's distance field: the boxes present at start.
+				Transform3D t = mi.GlobalTransform;
+				_sdfBoxes.Add(new Obb
+				{
+					Center = t.Origin,
+					InvRotation = t.Basis.Orthonormalized().Transposed(),
+					Half = t.Basis.Scale.Abs() * box.Size * 0.5f,
+				});
+			}
+			return;
+		}
+
+		// Any other mesh: each surface with a StandardMaterial3D / ORMMaterial3D (material_override,
+		// surface override or the mesh's own material) is converted and traced as its own instance(s).
+		for (int surface = 0; surface < mi.Mesh.GetSurfaceCount(); surface++)
+		{
+			BaseMaterial3D src = whole ?? SourceMaterial(mi.GetSurfaceOverrideMaterial(surface))
+				?? SourceMaterial(mi.Mesh.SurfaceGetMaterial(surface));
+			if (src == null)
+				continue;
+			ShaderMaterial sm = Convert(src);
+			mi.SetSurfaceOverrideMaterial(surface, sm);
+			if (src.Transparency != BaseMaterial3D.TransparencyEnum.Disabled)
+			{
+				// Hair cards, eyelashes, foliage...: mostly see-through, so tracing them as solid
+				// triangles would wrap whatever they cover in an opaque shell. Lit, not traced.
+				if (_initialCollect)
+					_untracedTransparent++;
+				continue;
+			}
+			if (IsSkinned(mi.Mesh, surface))
+			{
+				AddSkinnedSurface(mi, surface, src, sm);
+				continue;
+			}
+			if (!_blasCache.TryGetValue((mi.Mesh, surface), out MeshBlas blas) && !_noRoom.Contains((mi.Mesh, surface)))
+			{
+				long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+				blas = BuildWithinCapacity(() =>
+				{
+					MeshBlas b = MeshBlas.Build(mi.Mesh, surface, _blasNodeList, _triangleList, out string error);
+					return (b == null ? null : new List<MeshBlas> { b }, error);
+				}, $"{mi.Name} surface {surface}", out bool noRoom)?[0];
+				_blasMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+				if (noRoom)
+					_noRoom.Add((mi.Mesh, surface));
+				else
+					_blasCache[(mi.Mesh, surface)] = blas; // null = can't be traced, don't retry
+			}
+			if (blas == null)
+				continue;
+			AddMeshPiece(new MeshSource
+			{
+				Alive = true,
+				Node = mi,
+				Surface = surface,
+				Blas = blas,
+				TwoSided = mi.HasMeta("gi_two_sided") && mi.GetMeta("gi_two_sided").AsBool(),
+				Albedo = TracedAlbedo(src),
+				Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
+				EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
+				Material = sm,
+			});
+		}
+		if (whole != null)
+			mi.MaterialOverride = null; // the per-surface GI materials take over
+	}
+
+	private bool AddMeshPiece(MeshSource piece)
+	{
+		int slot = _freeMeshes.Count > 0 ? _freeMeshes.Pop() : _meshes.Count < MaxMeshInstances ? _meshes.Count : -1;
+		if (slot < 0)
+		{
+			GD.PushWarning($"GI: more than {MaxMeshInstances} mesh pieces; part of {piece.Node.Name} is lit but not traced.");
+			return false;
+		}
+		if (slot == _meshes.Count)
+			_meshes.Add(piece);
+		else
+			_meshes[slot] = piece;
+		piece.Blas.Users++;
+		return true;
+	}
+
+	/// Stops tracing a node: its slots are freed (and parked until reused). Its converted materials stay.
+	private void Unregister(MeshInstance3D mi)
+	{
+		if (!_tracked.Remove(mi))
+			return;
+		_structureChanged = true;
+		_snapFrame = ulong.MaxValue;
+		for (int i = 0; i < _boxes.Count; i++)
+			if (_boxes[i].Alive && _boxes[i].Node == mi)
+			{
+				_boxes[i] = _boxes[i] with { Alive = false };
+				_freeBoxes.Push(i);
+			}
+		for (int i = 0; i < _meshes.Count; i++)
+			if (_meshes[i].Alive && _meshes[i].Node == mi)
+			{
+				_meshes[i] = _meshes[i] with { Alive = false };
+				_freeMeshes.Push(i);
+				if (--_meshes[i].Blas.Users == 0)
+					_noRoom.Clear(); // its space can be reclaimed: what didn't fit before may now
+			}
+	}
+
+	/// Runs a BVH build that appends to the shared node / triangle lists; rolls it back if the result
+	/// doesn't fit TriangleCapacity, then reclaims the BVHs nothing uses any more and tries once more.
+	/// Publishes the new data (BlasVersion) on success. noRoom: failed for lack of space only.
+	private List<MeshBlas> BuildWithinCapacity(Func<(List<MeshBlas>, string)> build, string what, out bool noRoom)
+	{
+		noRoom = false;
+		for (int attempt = 0; ; attempt++)
+		{
+			int nodes0 = _blasNodeList.Count, tris0 = _triangleList.Count;
+			(List<MeshBlas> result, string error) = build();
+			if (result == null || result.Count == 0)
+			{
+				_blasNodeList.RemoveRange(nodes0, _blasNodeList.Count - nodes0); // partial skinned builds
+				_triangleList.RemoveRange(tris0, _triangleList.Count - tris0);
+				GD.PushWarning($"GI: {what} is lit but not traced ({error}).");
+				return null;
+			}
+			int tris = _triangleList.Count / MeshBlas.TriangleStride;
+			int nodes = _blasNodeList.Count / BoxBvh.NodeStride;
+			if (tris <= TriangleCapacity && nodes <= 2 * TriangleCapacity)
+			{
+				PublishBlas();
+				return result;
+			}
+			_blasNodeList.RemoveRange(nodes0, _blasNodeList.Count - nodes0);
+			_triangleList.RemoveRange(tris0, _triangleList.Count - tris0);
+			if (attempt > 0 || !ReclaimUnused())
+			{
+				noRoom = true;
+				GD.PushWarning($"GI: {what} ({tris - tris0 / MeshBlas.TriangleStride} triangles) doesn't fit TriangleCapacity " +
+					$"({TriangleCapacity}, {tris0 / MeshBlas.TriangleStride} in use); it is lit but not traced.");
+				return null;
+			}
+		}
+	}
+
+	private void PublishBlas() => _blasDirty = true; // applied by the next RefreshGeometry
+
+	/// Drops the cached BVHs no live piece uses (removed meshes) and packs the rest to the front of the
+	/// buffers. Moved BVHs only change NodeBase / TriBase: node skip indices and hit ids are relative to
+	/// them, so instances (re-packed next RefreshGeometry) and RC's cached hits stay valid.
+	private bool ReclaimUnused()
+	{
+		int freedTris = 0;
+		foreach (var key in new List<(Mesh, int)>(_blasCache.Keys))
+			if (_blasCache[key] is { Users: 0 } b)
+			{
+				freedTris += b.TriCount;
+				_blasCache.Remove(key);
+			}
+		foreach (var key in new List<(Mesh, int, Skin)>(_skinnedCache.Keys))
+		{
+			Dictionary<int, MeshBlas> pieces = _skinnedCache[key];
+			if (pieces.Count == 0)
+				continue;
+			bool used = false;
+			foreach (MeshBlas p in pieces.Values)
+				used |= p.Users > 0;
+			if (used)
+				continue;
+			foreach (MeshBlas p in pieces.Values)
+				freedTris += p.TriCount;
+			_skinnedCache.Remove(key);
+		}
+		if (freedTris == 0)
+			return false;
+
+		var live = new List<MeshBlas>();
+		foreach (MeshBlas b in _blasCache.Values)
+			if (b != null)
+				live.Add(b);
+		foreach (Dictionary<int, MeshBlas> pieces in _skinnedCache.Values)
+			live.AddRange(pieces.Values);
+		live.Sort((a, b) => a.TriBase.CompareTo(b.TriBase));
+		byte[] nodes = _blasNodeList.ToArray(), tris = _triangleList.ToArray();
+		_blasNodeList.Clear();
+		_triangleList.Clear();
+		foreach (MeshBlas b in live)
+		{
+			int nodeBase = _blasNodeList.Count / BoxBvh.NodeStride, triBase = _triangleList.Count / MeshBlas.TriangleStride;
+			_blasNodeList.AddRange(new ArraySegment<byte>(nodes, b.NodeBase * BoxBvh.NodeStride, b.NodeCount * BoxBvh.NodeStride));
+			_triangleList.AddRange(new ArraySegment<byte>(tris, b.TriBase * MeshBlas.TriangleStride, b.TriCount * MeshBlas.TriangleStride));
+			b.NodeBase = nodeBase;
+			b.TriBase = triBase;
+		}
+		_structureChanged = true;
+		_snapFrame = ulong.MaxValue;
+		PublishBlas();
+		GD.Print($"GI: reclaimed {freedTris} triangles of unused mesh BVHs; {_triangleList.Count / MeshBlas.TriangleStride} of {TriangleCapacity} in use.");
+		return true;
+	}
+
+	private double _blasMs, _textureMs;
+	private int _skinnedBones, _skinnedPieces;
+
+	/// Groups a skinned surface's binds into rigid pieces: binds -> their bones, then, deepest bones first,
+	/// a bone whose piece (world size at load, including what its children already handed it) is smaller
+	/// than MinBonePieceSize (or is a leaf, with MergeLeafBones) hands everything to its parent - if that
+	/// parent has its own triangles in this surface. Each bind maps to its final bone and that
+	/// bone's bind pose (from the skin, or derived from the skeleton rest for bones without one).
+	private Dictionary<int, (int Piece, Transform3D Space)> PlanBonePieces(Skeleton3D skeleton, Transform3D[] bindPoses,
+		int[] bindBones, Transform3D meshToWorld, Dictionary<int, Aabb> bindBounds)
+	{
+		int boneCount = skeleton.GetBoneCount();
+		var boneBox = new Dictionary<int, Aabb>();
+		int anyBind = -1;
+		foreach (var (bind, box) in bindBounds)
+		{
+			if (bind >= bindPoses.Length || bindBones[bind] < 0 || bindBones[bind] >= boneCount)
+				continue;
+			int bone = bindBones[bind];
+			// World size at the rest pose, through the same chain skinning uses (node x bone pose x bind
+			// pose): mesh vertices aren't in the node's units (her armature is scaled 0.005; the bind
+			// poses scale back up), so meshToWorld alone made every piece ~200x too small.
+			Aabb w = (meshToWorld * skeleton.GetBoneGlobalRest(bone) * bindPoses[bind]) * box;
+			boneBox[bone] = boneBox.TryGetValue(bone, out Aabb have) ? have.Merge(w) : w;
+			anyBind = bind;
+		}
+		var plan = new Dictionary<int, (int, Transform3D)>();
+		if (anyBind < 0)
+			return plan;
+		_skinnedBones += boneBox.Count;
+
+		// Deepest bones first, so a merged finger tip has reached the middle segment before that one is
+		// tested (with the tip's triangles included).
+		var depth = new int[boneCount];
+		var order = new List<int>(boneCount);
+		for (int b = 0; b < boneCount; b++)
+		{
+			for (int p = skeleton.GetBoneParent(b); p >= 0; p = skeleton.GetBoneParent(p))
+				depth[b]++;
+			order.Add(b);
+		}
+		order.Sort((a, b) => depth[b].CompareTo(depth[a]));
+		var mergedInto = new int[boneCount];
+		Array.Fill(mergedInto, -1);
+		var isLeaf = new bool[boneCount];
+		Array.Fill(isLeaf, true);
+		for (int b = 0; b < boneCount; b++)
+			if (skeleton.GetBoneParent(b) >= 0)
+				isLeaf[skeleton.GetBoneParent(b)] = false;
+		// Only merge into a parent that has triangles of its own in this surface. Otherwise a piece would
+		// travel up through bones this mesh doesn't use (a hands-only mesh: forearm, upper arm, shoulder)
+		// and end up on a bone that moves nothing like it - both hands met in the spine as one rigid
+		// piece spanning their T-pose.
+		var ownGeometry = new HashSet<int>(boneBox.Keys);
+		float min = MinBonePieceSize;
+		if (min > 0f || MergeLeafBones)
+		{
+			foreach (int bone in order)
+			{
+				int parent = skeleton.GetBoneParent(bone);
+				if (parent < 0 || !ownGeometry.Contains(parent) || !boneBox.TryGetValue(bone, out Aabb box))
+					continue;
+				Vector3 size = box.Size;
+				bool small = Mathf.Max(size.X, Mathf.Max(size.Y, size.Z)) < min;
+				if (!small && !(MergeLeafBones && isLeaf[bone]))
+					continue;
+				boneBox.Remove(bone);
+				boneBox[parent] = boneBox.TryGetValue(parent, out Aabb have) ? have.Merge(box) : box;
+				mergedInto[bone] = parent;
+			}
+		}
+		_skinnedPieces += boneBox.Count;
+
+		// Bind pose of a bone without its own bind: Godot's bind poses are inverse(global rest) x M for a
+		// mesh-to-skeleton offset M shared by all binds; recover M from any bind.
+		var bindOfBone = new Dictionary<int, int>();
+		for (int b = 0; b < bindPoses.Length; b++)
+			if (bindBones[b] >= 0 && !bindOfBone.ContainsKey(bindBones[b]))
+				bindOfBone[bindBones[b]] = b;
+		Transform3D offset = skeleton.GetBoneGlobalRest(bindBones[anyBind]) * bindPoses[anyBind];
+		Transform3D BindPoseOf(int bone) => bindOfBone.TryGetValue(bone, out int b)
+			? bindPoses[b]
+			: skeleton.GetBoneGlobalRest(bone).AffineInverse() * offset;
+
+		foreach (int bind in bindBounds.Keys)
+		{
+			if (bind >= bindPoses.Length || bindBones[bind] < 0 || bindBones[bind] >= boneCount)
+				continue;
+			int bone = bindBones[bind];
+			while (mergedInto[bone] >= 0)
+				bone = mergedInto[bone];
+			plan[bind] = (bone, BindPoseOf(bone));
+		}
+		return plan;
+	}
+
+	private static bool IsSkinned(Mesh mesh, int surface)
+	{
+		return mesh is ArrayMesh am && (am.SurfaceGetFormat(surface) & Mesh.ArrayFormat.FormatBones) != 0;
+	}
+
+	/// A skinned surface: one traced piece per skin bind (rigid approximation, see MeshBlas.BuildSkinned),
+	/// each following its bone. Without a skeleton it is lit but not traced.
+	private void AddSkinnedSurface(MeshInstance3D mi, int surface, BaseMaterial3D src, ShaderMaterial sm)
+	{
+		var skeleton = mi.GetNodeOrNull<Skeleton3D>(mi.Skeleton);
+		if (skeleton == null)
+		{
+			GD.PushWarning($"GI: {mi.Name} is skinned but has no Skeleton3D; it is lit but not traced.");
+			return;
+		}
+		// Skin binds (the mesh's bone indices) -> skeleton bones + bind poses. Without a Skin, Godot binds
+		// every bone with the inverse of its global rest.
+		Skin skin = mi.Skin;
+		int binds = skin != null ? skin.GetBindCount() : skeleton.GetBoneCount();
+		var bindPoses = new Transform3D[binds];
+		var bindBones = new int[binds];
+		for (int b = 0; b < binds; b++)
+		{
+			if (skin != null)
+			{
+				bindPoses[b] = skin.GetBindPose(b);
+				int bone = skin.GetBindBone(b);
+				bindBones[b] = bone >= 0 ? bone : skeleton.FindBone(skin.GetBindName(b));
+			}
+			else
+			{
+				bindPoses[b] = skeleton.GetBoneGlobalRest(b).AffineInverse();
+				bindBones[b] = b;
+			}
+		}
+
+		if (!_skinnedCache.TryGetValue((mi.Mesh, surface, skin), out Dictionary<int, MeshBlas> pieces))
+		{
+			if (_noRoom.Contains((mi.Mesh, surface, skin)))
+				return;
+			long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+			// Piece sizes are measured at the rest pose through the skinning chain, so where the node
+			// stands doesn't matter; its scale does (and is shared by later instances of this mesh).
+			Transform3D meshToWorld = mi.GlobalTransform;
+			Dictionary<int, MeshBlas> built = null;
+			List<MeshBlas> fitted = BuildWithinCapacity(() =>
+			{
+				built = MeshBlas.BuildSkinned(mi.Mesh, surface,
+					bounds => PlanBonePieces(skeleton, bindPoses, bindBones, meshToWorld, bounds),
+					_blasNodeList, _triangleList, out string error);
+				return (built.Count > 0 ? new List<MeshBlas>(built.Values) : null, error);
+			}, $"{mi.Name} surface {surface}", out bool noRoom);
+			pieces = fitted != null ? built : [];
+			_blasMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+			if (noRoom)
+			{
+				_noRoom.Add((mi.Mesh, surface, skin));
+				return;
+			}
+			_skinnedCache[(mi.Mesh, surface, skin)] = pieces;
+		}
+		foreach (var (bone, blas) in pieces)
+		{
+			if (bone < 0 || bone >= skeleton.GetBoneCount())
+				continue;
+			if (!AddMeshPiece(new MeshSource
+			{
+				Alive = true,
+				Node = mi,
+				Surface = surface,
+				Blas = blas,
+				Skeleton = skeleton,
+				Bone = bone,
+				TwoSided = true,
+				Albedo = TracedAlbedo(src),
+				Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
+				EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
+				Material = sm,
+			}))
+				return;
+		}
+	}
+
+
+	private int _untracedTransparent;
+	private readonly Dictionary<string, Shader> _surfaceShaders = [];
+	private readonly Dictionary<Texture2D, Color> _textureAverages = [];
+
+	/// The gi_surface variant matching a source material's transparency and culling: the opaque,
+	/// single-sided one is gi_surface.gdshader, the others are built here from the same include.
+	private Shader SurfaceShader(BaseMaterial3D src)
+	{
+		bool doubleSided = src.CullMode == BaseMaterial3D.CullModeEnum.Disabled;
+		string alpha = src.Transparency switch
+		{
+			BaseMaterial3D.TransparencyEnum.AlphaScissor or BaseMaterial3D.TransparencyEnum.AlphaHash => "scissor",
+			BaseMaterial3D.TransparencyEnum.Alpha => "blend",
+			BaseMaterial3D.TransparencyEnum.AlphaDepthPrePass => "prepass",
+			_ => "",
+		};
+		bool normalMap = src.NormalEnabled && src.NormalTexture != null;
+		string key = alpha + (doubleSided ? "|double" : "") + (normalMap ? "|normal" : "");
+		if (_surfaceShaders.TryGetValue(key, out Shader shader))
+			return shader;
+		if (key == "")
+		{
+			shader = GD.Load<Shader>(GiPaths.Core + "/gi_surface.gdshader");
+		}
+		else
+		{
+			var modes = new List<string>();
+			if (doubleSided)
+				modes.Add("cull_disabled");
+			if (alpha == "prepass")
+				modes.Add("depth_prepass_alpha");
+			var code = new System.Text.StringBuilder("shader_type spatial;\n");
+			if (modes.Count > 0)
+				code.Append($"render_mode {string.Join(", ", modes)};\n");
+			if (doubleSided)
+				code.Append("#define GI_DOUBLE_SIDED\n");
+			if (alpha == "scissor")
+				code.Append("#define GI_ALPHA_SCISSOR\n");
+			else if (alpha != "")
+				code.Append("#define GI_ALPHA_BLEND\n");
+			if (normalMap)
+				code.Append("#define GI_NORMAL_MAP\n");
+			code.Append($"#include \"{GiPaths.Core}/gi_surface.gdshaderinc\"\n");
+			shader = new Shader { Code = code.ToString() };
+		}
+		_surfaceShaders[key] = shader;
+		return shader;
+	}
+
+	/// Linear albedo a surface is traced with: albedo colour x its texture's average colour (weighted by
+	/// texture alpha), so bounce light picks up the material's colour.
+	private Color TracedAlbedo(BaseMaterial3D src)
+	{
+		Color c = src.AlbedoColor.SrgbToLinear();
+		if (src.AlbedoTexture != null)
+		{
+			Color t = TextureAverage(src.AlbedoTexture);
+			c = new Color(c.R * t.R, c.G * t.G, c.B * t.B);
+		}
+		c.A = 1f;
+		return c;
+	}
+
+	private Color TextureAverage(Texture2D tex)
+	{
+		if (_textureAverages.TryGetValue(tex, out Color cached))
+			return cached;
+		long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+		var avg = new Color(1, 1, 1);
+		Image img = tex.GetImage();
+		if (img != null && !img.IsEmpty() && (!img.IsCompressed() || img.Decompress() == Error.Ok))
+		{
+			// 64 x 64 samples is plenty for an average and keeps start-up fast for 4k textures.
+			const int n = 64;
+			int w = img.GetWidth(), h = img.GetHeight();
+			double r = 0, g = 0, b = 0, wsum = 0;
+			for (int y = 0; y < n; y++)
+			for (int x = 0; x < n; x++)
+			{
+				Color p = img.GetPixel(Math.Min((2 * x + 1) * w / (2 * n), w - 1), Math.Min((2 * y + 1) * h / (2 * n), h - 1));
+				Color l = p.SrgbToLinear();
+				r += l.R * p.A;
+				g += l.G * p.A;
+				b += l.B * p.A;
+				wsum += p.A;
+			}
+			if (wsum > 0)
+				avg = new Color((float)(r / wsum), (float)(g / wsum), (float)(b / wsum));
+		}
+		else
+		{
+			GD.PushWarning($"GI: couldn't read {tex.ResourcePath} for its average colour; traced as white.");
+		}
+		_textureAverages[tex] = avg;
+		_textureMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+		return avg;
+	}
+
+	/// Sets a parameter on every GI material, and remembers it for materials converted later.
+	public void SetMaterialParam(string name, Variant value)
+	{
+		_materialParams[name] = value;
+		foreach (ShaderMaterial m in _levelMaterials)
+			m.SetShaderParameter(name, value);
+	}
+
+	/// Distance straight down from p to the first box surface (as placed at load time), or +infinity if
+	/// none within maxDistance. Used to keep probes at walking height in open rooms.
+	public float DistanceBelow(Vector3 p, float maxDistance)
+	{
+		float best = float.PositiveInfinity;
+		foreach (Obb b in _sdfBoxes)
+		{
+			// Ray p + t * (0, -1, 0) against the box, in its local frame.
+			Vector3 o = b.InvRotation * (p - b.Center);
+			Vector3 d = b.InvRotation * Vector3.Down;
+			float t0 = 0f, t1 = maxDistance;
+			bool hit = true;
+			for (int a = 0; a < 3 && hit; a++)
+			{
+				if (Mathf.Abs(d[a]) < 1e-8f)
+				{
+					hit = Mathf.Abs(o[a]) <= b.Half[a];
+					continue;
+				}
+				float ta = (-b.Half[a] - o[a]) / d[a], tb = (b.Half[a] - o[a]) / d[a];
+				t0 = Mathf.Max(t0, Mathf.Min(ta, tb));
+				t1 = Mathf.Min(t1, Mathf.Max(ta, tb));
+				hit = t0 <= t1;
+			}
+			if (hit)
+				best = Mathf.Min(best, t0);
+		}
+		return best;
+	}
+
+	/// Exact signed distance to the nearest box (as placed at load time). Negative inside.
+	public float SceneDistance(Vector3 p)
+	{
+		float best = float.MaxValue;
+		foreach (Obb b in _sdfBoxes)
+			best = Mathf.Min(best, ObbDistance(b, p));
+		return best;
+	}
+
+	/// SceneDistance, exact when below maxDistance; otherwise returns maxDistance. Only looks at boxes
+	/// within maxDistance through a uniform grid, so it's much faster for short ranges (probe placement
+	/// only compares distances with clearances and the far-from-surface limit). Thread-safe.
+	public float SceneDistance(Vector3 p, float maxDistance)
+	{
+		if (_sdfGrid == null)
+			BuildSdfGrid();
+		Vector3 lo = (p - Vector3.One * maxDistance - _sdfGridMin) / SdfGridCell;
+		Vector3 hi = (p + Vector3.One * maxDistance - _sdfGridMin) / SdfGridCell;
+		int x0 = Math.Max(0, (int)Mathf.Floor(lo.X)), x1 = Math.Min(_sdfGridDims.X - 1, (int)Mathf.Floor(hi.X));
+		int y0 = Math.Max(0, (int)Mathf.Floor(lo.Y)), y1 = Math.Min(_sdfGridDims.Y - 1, (int)Mathf.Floor(hi.Y));
+		int z0 = Math.Max(0, (int)Mathf.Floor(lo.Z)), z1 = Math.Min(_sdfGridDims.Z - 1, (int)Mathf.Floor(hi.Z));
+		float best = maxDistance;
+		// Big boxes (floors, walls) sit in many cells: test each box once.
+		Span<ulong> seen = stackalloc ulong[(_sdfBoxes.Count + 63) / 64];
+		for (int z = z0; z <= z1; z++)
+		for (int y = y0; y <= y1; y++)
+		for (int x = x0; x <= x1; x++)
+		{
+			foreach (int i in _sdfGrid[x + _sdfGridDims.X * (y + _sdfGridDims.Y * z)])
+			{
+				ulong bit = 1UL << (i & 63);
+				if ((seen[i >> 6] & bit) != 0)
+					continue;
+				seen[i >> 6] |= bit;
+				best = Mathf.Min(best, ObbDistance(_sdfBoxes[i], p));
+			}
+		}
+		return best;
+	}
+
+	private static float ObbDistance(Obb b, Vector3 p)
+	{
+		Vector3 q = (b.InvRotation * (p - b.Center)).Abs() - b.Half;
+		float outside = new Vector3(Mathf.Max(q.X, 0), Mathf.Max(q.Y, 0), Mathf.Max(q.Z, 0)).Length();
+		float inside = Mathf.Min(Mathf.Max(q.X, Mathf.Max(q.Y, q.Z)), 0);
+		return outside + inside;
+	}
+
+	private const float SdfGridCell = 2f; // m
+	private int[][] _sdfGrid;
+	private Vector3 _sdfGridMin;
+	private Vector3I _sdfGridDims;
+	private readonly object _sdfGridLock = new();
+
+	/// Each box (its world AABB) is listed in every grid cell it overlaps. A box outside the cells a
+	/// query covers is farther than the query's range, so skipping it never changes the result.
+	private void BuildSdfGrid()
+	{
+		lock (_sdfGridLock)
+		{
+			if (_sdfGrid != null)
+				return;
+			var boxLo = new Vector3[_sdfBoxes.Count];
+			var boxHi = new Vector3[_sdfBoxes.Count];
+			Vector3 min = Vector3.Inf, max = -Vector3.Inf;
+			for (int i = 0; i < _sdfBoxes.Count; i++)
+			{
+				Obb b = _sdfBoxes[i];
+				Basis toWorld = b.InvRotation.Transposed();
+				Vector3 half = new Vector3(
+					Mathf.Abs(toWorld.X.X) * b.Half.X + Mathf.Abs(toWorld.Y.X) * b.Half.Y + Mathf.Abs(toWorld.Z.X) * b.Half.Z,
+					Mathf.Abs(toWorld.X.Y) * b.Half.X + Mathf.Abs(toWorld.Y.Y) * b.Half.Y + Mathf.Abs(toWorld.Z.Y) * b.Half.Z,
+					Mathf.Abs(toWorld.X.Z) * b.Half.X + Mathf.Abs(toWorld.Y.Z) * b.Half.Y + Mathf.Abs(toWorld.Z.Z) * b.Half.Z);
+				boxLo[i] = b.Center - half;
+				boxHi[i] = b.Center + half;
+				min = min.Min(boxLo[i]);
+				max = max.Max(boxHi[i]);
+			}
+			if (_sdfBoxes.Count == 0)
+				min = max = Vector3.Zero;
+			_sdfGridMin = min;
+			_sdfGridDims = new Vector3I(
+				Math.Max(1, (int)Mathf.Ceil((max.X - min.X) / SdfGridCell)),
+				Math.Max(1, (int)Mathf.Ceil((max.Y - min.Y) / SdfGridCell)),
+				Math.Max(1, (int)Mathf.Ceil((max.Z - min.Z) / SdfGridCell)));
+			var lists = new List<int>[_sdfGridDims.X * _sdfGridDims.Y * _sdfGridDims.Z];
+			for (int i = 0; i < _sdfBoxes.Count; i++)
+			{
+				Vector3 lo = (boxLo[i] - min) / SdfGridCell, hi = (boxHi[i] - min) / SdfGridCell;
+				for (int z = Math.Max(0, (int)lo.Z); z <= Math.Min(_sdfGridDims.Z - 1, (int)hi.Z); z++)
+				for (int y = Math.Max(0, (int)lo.Y); y <= Math.Min(_sdfGridDims.Y - 1, (int)hi.Y); y++)
+				for (int x = Math.Max(0, (int)lo.X); x <= Math.Min(_sdfGridDims.X - 1, (int)hi.X); x++)
+					(lists[x + _sdfGridDims.X * (y + _sdfGridDims.Y * z)] ??= []).Add(i);
+			}
+			var grid = new int[lists.Length][];
+			for (int c = 0; c < lists.Length; c++)
+				grid[c] = lists[c]?.ToArray() ?? [];
+			_sdfGrid = grid;
+		}
+	}
+
+	// ---------------------------------------------------------------- GPU packing (shared layouts)
+
+	// Per-frame geometry GPU data, refreshed at most once per process frame (RefreshGeometry).
+	private ulong _geometryRefreshFrame = ulong.MaxValue;
+	private int _geometryVersion;
+	private byte[] _boxData = [];
+	private byte[] _instanceData = [];
+	private byte[] _bvhNodes = [];
+	private byte[] _bvhPrims = [];
+	private Transform3D[] _primXf = [];
+
+	/// Increases whenever BoxData / InstanceData / BvhNodes / BvhPrims change (a box or mesh moved, was
+	/// shown/hidden or changed colour). GI managers upload them only when this differs from what they
+	/// uploaded.
+	public int GeometryVersion { get { RefreshGeometry(); return _geometryVersion; } }
+	/// Box buffer (binding 1), in Boxes order (layout in core/gi_geometry.comp). Per box, BoxStride bytes:
+	/// 3 vec4 rows of the affine world_to_local (unit cube), then 6 halves: albedo rgb (linear),
+	/// emission rgb (linear * energy), 2 halves padding.
+	public byte[] BoxData { get { RefreshGeometry(); return _boxData; } }
+	/// Mesh instance buffer (binding 19), in Meshes order: InstanceStride bytes each, laid out like a box
+	/// (world_to_local in mesh space) plus the surface's BVH node / triangle offsets.
+	public byte[] InstanceData { get { RefreshGeometry(); return _instanceData; } }
+	/// Top-level BVH node buffer (binding 15, BoxBvh.NodeStride bytes per node).
+	public byte[] BvhNodes { get { RefreshGeometry(); return _bvhNodes; } }
+	/// Top-level leaf primitive list (binding 16): uint primitive index per entry (boxes, then meshes).
+	public byte[] BvhPrims { get { RefreshGeometry(); return _bvhPrims; } }
+
+	/// The colours box i is traced with: linear albedo and emission * energy (black when hidden).
+	public void BoxColors(int i, out Color albedo, out Color emission)
+	{
+		Snapshot();
+		albedo = _primAlbedo[i];
+		emission = _primEmission[i];
+	}
+
+	/// The colours mesh surface i is traced with (black when hidden).
+	public void MeshColors(int i, out Color albedo, out Color emission)
+	{
+		Snapshot();
+		albedo = _primAlbedo[_boxes.Count + i];
+		emission = _primEmission[_boxes.Count + i];
+	}
+
+	/// Box i's node transform this frame (alive boxes only).
+	public Transform3D BoxTransform(int i)
+	{
+		Snapshot();
+		return _boxXf[i];
+	}
+
+	/// Whether primitive `slot` (boxes, then meshes) is visible in the tree this frame.
+	public bool PrimVisible(int slot)
+	{
+		Snapshot();
+		return _primVisible[slot];
+	}
+
+	/// Every local light packed with WriteLight (LightFloats each, in LocalLights order), this frame.
+	/// A new array each frame: callers may keep it as their previous-frame signature.
+	public float[] LightSignature
+	{
+		get
+		{
+			Snapshot();
+			return _lightSig;
+		}
+	}
+
+	private ulong _snapFrame = ulong.MaxValue;
+	private Transform3D[] _boxXf = [];
+	private bool[] _primVisible = [];
+	private Color[] _primAlbedo = [], _primEmission = [];
+	private float[] _lightSig = [];
+
+	/// Reads what the GI managers and RefreshGeometry need from the scene tree once per frame (each
+	/// property read is an engine call; change detection and the geometry upload used to repeat them).
+	private void Snapshot()
+	{
+		ulong frame = Engine.GetProcessFrames();
+		int boxes = _boxes.Count, prims = boxes + _meshes.Count;
+		if (frame == _snapFrame && _primVisible.Length == prims && _lightSig.Length == _localLights.Count * LightFloats)
+			return;
+		_snapFrame = frame;
+		if (_primVisible.Length != prims)
+		{
+			_primVisible = new bool[prims];
+			_primAlbedo = new Color[prims];
+			_primEmission = new Color[prims];
+		}
+		if (_boxXf.Length != boxes)
+			_boxXf = new Transform3D[boxes];
+		for (int i = 0; i < boxes; i++)
+		{
+			BoxSource b = _boxes[i];
+			bool alive = b.Alive && IsInstanceValid(b.Node);
+			bool visible = alive && b.Node.IsVisibleInTree();
+			if (alive)
+				_boxXf[i] = b.Node.GlobalTransform;
+			_primVisible[i] = visible;
+			TracedColors(visible, b.Albedo, b.Emission, b.EmissionEnergy, out _primAlbedo[i], out _primEmission[i]);
+		}
+		Node lastNode = null;
+		bool lastVisible = false;
+		for (int i = 0; i < _meshes.Count; i++)
+		{
+			MeshSource m = _meshes[i];
+			bool visible = false;
+			if (m.Alive && IsInstanceValid(m.Node))
+			{
+				if (m.Node != lastNode) // a skinned mesh's bone pieces share their node
+				{
+					lastNode = m.Node;
+					lastVisible = m.Node.IsVisibleInTree();
+				}
+				visible = lastVisible;
+			}
+			_primVisible[boxes + i] = visible;
+			TracedColors(visible, m.Albedo, m.Emission, m.EmissionEnergy, out _primAlbedo[boxes + i], out _primEmission[boxes + i],
+				m.Skeleton != null);
+		}
+		var sig = new float[_localLights.Count * LightFloats];
+		for (int i = 0; i < _localLights.Count; i++)
+			WriteLight(_localLights[i], sig, i * LightFloats);
+		_lightSig = sig;
+		ReadSky(out _skyTop, out _skyHorizon, out _skyGround);
+	}
+
+	private Color _skyTop, _skyHorizon, _skyGround;
+
+	private void TracedColors(bool visible, Color baseAlbedo, Color baseEmission, float energy, out Color albedo, out Color emission,
+		bool character = false)
+	{
+		albedo = visible ? baseAlbedo : new Color(0, 0, 0);
+		if (!ColorTransfer || (character && !CharacterColorTransfer))
+		{
+			// Grey of the same (linear) luminance: same amount of bounce light, no tint.
+			float y = 0.2126f * albedo.R + 0.7152f * albedo.G + 0.0722f * albedo.B;
+			albedo = new Color(y, y, y, albedo.A);
+		}
+		float e = visible ? energy * _emissionScale : 0;
+		emission = new Color(baseEmission.R * e, baseEmission.G * e, baseEmission.B * e);
+	}
+
+	/// Mesh instance i's current local-to-world transform: its node's, times the bone's pose (relative to
+	/// the skeleton) for skinned pieces, as Godot's skinning applies them.
+	public Transform3D MeshTransform(int i)
+	{
+		RefreshMeshTransforms();
+		return _meshXf[i];
+	}
+
+	private Transform3D[] _meshXf;
+	private bool[] _meshXfFresh = [];
+	private ulong _meshXfFrame = ulong.MaxValue;
+
+	/// Once per frame: rigid meshes every frame, skinned pieces every SkinnedUpdateInterval frames (bone
+	/// poses read once here instead of by every user).
+	private void RefreshMeshTransforms()
+	{
+		ulong frame = Engine.GetProcessFrames();
+		if (frame == _meshXfFrame)
+			return;
+		_meshXfFrame = frame;
+		if (_meshXf == null || _meshXf.Length != _meshes.Count)
+		{
+			var grown = new Transform3D[_meshes.Count];
+			if (_meshXf != null)
+				Array.Copy(_meshXf, grown, Math.Min(_meshXf.Length, grown.Length));
+			_meshXf = grown;
+			_meshXfFresh = new bool[_meshes.Count];
+		}
+		bool skinnedDue = frame % (ulong)Math.Max(SkinnedUpdateInterval, 1) == 0;
+		for (int i = 0; i < _meshes.Count; i++)
+		{
+			MeshSource m = _meshes[i];
+			if (!m.Alive || !IsInstanceValid(m.Node))
+			{
+				_meshXfFresh[i] = false; // a reused slot reads its pose straight away
+				continue;
+			}
+			bool skinned = m.Skeleton != null && IsInstanceValid(m.Skeleton);
+			if (skinned && !skinnedDue && _meshXfFresh[i])
+				continue;
+			_meshXfFresh[i] = true;
+			Transform3D xf = m.Node.GlobalTransform;
+			_meshXf[i] = skinned ? xf * m.Skeleton.GetBoneGlobalPose(m.Bone) : xf;
+		}
+	}
+
+	/// Skinned pieces (characters): they don't affect RC's merge masks and visibility maps (MESH_DYNAMIC).
+	public bool IsSkinnedNode(Node node)
+	{
+		foreach (MeshSource m in _meshes)
+			if (m.Alive && m.Node == node)
+				return m.Skeleton != null;
+		return false;
+	}
+
+	/// World AABB of mesh instance i placed at `xf` (from MeshTransform).
+	public Aabb MeshBounds(int i, Transform3D xf)
+	{
+		MeshBlas b = _meshes[i].Blas;
+		return xf * new Aabb(b.Lo, b.Hi - b.Lo);
+	}
+
+	/// Re-packs boxes and mesh instances once per frame. The top-level BVH is rebuilt only when a
+	/// transform changed or something was added / removed; the version only increases when the packed
+	/// data differs. Dead slots are parked (their transform maps everything far outside them) and left
+	/// out of the top-level BVH.
+	private void RefreshGeometry()
+	{
+		ulong frame = Engine.GetProcessFrames();
+		if (frame == _geometryRefreshFrame)
+			return;
+		_geometryRefreshFrame = frame;
+		if (_blasDirty)
+		{
+			_blasDirty = false;
+			_blasNodeData = _blasNodeList.ToArray();
+			_triangleData = _triangleList.ToArray();
+			_blasVersion++;
+			_structureChanged = true; // compaction may have moved surfaces' NodeBase / TriBase: repack all
+		}
+
+		int boxes = _boxes.Count, meshes = _meshes.Count, prims = boxes + meshes;
+		Snapshot();
+		bool structural = _structureChanged || _primXf.Length != prims || _boxData.Length != boxes * BoxStride
+			|| _instanceData.Length != meshes * InstanceStride;
+		_structureChanged = false;
+		if (_primXf.Length != prims)
+		{
+			_primXf = new Transform3D[prims];
+			_primAlive = new bool[prims];
+			_packedAlbedo = new Color[prims];
+			_packedEmission = new Color[prims];
+		}
+
+		// What changed since the last pack: only those primitives are re-packed, and the top-level BVH is
+		// refitted (not rebuilt) when the same primitives just moved - every few frames while a character
+		// animates. Exact comparisons: a static node recomputes the identical transform.
+		_dirtyPrims.Clear();
+		bool moved = structural, aliveChanged = false;
+		for (int i = 0; i < prims; i++)
+		{
+			bool isBox = i < boxes;
+			bool alive = isBox
+				? _boxes[i].Alive && IsInstanceValid(_boxes[i].Node)
+				: _meshes[i - boxes].Alive && IsInstanceValid(_meshes[i - boxes].Node);
+			Transform3D xf = default;
+			if (alive)
+				xf = isBox ? _boxXf[i] * new Transform3D(Basis.FromScale(_boxes[i].Size), Vector3.Zero) : MeshTransform(i - boxes);
+			bool dirty = structural;
+			if (alive != _primAlive[i])
+			{
+				aliveChanged = dirty = true;
+			}
+			else if (alive && xf != _primXf[i])
+			{
+				moved = dirty = true;
+			}
+			else if (alive && (_primAlbedo[i] != _packedAlbedo[i] || _primEmission[i] != _packedEmission[i]))
+			{
+				dirty = true;
+			}
+			_primAlive[i] = alive;
+			if (alive)
+				_primXf[i] = xf;
+			if (dirty)
+				_dirtyPrims.Add(i);
+		}
+
+		if (_dirtyPrims.Count > 0)
+		{
+			// New arrays: the render thread may still be uploading the previous ones.
+			byte[] boxBytes = structural ? new byte[boxes * BoxStride] : (byte[])_boxData.Clone();
+			byte[] instBytes = structural ? new byte[meshes * InstanceStride] : (byte[])_instanceData.Clone();
+			foreach (int i in _dirtyPrims)
+			{
+				_packedAlbedo[i] = _primAlbedo[i];
+				_packedEmission[i] = _primEmission[i];
+				if (i < boxes)
+				{
+					Span<byte> dst = boxBytes.AsSpan(i * BoxStride, BoxStride);
+					if (!_primAlive[i])
+						WriteParked(dst);
+					else
+						WriteRowsAndColors(dst, _primXf[i].AffineInverse(), _primAlbedo[i], _primEmission[i]);
+					continue;
+				}
+				int m = i - boxes;
+				Span<byte> inst = instBytes.AsSpan(m * InstanceStride, InstanceStride);
+				if (!_primAlive[i])
+				{
+					WriteParked(inst);
+					continue;
+				}
+				WriteRowsAndColors(inst, _primXf[i].AffineInverse(), _primAlbedo[i], _primEmission[i]);
+				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(64), _meshes[m].Blas.NodeBase);
+				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(68), _meshes[m].Blas.TriBase);
+				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(72), // MESH_TWO_SIDED | MESH_DYNAMIC
+					(_meshes[m].TwoSided ? 1 : 0) | (_meshes[m].Skeleton != null ? 2 : 0));
+			}
+			_boxData = boxBytes;
+			_instanceData = instBytes;
+			_geometryVersion++;
+		}
+
+		if (!moved && !aliveChanged)
+			return;
+		if (_primLo.Length != prims)
+		{
+			_primLo = new Vector3[prims];
+			_primHi = new Vector3[prims];
+		}
+		int aliveCount = 0;
+		for (int i = 0; i < prims; i++)
+		{
+			if (!_primAlive[i])
+				continue;
+			aliveCount++;
+			if (i < boxes)
+			{
+				BoxBvh.BoxBounds(_primXf[i], out _primLo[i], out _primHi[i]);
+			}
+			else
+			{
+				Aabb w = MeshBounds(i - boxes, _primXf[i]).Grow(1e-3f);
+				_primLo[i] = w.Position;
+				_primHi[i] = w.End;
+			}
+		}
+		if (!structural && !aliveChanged && _bvhBuilt && _bvhRefits < BvhRefitsBeforeRebuild)
+		{
+			_bvhNodes = BoxBvh.Refit(_bvhNodes, _bvhPrims, _primLo, _primHi);
+			_bvhRefits++;
+			return;
+		}
+		_bvhRefits = 0;
+		_bvhBuilt = aliveCount > 0;
+		if (aliveCount == 0)
+		{
+			_bvhNodes = EmptyBvh();
+			_bvhPrims = new byte[4];
+			return;
+		}
+		var lo = new Vector3[aliveCount];
+		var hi = new Vector3[aliveCount];
+		var primOf = new int[aliveCount];
+		for (int i = 0, k = 0; i < prims; i++)
+		{
+			if (!_primAlive[i])
+				continue;
+			lo[k] = _primLo[i];
+			hi[k] = _primHi[i];
+			primOf[k++] = i;
+		}
+		var order = new int[aliveCount];
+		_bvhNodes = BoxBvh.Build(lo, hi, order);
+		_bvhPrims = new byte[order.Length * 4];
+		for (int k = 0; k < order.Length; k++)
+			BinaryPrimitives.WriteInt32LittleEndian(_bvhPrims.AsSpan(k * 4), primOf[order[k]]);
+	}
+
+	/// Refits in a row before a full rebuild: a refitted tree loosens as things move away from where it
+	/// was built (a character crossing a room stretches the nodes it started in).
+	private const int BvhRefitsBeforeRebuild = 30;
+	private int _bvhRefits;
+	private bool _bvhBuilt;
+	private bool[] _primAlive = [];
+	private Color[] _packedAlbedo = [], _packedEmission = [];
+	private Vector3[] _primLo = [], _primHi = [];
+	private readonly List<int> _dirtyPrims = [];
+
+	/// A dead slot: world_to_local sends every point to (1e6, 1e6, 1e6) and every direction to 0, so no
+	/// ray can hit it (a RC ray whose cached hit pointed at it just misses until its area is re-traced).
+	private static void WriteParked(Span<byte> dst)
+	{
+		dst.Clear();
+		for (int row = 0; row < 3; row++)
+			BinaryPrimitives.WriteSingleLittleEndian(dst.Slice(row * 16 + 12), 1e6f);
+	}
+
+	/// One node that no ray enters (inverted bounds), skip = 1 = node count: traversal ends at once.
+	private static byte[] EmptyBvh()
+	{
+		var b = new byte[BoxBvh.NodeStride];
+		for (int k = 0; k < 3; k++)
+		{
+			BinaryPrimitives.WriteSingleLittleEndian(b.AsSpan(k * 4), 1e30f);
+			BinaryPrimitives.WriteSingleLittleEndian(b.AsSpan(16 + k * 4), -1e30f);
+		}
+		BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(12), 1);
+		return b;
+	}
+
+	/// 3 vec4 rows of the affine world_to_local, then 8 halves: albedo rgb, emission rgb, 2 padding.
+	private static void WriteRowsAndColors(Span<byte> dst, Transform3D w2l, Color albedo, Color emission)
+	{
+		for (int row = 0; row < 3; row++)
+		{
+			Span<byte> r = dst.Slice(row * 16, 16);
+			BinaryPrimitives.WriteSingleLittleEndian(r, w2l.Basis.X[row]);
+			BinaryPrimitives.WriteSingleLittleEndian(r.Slice(4), w2l.Basis.Y[row]);
+			BinaryPrimitives.WriteSingleLittleEndian(r.Slice(8), w2l.Basis.Z[row]);
+			BinaryPrimitives.WriteSingleLittleEndian(r.Slice(12), w2l.Origin[row]);
+		}
+		Span<float> halves = stackalloc float[8] { albedo.R, albedo.G, albedo.B, emission.R, emission.G, emission.B, 0, 0 };
+		Span<byte> c = dst.Slice(48, 16);
+		for (int k = 0; k < 8; k++)
+			BinaryPrimitives.WriteHalfLittleEndian(c.Slice(k * 2), (Half)Mathf.Min(halves[k], 65000f));
+	}
+
+	/// Writes one light's GPU data (4 vec4) at f[o..o+15]; all zero if it doesn't feed GI.
+	/// Layout: position+range, colour+decay, spot direction+cos(angle) (w < -1.5 = omni), x cone exponent.
+	/// f[o+15] = 1 marks a contributing light (ignored by the GPU).
+	public bool WriteLight(Light3D light, float[] f, int o)
+	{
+		Array.Clear(f, o, LightFloats);
+		if (!IncludeLocalLights || !IsInstanceValid(light) || !light.IsVisibleInTree() || light.LightBakeMode == Light3D.BakeMode.Disabled)
+			return false;
+
+		float range, decay, cosCone = -2f, coneExp = 1f;
+		Vector3 dir = Vector3.Zero;
+		if (light is SpotLight3D spot)
+		{
+			range = spot.SpotRange;
+			decay = spot.SpotAttenuation;
+			cosCone = Mathf.Cos(Mathf.DegToRad(spot.SpotAngle));
+			coneExp = 1f / Mathf.Max(spot.SpotAngleAttenuation, 1e-4f);
+			dir = -spot.GlobalBasis.Z.Normalized(); // spots shine along -Z
+		}
+		else
+		{
+			var omni = (OmniLight3D)light;
+			range = omni.OmniRange;
+			decay = omni.OmniAttenuation;
+		}
+
+		// Godot multiplies non-physical light energy by PI (the diffuse BRDF divides it back out).
+		Color c = light.LightColor.SrgbToLinear() * (light.LightEnergy * Mathf.Pi * light.LightIndirectEnergy);
+		PutVec4(f, o + 0, light.GlobalPosition, range);
+		f[o + 4] = c.R; f[o + 5] = c.G; f[o + 6] = c.B; f[o + 7] = decay;
+		PutVec4(f, o + 8, dir, cosCone);
+		f[o + 12] = coneExp;
+		f[o + 15] = 1f;
+		return true;
+	}
+
+	public byte[] PackLights(out int count)
+	{
+		float[] sig = LightSignature;
+		count = 0;
+		for (int o = 0; o < sig.Length; o += LightFloats)
+			if (sig[o + 15] > 0.5f && count < MaxLights)
+				count++;
+		var f = new float[Mathf.Max(count, 1) * LightFloats];
+		int k = 0;
+		for (int o = 0; o < sig.Length && k < count; o += LightFloats)
+			if (sig[o + 15] > 0.5f) // contributing (WriteLight)
+				Array.Copy(sig, o, f, k++ * LightFloats, LightFloats);
+		return ToBytes(f);
+	}
+
+	public bool SunOn => Sun != null && Sun.IsVisibleInTree() && Sun.LightBakeMode != Light3D.BakeMode.Disabled;
+
+	/// Direction toward the sun (light travels along the node's -Z).
+	public Vector3 SunDirection => SunOn ? Sun.GlobalBasis.Z.Normalized() : Vector3.Up;
+
+	/// Linear colour * energy * PI * indirect energy (Godot's non-physical light units).
+	public Color SunColor => SunOn ? Sun.LightColor.SrgbToLinear() * (Sun.LightEnergy * Mathf.Pi * Sun.LightIndirectEnergy) : new Color(0, 0, 0);
+
+	/// Linear sky colours * sky energy: from the environment's ProceduralSkyMaterial, or its background
+	/// colour when the background is a plain colour (e.g. underground levels).
+	public void GetSky(out Color top, out Color horizon, out Color ground)
+	{
+		Snapshot();
+		top = _skyTop;
+		horizon = _skyHorizon;
+		ground = _skyGround;
+	}
+
+	private void ReadSky(out Color top, out Color horizon, out Color ground)
+	{
+		Color t = new(0.25f, 0.45f, 0.8f), h = new(0.65f, 0.72f, 0.8f), g = new(0.2f, 0.18f, 0.16f);
+		float energy = 1f;
+		if (Environment != null && Environment.BackgroundMode == Godot.Environment.BGMode.Color)
+		{
+			t = h = g = Environment.BackgroundColor;
+			energy = Environment.BackgroundEnergyMultiplier;
+		}
+		else if (Environment?.Sky?.SkyMaterial is ProceduralSkyMaterial psm)
+		{
+			t = psm.SkyTopColor;
+			h = psm.SkyHorizonColor;
+			g = psm.GroundBottomColor;
+			energy = psm.SkyEnergyMultiplier;
+		}
+		top = t.SrgbToLinear() * energy;
+		horizon = h.SrgbToLinear() * energy;
+		ground = g.SrgbToLinear() * energy;
+	}
+
+	public float[] SunSignature()
+	{
+		var sig = new float[7];
+		if (!SunOn)
+			return sig;
+		Vector3 d = Sun.GlobalBasis.Z;
+		Color c = Sun.LightColor * (Sun.LightEnergy * Sun.LightIndirectEnergy);
+		sig[0] = d.X; sig[1] = d.Y; sig[2] = d.Z; sig[3] = c.R; sig[4] = c.G; sig[5] = c.B; sig[6] = 1;
+		return sig;
+	}
+
+	// ---------------------------------------------------------------- helpers
+
+	public static void PutVec4(float[] f, int o, Vector3 v, float w)
+	{
+		f[o] = v.X; f[o + 1] = v.Y; f[o + 2] = v.Z; f[o + 3] = w;
+	}
+
+	public static void PutColor(float[] f, int o, Color c, float scale)
+	{
+		f[o] = c.R * scale; f[o + 1] = c.G * scale; f[o + 2] = c.B * scale; f[o + 3] = 1;
+	}
+
+	public static byte[] ToBytes(float[] f)
+	{
+		var bytes = new byte[f.Length * 4];
+		Buffer.BlockCopy(f, 0, bytes, 0, bytes.Length);
+		return bytes;
+	}
+}

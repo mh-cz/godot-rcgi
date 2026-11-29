@@ -1,0 +1,94 @@
+// Pass 2 (per region, top level down to 0, listed probes only): rays_merged = rays_raw + far light.
+// Where a ray of entry c missed inside its interval, add what the upper entry found: trilinear over
+// the 8 surrounding upper probes, each averaging the 4 child directions of this ray's direction.
+// Neighbours are masked out (cached masks, refreshed only near moved boxes) when
+//   - links: a wall lies between the probe centres, or
+//   - parallax (levels < misc2.y): a wall lies between this ray's interval end and the
+//     neighbour's ray start (visibility half of the "bilinear fix").
+// If every neighbour is blocked, nothing from farther away is added. A region's top level is copied.
+// Raw and merged are separate so probes that were not re-traced this frame merge correctly.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform Push {
+	ivec4 cascade; // x = entry being merged into (reads its upper entry), y/z = work-list offset/count
+}
+pc;
+
+// This frame's work list: probe indices per cascade (bricks picked by RcManager.BuildWorkList).
+// trace, merge and irradiance only process listed probes; push constant y/z = list offset/count.
+layout(set = 0, binding = 13, std430) restrict readonly buffer WorkList {
+	int work_list[];
+};
+
+layout(set = 0, binding = 2, std430) restrict readonly buffer RaysRaw {
+	uint rays_raw[];
+};
+
+layout(set = 0, binding = 10, std430) restrict buffer RaysMerged {
+	uint rays_merged[];
+};
+
+layout(set = 0, binding = 7, std430) restrict readonly buffer Links {
+	uint links[]; // per lower probe: bit i = upper neighbour i visible from the probe centre
+};
+
+layout(set = 0, binding = 11, std430) restrict readonly buffer ParallaxMasks {
+	uint parallax_masks[]; // per lower ray, one byte each (4 per uint): bit i = upper neighbour i's ray start visible from the ray end
+};
+
+void main() {
+	int c = pc.cascade.x;
+	int res = c_dir_res(c);
+	int dirs = res * res;
+	int idx = int(flat_group() * 64u + gl_LocalInvocationID.x);
+	int entry = idx / dirs;
+	if (entry >= pc.cascade.z) {
+		return;
+	}
+	int probe = work_list[pc.cascade.y + entry] & 0xFFFFFF; // top 8 bits: irradiance hysteresis (level 0)
+	int d = idx % dirs;
+	int out_index = c_ray_offset(c) + probe * dirs + d;
+	uint raw = rays_raw[out_index];
+	if (c_upper(c) < 0 || ray_state(raw) != RAY_MISS) {
+		rays_merged[out_index] = raw; // top cascade, or opaque hit
+		return;
+	}
+
+	ivec2 t = ivec2(d % res, d / res);
+	vec3 pos = probe_world(c, probe);
+
+	int u = c_upper(c);
+	int ures = c_dir_res(u);
+	vec3 alpha;
+	ivec3 base = upper_base(c, pos, alpha);
+	ivec2 child = t * 2;
+
+	uint mask = 0xFFu;
+	if (params.misc.w > 0.5) {
+		mask &= links[c_link_offset(c) + probe];
+	}
+	if (float(c_level(c)) < params.misc2.y) {
+		mask &= parallax_mask(parallax_masks[out_index >> 2], out_index);
+	}
+
+	vec3 sum = vec3(0.0);
+	float wsum = 0.0;
+	for (int i = 0; i < 8; i++) {
+		if (((mask >> uint(i)) & 1u) == 0u) {
+			continue;
+		}
+		ivec3 off = ivec3(i, i >> 1, i >> 2) & 1;
+		vec3 tri = mix(1.0 - alpha, alpha, vec3(off));
+		float w = tri.x * tri.y * tri.z;
+		int ubase = c_ray_offset(u) + c_probe_index(u, base + off) * ures * ures;
+		vec3 avg = 0.25 * (ray_rgb(rays_merged[ubase + child.y * ures + child.x])
+				+ ray_rgb(rays_merged[ubase + child.y * ures + child.x + 1])
+				+ ray_rgb(rays_merged[ubase + (child.y + 1) * ures + child.x])
+				+ ray_rgb(rays_merged[ubase + (child.y + 1) * ures + child.x + 1]));
+		sum += avg * w;
+		wsum += w;
+	}
+	vec3 far_light = wsum > 1e-4 ? sum / wsum : vec3(0.0);
+	rays_merged[out_index] = pack_ray(ray_rgb(raw) + far_light, RAY_MISS);
+}

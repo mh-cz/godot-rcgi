@@ -1,0 +1,88 @@
+// Pass 3 (per region, listed level-0 probes only): turn each probe's merged radiance into an octahedral irradiance tile (cosine-
+// weighted average over its directions, = irradiance / PI as Godot's ambient expects).
+// Alpha = probe valid (active, and not inside geometry that moved onto it).
+
+// IRR_PROBES probes per workgroup (RcManager.IrrProbesPerGroup), one thread per output texel: with
+// RC_N0 = 4 a probe alone would make a 16-thread group, leaving most of a GPU wave idle. Each thread
+// loads one ray into shared memory, then sums its probe's rays from there.
+#define IRR_PROBES 4
+#define IRR_DIRS (RC_N0 * RC_N0)
+layout(local_size_x = IRR_DIRS * IRR_PROBES, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform Push {
+	ivec4 job; // x = level-0 cascade entry of the region, y/z = work-list offset/count
+}
+pc;
+
+// This frame's work list: probe indices per cascade (bricks picked by RcManager.BuildWorkList).
+// trace, merge and irradiance only process listed probes; push constant y/z = list offset/count.
+layout(set = 0, binding = 13, std430) restrict readonly buffer WorkList {
+	int work_list[];
+};
+
+layout(set = 0, binding = 2, std430) restrict readonly buffer RaysRaw {
+	uint rays_raw[]; // for the ray state (inside-geometry test)
+};
+
+layout(set = 0, binding = 10, std430) restrict readonly buffer RaysMerged {
+	uint rays_merged[];
+};
+
+layout(set = 0, binding = 3, rgba16f) uniform restrict image2D irradiance_atlas;
+
+shared vec3 s_radiance[IRR_PROBES * IRR_DIRS];
+shared vec3 s_dir[IRR_DIRS];
+shared uint s_inside[IRR_PROBES];
+
+void main() {
+	int local = int(gl_LocalInvocationID.x);
+	int slot = local / IRR_DIRS;
+	int texel = local % IRR_DIRS; // = y * RC_N0 + x, also this thread's ray index within the probe
+	int entry = int(flat_group()) * IRR_PROBES + slot;
+	int c = pc.job.x;
+	// Merge-list entry: probe index in the low 24 bits, this update's hysteresis x 255 in the top 8
+	// (RcManager: the global Hysteresis, or CharacterHysteresis where only characters changed things).
+	int item = entry < pc.job.z ? work_list[pc.job.y + entry] : 0;
+	int probe = item & 0xFFFFFF;
+	bool live = entry < pc.job.z && probe_active(c, probe); // disabled probes have no atlas tile
+	const int res = RC_N0;
+	ivec2 tex = ivec2(texel % res, texel / res);
+	vec3 n = dir_from_texel(tex, res);
+	if (slot == 0) {
+		s_dir[texel] = n;
+	}
+	if (texel == 0) {
+		s_inside[slot] = 0u;
+	}
+	barrier();
+
+	int base = c_ray_offset(c) + probe * IRR_DIRS;
+	vec3 radiance = vec3(0.0);
+	if (live) {
+		radiance = ray_rgb(rays_merged[base + texel]);
+		if (ray_state(rays_raw[base + texel]) == RAY_INSIDE) {
+			atomicAdd(s_inside[slot], 1u); // ray started inside geometry
+		}
+	}
+	s_radiance[local] = radiance;
+	barrier();
+	if (!live) {
+		return;
+	}
+
+	vec3 acc = vec3(0.0);
+	float wsum = 0.0;
+	for (int i = 0; i < IRR_DIRS; i++) {
+		float w = max(dot(n, s_dir[i]), 0.0);
+		acc += s_radiance[slot * IRR_DIRS + i] * w;
+		wsum += w;
+	}
+	vec3 result = wsum > 0.0 ? acc / wsum : vec3(0.0);
+	float valid = float(s_inside[slot]) < float(IRR_DIRS) * params.misc.x ? 1.0 : 0.0;
+
+	float hysteresis = float((item >> 24) & 0xFF) / 255.0;
+	ivec2 coord = probe_tile(c_pd_offset(c) + probe) + tex;
+	vec4 prev = imageLoad(irradiance_atlas, coord);
+	float h = prev.a > 0.0 ? hysteresis : 0.0;
+	imageStore(irradiance_atlas, coord, vec4(mix(result, prev.rgb, h), valid));
+}

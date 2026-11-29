@@ -1,0 +1,61 @@
+// Cached merge masks, part 2 (only for probes in the dirty list): for every direction of each listed
+// probe of entry c (not a region's top level), test the segment from the ray's interval end
+// E = pos + dir * t_end(c) to each upper neighbour's ray start S = upper_pos + dir * t_start(upper). Bit i set = S visible from E.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform Push {
+	ivec4 job; // x = lower cascade entry, y = first entry in the dirty list, z = entry count
+}
+pc;
+
+layout(set = 0, binding = 11, std430) restrict buffer ParallaxMasks {
+	uint parallax_masks[]; // one byte per ray, 4 per uint (written with atomics)
+};
+
+layout(set = 0, binding = 12, std430) restrict readonly buffer DirtyList {
+	int dirty_list[];
+};
+
+// Neighbouring rays share a uint, so replace only this ray's byte.
+void store_mask(int ray, uint mask) {
+	uint shift = uint(ray & 3) * 8u;
+	atomicAnd(parallax_masks[ray >> 2], ~(0xFFu << shift));
+	atomicOr(parallax_masks[ray >> 2], mask << shift);
+}
+
+void main() {
+	int c = pc.job.x;
+	int res = c_dir_res(c);
+	int dirs = res * res;
+	int idx = int(flat_group() * 64u + gl_LocalInvocationID.x);
+	int entry = idx / dirs;
+	if (entry >= pc.job.z) {
+		return;
+	}
+	int probe = dirty_list[pc.job.y + entry];
+	int d = idx % dirs;
+	int out_index = c_ray_offset(c) + probe * dirs + d;
+	if (!probe_active(c, probe)) {
+		store_mask(out_index, 0u);
+		return;
+	}
+	vec3 pos = probe_world(c, probe);
+	vec3 dir = dir_from_texel(ivec2(d % res, d / res), res);
+	vec3 ray_end = pos + dir * c_t_end(c);
+	int u = c_upper(c);
+	float t_next = c_t_start(u);
+	vec3 alpha;
+	ivec3 base = upper_base(c, pos, alpha);
+
+	uint mask = 0u;
+	for (int i = 0; i < 8; i++) {
+		ivec3 off = ivec3(i, i >> 1, i >> 2) & 1;
+		vec3 seg = c_probe_pos(u, base + off) + dir * t_next - ray_end;
+		float len = length(seg);
+		if (len < 1e-3 || !occluded(ray_end, seg / len, len)) {
+			mask |= 1u << uint(i);
+		}
+	}
+	store_mask(out_index, mask);
+}

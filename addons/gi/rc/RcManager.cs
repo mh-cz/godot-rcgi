@@ -1,0 +1,2004 @@
+using Godot;
+using System;
+using System.Buffers;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using RDUniforms = Godot.Collections.Array<Godot.RDUniform>;
+
+/// World-space 3D Radiance Cascades over any number of RcVolume regions. Boxes, lights and level
+/// materials come from the GiScene node.
+///
+/// Each region has its own cascade stack: level l has cell-centred probes with spacing
+/// region.ProbeSpacing * 2^l and (DirectionResolution * 2^l)^2 directions (octahedral), rays over
+/// [I * (S^l - 1)/(S - 1), I * (S^(l+1) - 1)/(S - 1)] with I = IntervalFactor * region spacing and
+/// S = IntervalScale. Every (region, level) pair is one "cascade entry"; all entries share the GPU
+/// buffers. Rays trace against the whole level, so small regions still see distant light, and bounce
+/// light at ray hits is looked up in whichever region contains the hit, so light passes between regions.
+///
+/// Every frame: refresh cached data where needed, pick 4x4x4 probe bricks within RayBudget (changed areas
+/// first, then the most overdue by camera distance), and for just those probes trace, merge each region
+/// from its top level down (raw + far light into a separate merged buffer), and update level-0 irradiance
+/// for the materials. Rays are fixed (no jitter, no history needed): noise-free, responds the next frame.
+///
+/// Light-leak counter-measures:
+///   - level-0 probes are moved out of geometry at load (CPU, box distance field); probes still inside,
+///     or too far from any surface to be used, are disabled and skipped by every pass;
+///   - each level-0 probe has a VisibilityResolution^2 hit-distance map used at shading to reject probes
+///     behind walls (traced at start, spread over frames, then refreshed only near moved boxes);
+///   - merging ignores upper probes the lower probe can't see (links) and, per direction, those whose ray
+///     start is behind a wall from this ray's end (parallax). Both are cached masks, computed at start
+///     (spread over frames) and recomputed only near boxes that moved.
+/// Region layout is fixed after _Ready; box transforms, lights and emission are live.
+public partial class RcManager : Node
+{
+	private const int ProbeDataWidth = 1024; // must match RC_PROBE_DATA_WIDTH in rc_sample.gdshaderinc
+	private const int MaxTextureSize = 16384;
+	private const int ParamsFloats = 40; // 10 vec4
+	private const int MaxGroupsX = 65535;
+	private const int BrickSize = 4;
+	private const float TopRayLength = 10000f; // "infinite" interval end of each region's top level
+
+	/// The GiScene node that collects the traced geometry, lights and materials (and holds RC's runtime settings).
+	[Export] public NodePath GiScenePath = "../GiScene";
+	/// Cascade levels per region.
+	[Export(PropertyHint.Range, "2,6")] public int Cascades = 4;
+	/// Level-0 octahedral direction resolution per side (4 = 16 directions). Each level doubles it.
+	[Export(PropertyHint.Range, "2,8")] public int DirectionResolution = 4;
+	/// Level-0 ray length, in level-0 spacings of the region (keep >= 1).
+	[Export] public float IntervalFactor = 1f;
+	/// Interval growth per level (4 reaches far with few levels; 2 is closer to the penumbra condition).
+	[Export] public float IntervalScale = 4f;
+
+	[ExportGroup("Probe layout (startup only)")]
+	// Everything that can change at runtime is on GiScene (Radiance Cascades group).
+	/// Directions per side of each level-0 probe's visibility map (12 = 144 short rays per probe).
+	[Export(PropertyHint.Range, "4,32")] public int VisibilityResolution = 12;
+	/// Desired free space around a level-0 probe, in spacings (capped at 0.5 m).
+	[Export(PropertyHint.Range, "0,0.5")] public float Clearance = 0.2f;
+	/// How far a level-0 probe may be moved out of geometry, in spacings per axis.
+	[Export(PropertyHint.Range, "0,0.49")] public float MaxRelocation = 0.45f;
+	/// Level-0 probes farther than this x (spacing diagonal) from every surface are disabled.
+	[Export] public float FarFromSurface = 1.25f;
+	/// Exception to FarFromSurface: open-air probes up to this height (m) above the surface straight below them
+	/// stay enabled, so moving objects (characters) have probes around them anywhere they can walk.
+	/// 0 = disable all open-air probes.
+	[Export] public float KeepAboveFloor = 2.5f;
+
+	// Runtime settings live on GiScene (Radiance Cascades group); these forward to it.
+	public bool UseVisibility { get => Scene?.UseVisibility ?? true; set { if (Scene != null) Scene.UseVisibility = value; } }
+	public bool UseMergeLinks { get => Scene?.UseMergeLinks ?? true; set { if (Scene != null) Scene.UseMergeLinks = value; } }
+	public bool UseMergeParallax { get => Scene?.UseMergeParallax ?? true; set { if (Scene != null) Scene.UseMergeParallax = value; } }
+	public int MergeParallaxCascades { get => Scene?.MergeParallaxCascades ?? 2; set { if (Scene != null) Scene.MergeParallaxCascades = value; } }
+	public bool BounceFromBaseRegion { get => Scene?.BounceFromBaseRegion ?? true; set { if (Scene != null) Scene.BounceFromBaseRegion = value; } }
+	public int RayBudget { get => Scene?.RayBudget ?? 1_000_000; set { if (Scene != null) Scene.RayBudget = value; } }
+	public float DistanceFalloff { get => Scene?.DistanceFalloff ?? 16f; set { if (Scene != null) Scene.DistanceFalloff = value; } }
+	public bool SleepWhenSettled { get => Scene?.SleepWhenSettled ?? true; set { if (Scene != null) Scene.SleepWhenSettled = value; } }
+	public int SettleUpdates { get => Scene?.SettleUpdates ?? 4; set { if (Scene != null) Scene.SettleUpdates = value; } }
+	public float Energy { get => Scene?.Energy ?? 1.5f; set { if (Scene != null) Scene.Energy = value; } }
+	public float BounceEnergy { get => Scene?.BounceEnergy ?? 2f; set { if (Scene != null) Scene.BounceEnergy = value; } }
+	public float NormalBias { get => Scene?.NormalBias ?? 0.25f; set { if (Scene != null) Scene.NormalBias = value; } }
+	public float ViewBias { get => Scene?.ViewBias ?? 0.25f; set { if (Scene != null) Scene.ViewBias = value; } }
+	public float Hysteresis { get => Scene?.Hysteresis ?? 0f; set { if (Scene != null) Scene.Hysteresis = value; } }
+	public float CharacterClearance { get => Scene?.CharacterClearance ?? 0.5f; set { if (Scene != null) Scene.CharacterClearance = value; } }
+	public float CharacterReach { get => Scene?.CharacterReach ?? 4f; set { if (Scene != null) Scene.CharacterReach = value; } }
+	public int SmoothedSettleUpdates { get => Scene?.SmoothedSettleUpdates ?? 1; set { if (Scene != null) Scene.SmoothedSettleUpdates = value; } }
+	public float DynamicLightReach { get => Scene?.DynamicLightReach ?? 6f; set { if (Scene != null) Scene.DynamicLightReach = value; } }
+	public float DynamicLightHysteresis { get => Scene?.DynamicLightHysteresis ?? 0.8f; set { if (Scene != null) Scene.DynamicLightHysteresis = value; } }
+	public float CharacterHysteresis { get => Scene?.CharacterHysteresis ?? 0.9f; set { if (Scene != null) Scene.CharacterHysteresis = value; } }
+	public float VisibilityRange { get => Scene?.VisibilityRange ?? 2f; set { if (Scene != null) Scene.VisibilityRange = value; } }
+	public int VisibilityProbesPerFrame { get => Scene?.VisibilityProbesPerFrame ?? 8192; set { if (Scene != null) Scene.VisibilityProbesPerFrame = value; } }
+	public int[] UpdateIntervals { get => Scene?.UpdateIntervals ?? new[] { 1, 2, 4, 8 }; set { if (Scene != null) Scene.UpdateIntervals = value; } }
+	public int MaskRaysPerFrame { get => Scene?.MaskRaysPerFrame ?? 262144; set { if (Scene != null) Scene.MaskRaysPerFrame = value; } }
+	public float BounceWakeDistance { get => Scene?.BounceWakeDistance ?? 8f; set { if (Scene != null) Scene.BounceWakeDistance = value; } }
+	public float SmallObjectSize { get => Scene?.SmallObjectSize ?? 2.5f; set { if (Scene != null) Scene.SmallObjectSize = value; } }
+	public float SmallObjectReach { get => Scene?.SmallObjectReach ?? 12f; set { if (Scene != null) Scene.SmallObjectReach = value; } }
+	public int MergeBudget { get => Scene?.MergeBudget ?? 500_000; set { if (Scene != null) Scene.MergeBudget = value; } }
+	public float RelightCost { get => Scene?.RelightCost ?? 0.6f; set { if (Scene != null) Scene.RelightCost = value; } }
+	public float BounceCost { get => Scene?.BounceCost ?? 0.3f; set { if (Scene != null) Scene.BounceCost = value; } }
+	public float BackfaceThreshold { get => Scene?.BackfaceThreshold ?? 0.25f; set { if (Scene != null) Scene.BackfaceThreshold = value; } }
+
+	private bool _enabled = true;
+	[ExportGroup("")] // ends the group above
+	/// Radiance Cascades on/off. Off = the materials fall back to the engine's ambient light.
+	[Export]
+	public bool Enabled
+	{
+		get => _enabled;
+		set { _enabled = value; ApplyMode(); }
+	}
+
+	public int RegionCount => _regions.Count;
+	public int ProbeCount0 { get; private set; }
+	public int ActiveProbes0 { get; private set; }
+	public int MovedProbes0 { get; private set; }
+	public int VisibilityPending => _visQueue.Count;
+	public long TotalRays { get; private set; }
+	/// Rays updated this frame by the trace pass, all modes (cost-weighted, they fit RayBudget).
+	public long RaysPerFrame { get; private set; }
+	/// This frame's rays by update mode: full trace / relight (cached hit) / bounce only (cached hit + direct).
+	public long RaysFullPerFrame { get; private set; }
+	public long RaysRelitPerFrame { get; private set; }
+	public long RaysBouncedPerFrame { get; private set; }
+	/// Bricks that were due (or changed) but didn't fit in this frame's budget.
+	public int BricksWaiting { get; private set; }
+	/// Bricks that are changed or have bounce generations pending (all bricks when not sleeping).
+	public int BricksAwake { get; private set; }
+	/// Probe directions re-merged this frame without re-tracing.
+	public long RaysMergedPerFrame { get; private set; }
+	/// Bricks waiting for a re-merge that didn't fit in MergeBudget.
+	public int MergesWaiting { get; private set; }
+	public int MaskPending
+	{
+		get
+		{
+			int n = 0;
+			foreach (Queue<int> q in _maskQueue)
+				if (q != null)
+					n += q.Count;
+			return n;
+		}
+	}
+	public float GpuPrepMs => _gpuPrepMs;
+	public float GpuTraceMs => _gpuTraceMs;
+	public float GpuMergeMs => _gpuMergeMs;
+	public float GpuIrradianceMs => _gpuIrrMs;
+	public float GpuTotalMs => _gpuPrepMs + _gpuTraceMs + _gpuMergeMs + _gpuIrrMs;
+	public float CpuMs { get; private set; }
+	/// CpuMs split: change detection (+ visibility / mask queues), work-list scheduling (incl. merges and
+	/// bounce wake-ups), packing (lights, boxes, params). Smoothed like CpuMs.
+	public float CpuDetectMs { get; private set; }
+	public float CpuScheduleMs { get; private set; }
+	public float CpuPackMs { get; private set; }
+
+	private volatile float _gpuPrepMs, _gpuTraceMs, _gpuMergeMs, _gpuIrrMs;
+	private ulong _lastFramesDrawn = ulong.MaxValue;
+	private const float TimingSmoothing = 0.1f;
+
+	private sealed class RegionInfo
+	{
+		public RcVolume Node;
+		public Vector3 Min, Max;
+		public float Spacing;
+		public float Blend;
+		public int FirstEntry; // level-0 entry; level l is FirstEntry + l
+	}
+
+	/// One cascade level of one region.
+	private struct Entry
+	{
+		public Vector3 Origin;
+		public float Spacing;
+		public Vector3I Counts;
+		public int DirRes;
+		public float TStart, TEnd;
+		public long RayOffset;
+		public int LinkOffset;
+		public int ProbeCount;
+		public int Level, Region, Upper; // Upper = next coarser entry of the region, -1 at the top
+		public int PdOffset; // first global level-0 probe (level 0 only)
+		public int Dirs => DirRes * DirRes;
+		public long RayCount => (long)ProbeCount * Dirs;
+		public bool IsTop => Upper < 0;
+	}
+
+	private sealed class Brick
+	{
+		public int Entry;
+		public int[] Probes;
+		public long Cost; // rays
+		public Aabb Bounds;
+		public ulong LastUpdate;
+		public bool Changed; // something near it changed: update first
+		public int Pending; // bounce generations still to run (0 = asleep, when SleepWhenSettled)
+		public int Mode = ModeBounce; // cheapest trace mode that covers what changed (ModeFull/Relight/Bounce)
+		public int MergeGen; // > 0: re-merge needed (an upper level or its merge masks changed); generation
+		public int UpdateGen; // generation of this frame's trace
+		public ulong TracedFrame = ulong.MaxValue;
+		public Brick[] Below = []; // next-lower level's bricks that merge from this one
+		public Brick[] Wakes; // level 0: bricks a bounce change here wakes (built lazily, see WakeForBounce)
+		public float CamDist;
+		public int Stamp; // de-duplication in hash queries
+		// Character smoothing (CharacterHysteresis): until SmoothUntil, this brick's updates are smoothed
+		// and (level 0) it keeps being re-merged. A static change (door, lamp) makes its next update
+		// instant: StaticChange (marked) -> InstantNow (picked this frame) / ForceInstant (from above).
+		public ulong SmoothUntil;
+		public float SmoothH; // hysteresis of the smoothed change(s) in effect until SmoothUntil
+		public bool StaticChange, InstantNow, ForceInstant;
+		public float H; // level 0: hysteresis of this frame's irradiance update
+	}
+
+	private const float BrickHashCell = 4f; // m
+
+	// rc_trace.comp update modes (push constant w): what a brick's rays recompute.
+	private const int ModeFull = 0; // geometry moved: BVH traversal + direct + bounce
+	private const int ModeRelight = 1; // lights / emission changed: cached hit + direct + bounce
+	private const int ModeBounce = 2; // only bounce changed: cached hit + cached direct + bounce
+	private const int ModeCount = 3;
+
+	private GiScene _scene;
+	private readonly List<RegionInfo> _regions = [];
+	private Entry[] _entries = [];
+	private int _tilesPerRow = 1, _rows = 1; // irradiance / visibility atlas layout (active probes only)
+	private int _linkCount;
+	private bool _layoutOk = true;
+	private float[] _probeData = []; // per global level-0 probe: offset.xyz, slot + 1
+
+	// Visibility-map refresh queue (global level-0 probes) + box change tracking.
+	private readonly Queue<int> _visQueue = new();
+	private bool[] _visPending = [];
+	private Transform3D[] _prevBoxTransform;
+	private bool[] _prevBoxVisible;
+
+	// Merge-mask (links + parallax) refresh queues, one per non-top entry (null for top entries).
+	private Queue<int>[] _maskQueue = [];
+	private bool[][] _maskPending = [];
+	private ulong _frame;
+
+	// Update bricks (4x4x4 probe blocks per entry, listing only active probes).
+	private readonly List<Brick> _bricks = [];
+	private List<Brick>[] _bricksByEntry = [];
+	private float[] _prevLightSig;
+	private float[] _prevSunSig;
+	private float[] _prevSettingsSig;
+	private int _workListCapacity;
+	private int _uploadedGeometryVersion = -1, _uploadedBlasVersion = -1;
+	private Color[] _prevBoxAlbedo, _prevBoxEmission;
+	private float _levelExtent = 100f; // diagonal of all regions (sun-shadow sweep length)
+	private Brick[][] _brickOfProbe = []; // per entry: probe -> brick (null = inactive)
+	private readonly Dictionary<Vector3I, List<Brick>> _brickHash = [];
+	private int _stamp;
+	private float _wakeListDistance = -1f; // BounceWakeDistance the wake lists were built for
+
+	private readonly Texture2Drd _irradianceTexture = new();
+	private readonly Texture2Drd _visibilityTexture = new();
+	private ImageTexture _probeDataTexture;
+	private ImageTexture _regionTexture;
+
+	// Render-thread resources (freed in dependency order in _ExitTree)
+	private RenderingDevice _rd;
+	private Rid _paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer;
+	private Rid _instanceBuffer, _blasBuffer, _triBuffer;
+	private Rid _hitBuffer, _directBuffer;
+	private Rid _linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer;
+	private Rid _irrTex, _visTex;
+	private Rid _linearSampler; // trace pass: hardware bilinear lookups into the irradiance atlas
+	private Rid _traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader;
+	private Rid _tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline;
+	private Rid _traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet;
+	private bool _gpuReady;
+
+	/// Also used before _Ready (the HUD may read the forwarded settings first).
+	private GiScene Scene => _scene ??= GetNodeOrNull<GiScene>(GiScenePath);
+
+	// ---------------------------------------------------------------- setup
+
+	public override void _Ready()
+	{
+		_scene = Scene;
+		CollectRegions();
+		if (_regions.Count == 0)
+		{
+			GD.PushWarning("RC: no RcVolume nodes in the scene; Radiance Cascades is disabled.");
+			_layoutOk = false;
+			return;
+		}
+		BuildEntries();
+
+		ulong t0 = Time.GetTicksMsec();
+		PlaceProbes();
+		GD.Print($"RC: level 0 {ActiveProbes0}/{ProbeCount0} probes active, {MovedProbes0} moved out of geometry " +
+			$"(placement {Time.GetTicksMsec() - t0} ms)");
+		ComputeAtlasLayout();
+
+		_visPending = new bool[ProbeCount0];
+		for (int gp = 0; gp < ProbeCount0; gp++)
+			if (_probeData[gp * 4 + 3] > 0.5f)
+				EnqueueVisibility(gp);
+
+		_maskQueue = new Queue<int>[_entries.Length];
+		_maskPending = new bool[_entries.Length][];
+		for (int e = 0; e < _entries.Length; e++)
+		{
+			if (_entries[e].IsTop)
+				continue;
+			_maskQueue[e] = new Queue<int>();
+			_maskPending[e] = new bool[_entries[e].ProbeCount];
+			for (int i = 0; i < _entries[e].ProbeCount; i++)
+				EnqueueMask(e, i);
+		}
+		BuildBricks();
+
+		_probeDataTexture = ImageTexture.CreateFromImage(Image.CreateFromData(
+			ProbeDataWidth, _probeData.Length / 4 / ProbeDataWidth, false, Image.Format.Rgbaf, GiScene.ToBytes(_probeData)));
+		float[] regionTexels = PackRegionTexture();
+		_regionTexture = ImageTexture.CreateFromImage(Image.CreateFromData(
+			regionTexels.Length / 4, 1, false, Image.Format.Rgbaf, GiScene.ToBytes(regionTexels)));
+
+		UpdateMaterialParams();
+		ApplyMode();
+		if (_layoutOk)
+			RenderingServer.CallOnRenderThread(Callable.From(InitGpu));
+	}
+
+	private void CollectRegions()
+	{
+		var nodes = new List<RcVolume>();
+		foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
+			if (n is RcVolume v && v.IsVisibleInTree())
+				nodes.Add(v);
+		// Highest priority first; ties: denser region first. Shaders walk regions in this order.
+		nodes.Sort((a, b) =>
+		{
+			int p = b.Priority.CompareTo(a.Priority);
+			return p != 0 ? p : a.ProbeSpacing.CompareTo(b.ProbeSpacing);
+		});
+		foreach (RcVolume v in nodes)
+			_regions.Add(new RegionInfo { Node = v, Min = v.Min, Max = v.Max, Spacing = v.ProbeSpacing, Blend = v.BlendDistance });
+	}
+
+	private void BuildEntries()
+	{
+		var entries = new List<Entry>();
+		long rayOffset = 0;
+		int linkOffset = 0, pdOffset = 0;
+		float scale = IntervalScale;
+		bool linear = Mathf.IsEqualApprox(scale, 1f);
+		for (int r = 0; r < _regions.Count; r++)
+		{
+			RegionInfo region = _regions[r];
+			region.FirstEntry = entries.Count;
+			Vector3 size = region.Max - region.Min;
+			float interval0 = Mathf.Max(IntervalFactor, 0.01f) * region.Spacing;
+			for (int l = 0; l < Cascades; l++)
+			{
+				float s = region.Spacing * (1 << l);
+				var counts = new Vector3I(
+					Mathf.Max(2, Mathf.CeilToInt(size.X / s)),
+					Mathf.Max(2, Mathf.CeilToInt(size.Y / s)),
+					Mathf.Max(2, Mathf.CeilToInt(size.Z / s)));
+				bool top = l == Cascades - 1;
+				var e = new Entry
+				{
+					Origin = region.Min + Vector3.One * (0.5f * s),
+					Spacing = s,
+					Counts = counts,
+					DirRes = DirectionResolution << l,
+					TStart = linear ? interval0 * l : interval0 * (Mathf.Pow(scale, l) - 1f) / (scale - 1f),
+					// The top level traces to infinity: a miss there really is sky. (A finite top interval
+					// made small regions treat everything beyond their reach as sky, so they came out brighter.)
+					TEnd = top ? TopRayLength : linear ? interval0 * (l + 1) : interval0 * (Mathf.Pow(scale, l + 1) - 1f) / (scale - 1f),
+					RayOffset = rayOffset,
+					LinkOffset = top ? 0 : linkOffset,
+					ProbeCount = counts.X * counts.Y * counts.Z,
+					Level = l,
+					Region = r,
+					Upper = top ? -1 : entries.Count + 1,
+					PdOffset = l == 0 ? pdOffset : 0,
+				};
+				entries.Add(e);
+				rayOffset += e.RayCount;
+				if (!top)
+					linkOffset += e.ProbeCount;
+				if (l == 0)
+					pdOffset += e.ProbeCount;
+			}
+		}
+		_entries = entries.ToArray();
+		TotalRays = rayOffset;
+		_linkCount = Mathf.Max(linkOffset, 1);
+		ProbeCount0 = pdOffset;
+
+		GD.Print($"RC: {_regions.Count} regions, {Cascades} levels each, {TotalRays} rays total ({TotalRays * 17 / (1024 * 1024)} MB)");
+		foreach (RegionInfo region in _regions)
+		{
+			Entry e0 = _entries[region.FirstEntry];
+			Entry top = _entries[region.FirstEntry + Cascades - 1];
+			Entry belowTop = _entries[region.FirstEntry + Cascades - 2];
+			long rays = 0;
+			for (int l = 0; l < Cascades; l++)
+				rays += _entries[region.FirstEntry + l].RayCount;
+			GD.Print($"  {region.Node.Name}: level 0 {e0.Counts.X}x{e0.Counts.Y}x{e0.Counts.Z} @ {e0.Spacing:0.##} m, " +
+				$"levels reach {belowTop.TEnd:0} m (top level: unlimited), {rays} rays, priority {region.Node.Priority}");
+		}
+		if (TotalRays > 16_000_000)
+			GD.PushWarning("RC: over 16M rays in total; ray offsets lose precision. Use coarser or smaller regions.");
+	}
+
+	/// Move level-0 probes out of geometry; disable those still inside or far from every surface.
+	/// Active probes are numbered (atlas slot); only they get irradiance / visibility tiles.
+	private void PlaceProbes()
+	{
+		int dataRows = (ProbeCount0 + ProbeDataWidth - 1) / ProbeDataWidth;
+		_probeData = new float[Math.Max(dataRows, 1) * ProbeDataWidth * 4];
+		int moved = 0;
+
+		foreach (RegionInfo region in _regions)
+		{
+			Entry e0 = _entries[region.FirstEntry];
+			float s = e0.Spacing;
+			float clearance = Mathf.Min(Clearance * s, 0.5f);
+			float farLimit = FarFromSurface * s * Mathf.Sqrt(3f);
+			// Distances are only compared with the clearance and farLimit: no need to look farther.
+			float queryRange = Mathf.Max(farLimit, clearance) + 0.01f;
+			float step = s * MaxRelocation / 2f;
+
+			Parallel.For(0, e0.ProbeCount, i =>
+			{
+				var p = new Vector3(i % e0.Counts.X, (i / e0.Counts.X) % e0.Counts.Y, i / (e0.Counts.X * e0.Counts.Y));
+				Vector3 basePos = e0.Origin + p * s;
+				Vector3 offset = Vector3.Zero;
+				float d = _scene.SceneDistance(basePos, queryRange);
+
+				if (d < clearance)
+				{
+					// Closest candidate (5x5x5 within MaxRelocation) with enough clearance, else the freest one.
+					float bestLenSq = float.MaxValue, fallbackD = d;
+					Vector3 bestOff = Vector3.Zero, fallbackOff = Vector3.Zero;
+					bool found = false;
+					for (int z = -2; z <= 2; z++)
+					for (int y = -2; y <= 2; y++)
+					for (int x = -2; x <= 2; x++)
+					{
+						if (x == 0 && y == 0 && z == 0)
+							continue;
+						var off = new Vector3(x, y, z) * step;
+						float dd = _scene.SceneDistance(basePos + off, queryRange);
+						if (dd >= clearance && off.LengthSquared() < bestLenSq)
+						{
+							found = true;
+							bestLenSq = off.LengthSquared();
+							bestOff = off;
+						}
+						if (dd > fallbackD)
+						{
+							fallbackD = dd;
+							fallbackOff = off;
+						}
+					}
+					offset = found ? bestOff : fallbackOff;
+					d = _scene.SceneDistance(basePos + offset, queryRange);
+					if (offset != Vector3.Zero)
+						System.Threading.Interlocked.Increment(ref moved);
+				}
+
+				int gp = e0.PdOffset + i;
+				_probeData[gp * 4 + 0] = offset.X;
+				_probeData[gp * 4 + 1] = offset.Y;
+				_probeData[gp * 4 + 2] = offset.Z;
+				bool keep = d > 0.02f && (d <= farLimit
+					|| (KeepAboveFloor > 0f && _scene.DistanceBelow(basePos + offset, KeepAboveFloor) <= KeepAboveFloor));
+				_probeData[gp * 4 + 3] = keep ? 1f : 0f;
+			});
+		}
+
+		// Active probes get consecutive atlas slots across all regions; w = slot + 1 (0 = disabled).
+		int slot = 0;
+		for (int gp = 0; gp < ProbeCount0; gp++)
+			if (_probeData[gp * 4 + 3] > 0.5f)
+				_probeData[gp * 4 + 3] = ++slot;
+		ActiveProbes0 = slot;
+		MovedProbes0 = moved;
+	}
+
+	/// Roughly square atlas holding one tile per ACTIVE level-0 probe.
+	private void ComputeAtlasLayout()
+	{
+		int tile = Mathf.Max(VisibilityResolution, DirectionResolution);
+		int n = Mathf.Max(ActiveProbes0, 1);
+		_tilesPerRow = Mathf.Clamp(Mathf.CeilToInt(Mathf.Sqrt(n)), 1, MaxTextureSize / tile);
+		_rows = (n + _tilesPerRow - 1) / _tilesPerRow;
+		if (_rows * tile > MaxTextureSize)
+		{
+			_layoutOk = false;
+			GD.PushError($"RC: {ActiveProbes0} active level-0 probes don't fit in a {MaxTextureSize}px atlas at " +
+				$"VisibilityResolution {VisibilityResolution}; use coarser or smaller regions. RC is disabled.");
+			return;
+		}
+		long visMb = (long)_tilesPerRow * VisibilityResolution * _rows * VisibilityResolution * 2 / (1024 * 1024);
+		GD.Print($"RC: atlas {_tilesPerRow}x{_rows} tiles, visibility map {visMb} MB");
+	}
+
+	private void BuildBricks()
+	{
+		_bricksByEntry = new List<Brick>[_entries.Length];
+		_workListCapacity = 0;
+		for (int ei = 0; ei < _entries.Length; ei++)
+		{
+			Entry e = _entries[ei];
+			_bricksByEntry[ei] = [];
+			for (int bz = 0; bz < e.Counts.Z; bz += BrickSize)
+			for (int by = 0; by < e.Counts.Y; by += BrickSize)
+			for (int bx = 0; bx < e.Counts.X; bx += BrickSize)
+			{
+				var probes = new List<int>();
+				for (int z = bz; z < Math.Min(bz + BrickSize, e.Counts.Z); z++)
+				for (int y = by; y < Math.Min(by + BrickSize, e.Counts.Y); y++)
+				for (int x = bx; x < Math.Min(bx + BrickSize, e.Counts.X); x++)
+				{
+					int i = x + e.Counts.X * (y + e.Counts.Y * z);
+					if (e.Level != 0 || _probeData[(e.PdOffset + i) * 4 + 3] > 0.5f)
+						probes.Add(i);
+				}
+				if (probes.Count == 0)
+					continue;
+				Vector3 lo = e.Origin + new Vector3(bx, by, bz) * e.Spacing - Vector3.One * (0.5f * e.Spacing);
+				var brick = new Brick
+				{
+					Entry = ei,
+					Probes = probes.ToArray(),
+					Cost = (long)probes.Count * e.Dirs,
+					Bounds = new Aabb(lo, Vector3.One * (BrickSize * e.Spacing)),
+					Changed = true, // everything is traced once at start
+					Mode = ModeFull,
+				};
+				_bricks.Add(brick);
+				_bricksByEntry[ei].Add(brick);
+				_workListCapacity += probes.Count;
+			}
+		}
+		LinkBricks();
+		if (_regions.Count > 0)
+		{
+			var all = new Aabb(_regions[0].Min, _regions[0].Max - _regions[0].Min);
+			foreach (RegionInfo r in _regions)
+				all = all.Merge(new Aabb(r.Min, r.Max - r.Min));
+			_levelExtent = all.Size.Length();
+		}
+		GD.Print($"RC: {_bricks.Count} update bricks, ray budget {RayBudget}/frame");
+	}
+
+	/// Probe -> brick maps, each brick's lower-level dependents, and the spatial hash for bounce wake-ups.
+	private void LinkBricks()
+	{
+		_brickOfProbe = new Brick[_entries.Length][];
+		for (int ei = 0; ei < _entries.Length; ei++)
+		{
+			_brickOfProbe[ei] = new Brick[_entries[ei].ProbeCount];
+			foreach (Brick b in _bricksByEntry[ei])
+				foreach (int p in b.Probes)
+					_brickOfProbe[ei][p] = b;
+		}
+
+		// A lower probe merges from the upper probes within one upper spacing of it (level-0 probes are
+		// relocated by less than half a level-0 spacing), so growing by the upper spacing is conservative.
+		for (int ei = 0; ei < _entries.Length; ei++)
+		{
+			Entry e = _entries[ei];
+			if (e.Level == 0)
+				continue;
+			int lower = ei - 1; // a region's levels are consecutive entries
+			foreach (Brick b in _bricksByEntry[ei])
+			{
+				Aabb reach = b.Bounds.Grow(e.Spacing);
+				b.Below = _bricksByEntry[lower].Where(l => l.Bounds.Intersects(reach)).ToArray();
+			}
+		}
+
+		_brickHash.Clear();
+		foreach (Brick b in _bricks)
+			ForHashCells(b.Bounds, cell =>
+			{
+				if (!_brickHash.TryGetValue(cell, out List<Brick> list))
+					_brickHash[cell] = list = [];
+				list.Add(b);
+			});
+	}
+
+	private static void ForHashCells(Aabb box, Action<Vector3I> action)
+	{
+		Vector3I lo = (Vector3I)(box.Position / BrickHashCell).Floor();
+		Vector3I hi = (Vector3I)(box.End / BrickHashCell).Floor();
+		for (int z = lo.Z; z <= hi.Z; z++)
+		for (int y = lo.Y; y <= hi.Y; y++)
+		for (int x = lo.X; x <= hi.X; x++)
+			action(new Vector3I(x, y, z));
+	}
+
+	private void ApplyMode()
+	{
+		if (_scene == null)
+			return;
+		if (_enabled && _layoutOk)
+			_scene.Mode = GiScene.ModeRc;
+		else if (_scene.Mode == GiScene.ModeRc)
+			_scene.Mode = GiScene.ModeOff;
+	}
+
+	/// 4 texels per region for the materials: [min, blend], [max, 0], [level-0 origin, spacing],
+	/// [level-0 counts, first global level-0 probe].
+	private float[] PackRegionTexture()
+	{
+		var f = new float[Math.Max(_regions.Count, 1) * 16];
+		for (int r = 0; r < _regions.Count; r++)
+		{
+			RegionInfo region = _regions[r];
+			Entry e0 = _entries[region.FirstEntry];
+			int o = r * 16;
+			GiScene.PutVec4(f, o + 0, region.Min, region.Blend);
+			GiScene.PutVec4(f, o + 4, region.Max, 0);
+			GiScene.PutVec4(f, o + 8, e0.Origin, e0.Spacing);
+			GiScene.PutVec4(f, o + 12, new Vector3(e0.Counts.X, e0.Counts.Y, e0.Counts.Z), e0.PdOffset);
+		}
+		return f;
+	}
+
+	/// 2 vec4 per region for the compute passes: [min, blend], [max, level-0 entry].
+	private float[] PackRegionBuffer()
+	{
+		var f = new float[Math.Max(_regions.Count, 1) * 8];
+		for (int r = 0; r < _regions.Count; r++)
+		{
+			GiScene.PutVec4(f, r * 8 + 0, _regions[r].Min, _regions[r].Blend);
+			GiScene.PutVec4(f, r * 8 + 4, _regions[r].Max, _regions[r].FirstEntry);
+		}
+		return f;
+	}
+
+	private void UpdateMaterialParams()
+	{
+		_scene.SetMaterialParam("rc_energy", Energy);
+		_scene.SetMaterialParam("rc_irradiance", _irradianceTexture);
+		_scene.SetMaterialParam("rc_visibility", _visibilityTexture);
+		_scene.SetMaterialParam("rc_probe_data", _probeDataTexture);
+		_scene.SetMaterialParam("rc_regions", _regionTexture);
+		_scene.SetMaterialParam("rc_region_count", _regions.Count);
+		_scene.SetMaterialParam("rc_vis_res", VisibilityResolution);
+		_scene.SetMaterialParam("rc_vis_range", VisibilityRange);
+		_scene.SetMaterialParam("rc_tile", DirectionResolution);
+		_scene.SetMaterialParam("rc_tiles_per_row", _tilesPerRow);
+		_scene.SetMaterialParam("rc_normal_bias", NormalBias);
+		_scene.SetMaterialParam("rc_view_bias", ViewBias);
+		_scene.SetMaterialParam("rc_use_visibility", UseVisibility);
+	}
+
+	/// Applies Energy / biases / the visibility toggle to the materials now. Optional: _Process applies
+	/// them whenever they change (GiScene inspector, HUD, code).
+	public void ApplyTuning()
+	{
+		UpdateMaterialParams();
+		_appliedTuning = TuningSignature();
+	}
+
+	private (float, float, float, bool, float) _appliedTuning;
+	private (float, float, float, bool, float) TuningSignature() => (Energy, NormalBias, ViewBias, UseVisibility, VisibilityRange);
+
+	// ---------------------------------------------------------------- visibility maps
+
+	private void EnqueueVisibility(int gp)
+	{
+		if (_visPending[gp])
+			return;
+		_visPending[gp] = true;
+		_visQueue.Enqueue(gp);
+	}
+
+	/// Re-queue visibility maps of level-0 probes (any region) within their visibility range of `changed`.
+	private void EnqueueVisibilityRegion(Aabb changed)
+	{
+		foreach (RegionInfo region in _regions)
+		{
+			Entry e0 = _entries[region.FirstEntry];
+			Aabb reach = changed.Grow(VisibilityRange * e0.Spacing);
+			GridRange(e0, reach, (i) =>
+			{
+				int gp = e0.PdOffset + i;
+				if (_probeData[gp * 4 + 3] > 0.5f)
+					EnqueueVisibility(gp);
+			});
+		}
+	}
+
+	private int[] TakeVisibilityBatch()
+	{
+		int n = Math.Min(_visQueue.Count, Math.Max(VisibilityProbesPerFrame, 0));
+		var batch = new int[n];
+		for (int k = 0; k < n; k++)
+		{
+			int gp = _visQueue.Dequeue();
+			_visPending[gp] = false;
+			batch[k] = gp;
+		}
+		return batch;
+	}
+
+	/// Calls action(probeIndex) for every probe of entry e whose grid cell overlaps `region` (+1 cell).
+	private static void GridRange(Entry e, Aabb region, Action<int> action)
+	{
+		Vector3 lo = (region.Position - e.Origin) / e.Spacing;
+		Vector3 hi = (region.End - e.Origin) / e.Spacing;
+		int x0 = Mathf.Max(0, Mathf.FloorToInt(lo.X) - 1), x1 = Mathf.Min(e.Counts.X - 1, Mathf.CeilToInt(hi.X) + 1);
+		int y0 = Mathf.Max(0, Mathf.FloorToInt(lo.Y) - 1), y1 = Mathf.Min(e.Counts.Y - 1, Mathf.CeilToInt(hi.Y) + 1);
+		int z0 = Mathf.Max(0, Mathf.FloorToInt(lo.Z) - 1), z1 = Mathf.Min(e.Counts.Z - 1, Mathf.CeilToInt(hi.Z) + 1);
+		for (int z = z0; z <= z1; z++)
+		for (int y = y0; y <= y1; y++)
+		for (int x = x0; x <= x1; x++)
+			action(x + e.Counts.X * (y + e.Counts.Y * z));
+	}
+
+	// ---------------------------------------------------------------- merge masks
+
+	private void EnqueueMask(int e, int probe)
+	{
+		Entry entry = _entries[e];
+		if (entry.IsTop)
+			return;
+		if (entry.Level == 0 && _probeData[(entry.PdOffset + probe) * 4 + 3] < 0.5f)
+			return; // disabled level-0 probe: never merged
+		if (_maskPending[e][probe])
+			return;
+		_maskPending[e][probe] = true;
+		_maskQueue[e].Enqueue(probe);
+	}
+
+	/// Re-queue merge masks whose segments could cross `changed`: probe-to-upper-probe segments reach
+	/// ~1.75 upper spacings, parallax segments sit at the entry's interval end (t_end) from the probe.
+	private void EnqueueMaskRegion(Aabb changed)
+	{
+		for (int ei = 0; ei < _entries.Length; ei++)
+		{
+			Entry e = _entries[ei];
+			if (e.IsTop)
+				continue;
+			float margin = e.TEnd + _entries[e.Upper].Spacing * 1.75f + (e.Level == 0 ? e.Spacing * MaxRelocation : 0f);
+			int entryIndex = ei;
+			GridRange(e, changed.Grow(margin), i => EnqueueMask(entryIndex, i));
+		}
+	}
+
+	/// Takes up to MaskRaysPerFrame probe directions of mask work. Returns the concatenated probe list;
+	/// offsets/counts per entry.
+	private int[] TakeMaskBatch(out int[] offsets, out int[] counts)
+	{
+		offsets = new int[_entries.Length];
+		counts = new int[_entries.Length];
+		var list = new List<int>();
+		long budget = Math.Max(MaskRaysPerFrame, 1);
+		for (int e = 0; e < _entries.Length; e++)
+		{
+			offsets[e] = list.Count;
+			if (_maskQueue[e] == null)
+				continue;
+			int dirs = _entries[e].Dirs;
+			while (_maskQueue[e].Count > 0 && budget >= dirs)
+			{
+				int probe = _maskQueue[e].Dequeue();
+				_maskPending[e][probe] = false;
+				// New masks change this probe's merge: re-merge its brick this frame (masks run first).
+				Brick owner = _brickOfProbe[e][probe];
+				if (owner != null)
+					owner.MergeGen = Math.Max(owner.MergeGen, 1);
+				list.Add(probe);
+				budget -= dirs;
+			}
+			counts[e] = list.Count - offsets[e];
+		}
+		return list.ToArray();
+	}
+
+	// ---------------------------------------------------------------- change detection
+
+	/// Boxes that moved or were shown/hidden: re-queue visibility maps and merge masks nearby and mark the
+	/// bricks whose rays could see them.
+	/// Box and mesh slots that moved, were shown/hidden, changed colour, or were added / removed
+	/// (spawned or freed nodes). Tracked per slot - box slot i at i, mesh slot m at MaxBoxes + m - so
+	/// slot numbers stay valid as things come and go. Changes are merged per node first: an animated
+	/// skinned mesh moves dozens of bone pieces at once, and marking each separately would repeat the
+	/// region work dozens of times.
+	private void DetectGeometryChanges()
+	{
+		_movedByNode.Clear();
+		_recolouredByNode.Clear();
+		_skinnedByNode.Clear();
+		IReadOnlyList<GiScene.BoxSource> boxes = _scene.Boxes;
+		IReadOnlyList<GiScene.MeshSource> meshes = _scene.Meshes;
+		bool first = _prevBoxTransform == null;
+		if (first)
+		{
+			int n = GiScene.MaxPrimitives;
+			_prevBoxTransform = new Transform3D[n];
+			_prevBoxVisible = new bool[n];
+			_prevBoxAlbedo = new Color[n];
+			_prevBoxEmission = new Color[n];
+			_prevAlive = new bool[n];
+			_prevBounds = new Aabb[n];
+			_prevNode = new Node[n];
+		}
+		for (int slot = 0; slot < boxes.Count + meshes.Count; slot++)
+		{
+			bool isBox = slot < boxes.Count;
+			int m = slot - boxes.Count;
+			int k = isBox ? slot : GiScene.MaxBoxes + m;
+			MeshInstance3D node = isBox ? boxes[slot].Node : meshes[m].Node;
+			bool alive = (isBox ? boxes[slot].Alive : meshes[m].Alive) && IsInstanceValid(node);
+			if (!alive)
+			{
+				if (_prevAlive[k] && !first)
+					AddToRegion(_movedByNode, _prevNode[k], _prevBounds[k]); // removed: its area changes
+				_prevAlive[k] = false;
+				continue;
+			}
+			// Changes are grouped per node, and a character's skinned meshes (body, clothes, hair...) per
+			// skeleton: one mark for the whole character instead of one per mesh, each with every lamp shadow.
+			Node key = !isBox && meshes[m].Skeleton != null && IsInstanceValid(meshes[m].Skeleton) ? meshes[m].Skeleton : node;
+			if (!isBox)
+				_skinnedByNode[key] = meshes[m].Skeleton != null;
+			Transform3D xf = isBox ? _scene.BoxTransform(slot) : _scene.MeshTransform(m);
+			bool visible = _scene.PrimVisible(slot);
+			Color albedo, emission;
+			if (isBox)
+				_scene.BoxColors(slot, out albedo, out emission);
+			else
+				_scene.MeshColors(m, out albedo, out emission);
+			// Bounds only when the transform changed (most of the level is static).
+			Aabb bounds = !first && _prevAlive[k] && _prevNode[k] == node && xf == _prevBoxTransform[k] ? _prevBounds[k]
+				: isBox ? xf * new Aabb(-boxes[slot].Size * 0.5f, boxes[slot].Size)
+				: _scene.MeshBounds(m, xf);
+			if (!first)
+			{
+				if (!_prevAlive[k] || _prevNode[k] != node)
+					AddToRegion(_movedByNode, key, bounds); // added (or the slot was reused)
+				else if ((xf != _prevBoxTransform[k] && !xf.IsEqualApprox(_prevBoxTransform[k])) || visible != _prevBoxVisible[k])
+					AddToRegion(_movedByNode, key, _prevBounds[k].Merge(bounds));
+				else if ((albedo != _prevBoxAlbedo[k] && !albedo.IsEqualApprox(_prevBoxAlbedo[k]))
+					|| (emission != _prevBoxEmission[k] && !emission.IsEqualApprox(_prevBoxEmission[k])))
+					AddToRegion(_recolouredByNode, key, bounds); // same geometry, new colour: new direct light
+			}
+			_prevAlive[k] = true;
+			_prevNode[k] = node;
+			_prevBounds[k] = bounds;
+			_prevBoxTransform[k] = xf;
+			_prevBoxVisible[k] = visible;
+			_prevBoxAlbedo[k] = albedo;
+			_prevBoxEmission[k] = emission;
+		}
+		foreach (var (node, changed) in _movedByNode)
+		{
+			// Characters don't affect merge masks / visibility maps (the GPU passes skip them too).
+			if (!_skinnedByNode.GetValueOrDefault(node))
+			{
+				EnqueueVisibilityRegion(changed);
+				EnqueueMaskRegion(changed);
+			}
+			bool skinned = _skinnedByNode.GetValueOrDefault(node);
+			float reach = skinned ? Mathf.Max(CharacterReach, 0.5f) : ChangeReach(changed);
+			float smooth = skinned ? CharacterHysteresis : 0f;
+			MarkChanged(changed, ModeFull, reach, smooth);
+			MarkShadowsChanged(changed, reach, smooth);
+		}
+		foreach (Aabb changed in _recolouredByNode.Values)
+			MarkChanged(changed, ModeRelight, ChangeReach(changed));
+	}
+
+	private bool[] _prevAlive;
+	private Aabb[] _prevBounds;
+	private Node[] _prevNode;
+	private readonly Dictionary<Node, bool> _skinnedByNode = [];
+
+	/// How far a change can matter: unlimited, or SmallObjectReach x size for small objects.
+	private float ChangeReach(Aabb changed)
+	{
+		Vector3 s = changed.Size;
+		float size = Mathf.Max(s.X, Mathf.Max(s.Y, s.Z));
+		return size < SmallObjectSize ? Mathf.Max(SmallObjectReach * size, 1f) : float.PositiveInfinity;
+	}
+
+	private readonly Dictionary<Node, Aabb> _movedByNode = [], _recolouredByNode = [];
+
+	private static void AddToRegion(Dictionary<Node, Aabb> regions, Node node, Aabb box)
+	{
+		regions[node] = regions.TryGetValue(node, out Aabb r) ? r.Merge(box) : box;
+	}
+
+	/// Geometry inside `changed` moved: direct light changes wherever its shadows fall too, not just where
+	/// rays see it. Relight (cheap, no re-trace) the sun's shadow sweep and the range of every lamp that
+	/// reaches it.
+	private void MarkShadowsChanged(Aabb changed, float maxReach, float smooth = 0f)
+	{
+		if (_scene.SunOn) // shadows fall away from the sun
+			MarkSwept(changed, -_scene.SunDirection, Mathf.Min(_levelExtent, maxReach), ModeRelight, maxReach, smooth);
+		if (_prevLightSig == null)
+			return;
+		for (int o = 0; o + GiScene.LightFloats <= _prevLightSig.Length; o += GiScene.LightFloats)
+		{
+			if (_prevLightSig[o + 15] < 0.5f)
+				continue; // not contributing
+			float r = _prevLightSig[o + 3];
+			var p = new Vector3(_prevLightSig[o], _prevLightSig[o + 1], _prevLightSig[o + 2]);
+			Aabb range = LightRegion(_prevLightSig, o); // spot lights: just their cone
+			if (!range.Intersects(changed))
+				continue;
+			// The lamp's shadow of `changed`: the box plus its corners pushed out to the lamp's range.
+			Aabb shadow = changed;
+			for (int k = 0; k < 8; k++)
+			{
+				Vector3 q = changed.GetEndpoint(k);
+				Vector3 d = q - p;
+				float len = d.Length();
+				if (len > 1e-4f && len < r)
+					shadow = shadow.Expand(p + d / len * r);
+			}
+			if (shadow.Intersects(range))
+				MarkChanged(shadow.Intersection(range), ModeRelight, maxReach, smooth);
+		}
+	}
+
+	/// Like MarkChanged for the region swept by moving `box` along unit `dir` for `length` (a sun shadow):
+	/// a brick (grown by its rays' reach) is hit if the segment from the box centre meets it grown by the
+	/// box's half size. Exact for the prism, unlike the bounding box of the sweep.
+	private void MarkSwept(Aabb box, Vector3 dir, float length, int mode, float maxReach, float smooth = 0f)
+	{
+		Vector3 centre = box.GetCenter(), half = box.Size * 0.5f;
+		for (int ei = 0; ei < _entries.Length; ei++)
+		{
+			float reach = Mathf.Min(_entries[ei].TEnd, maxReach);
+			if (_entries[ei].TStart > reach)
+				continue; // its rays start beyond the reach (see MarkChanged)
+			foreach (Brick b in _bricksByEntry[ei])
+			{
+				Aabb target = b.Bounds.Grow(reach);
+				target = new Aabb(target.Position - half, target.Size + half * 2f);
+				if (SegmentHitsAabb(centre, dir, length, target))
+					MarkBrick(b, mode, smooth);
+			}
+		}
+	}
+
+	private static bool SegmentHitsAabb(Vector3 o, Vector3 dir, float length, Aabb box)
+	{
+		float t0 = 0f, t1 = length;
+		for (int a = 0; a < 3; a++)
+		{
+			float lo = box.Position[a], hi = box.End[a];
+			if (Mathf.Abs(dir[a]) < 1e-8f)
+			{
+				if (o[a] < lo || o[a] > hi)
+					return false;
+				continue;
+			}
+			float ta = (lo - o[a]) / dir[a], tb = (hi - o[a]) / dir[a];
+			t0 = Mathf.Max(t0, Mathf.Min(ta, tb));
+			t1 = Mathf.Min(t1, Mathf.Max(ta, tb));
+			if (t0 > t1)
+				return false;
+		}
+		return true;
+	}
+
+	/// Settings that change what the trace / merge / irradiance passes compute (HUD sliders, toggles,
+	/// the sky). Sleeping bricks would keep the old result, so a change re-runs every brick in bounce
+	/// mode: it re-samples bounce light and the sky at the cached hits, re-merges and rebuilds the
+	/// irradiance, and starts new bounce generations so multi-bounce reconverges. Settings that only
+	/// affect the final material (Energy, debug views) or scheduling (budgets) apply without this.
+	private void DetectSettingChanges()
+	{
+		_scene.GetSky(out Color top, out Color horizon, out Color ground);
+		float[] sig =
+		{
+			top.R, top.G, top.B, horizon.R, horizon.G, horizon.B, ground.R, ground.G, ground.B,
+			NormalBias, ViewBias, BounceEnergy, BackfaceThreshold, VisibilityRange,
+			UseVisibility ? 1 : 0, UseMergeLinks ? 1 : 0, UseMergeParallax ? MergeParallaxCascades : 0,
+			BounceFromBaseRegion ? 1 : 0,
+		};
+		const int visibilityRangeIndex = 13;
+		if (_prevSettingsSig != null && !SameFloats(sig, _prevSettingsSig))
+		{
+			MarkAllChanged(ModeBounce);
+			// The visibility maps are traced out to VisibilityRange: retrace them too.
+			if (!Mathf.IsEqualApprox(sig[visibilityRangeIndex], _prevSettingsSig[visibilityRangeIndex]))
+				for (int gp = 0; gp < ProbeCount0; gp++)
+					if (_probeData[gp * 4 + 3] > 0.5f)
+						EnqueueVisibility(gp);
+		}
+		_prevSettingsSig = sig;
+		// Which hits count changes (cached hits are stale): full re-trace.
+		if (_prevClearance >= 0f && !Mathf.IsEqualApprox(CharacterClearance, _prevClearance))
+			MarkAllChanged(ModeFull);
+		_prevClearance = CharacterClearance;
+	}
+
+	private float _prevClearance = -1f;
+
+	/// Lamps and the sun: a change relights the bricks that can see the affected area.
+	private void DetectLightChanges()
+	{
+		float[] sun = _scene.SunSignature();
+		if (_prevSunSig != null && !SameFloats(sun, _prevSunSig))
+			MarkAllChanged(ModeRelight); // hits are unchanged, only direct light
+		_prevSunSig = sun;
+
+		IReadOnlyList<Light3D> lights = _scene.LocalLights;
+		float[] sig = _scene.LightSignature; // fresh each frame, safe to keep as _prevLightSig
+		if (_prevLightSig != null && _prevLightSig.Length == sig.Length)
+		{
+			for (int i = 0; i < lights.Count; i++)
+			{
+				int o = i * GiScene.LightFloats;
+				bool moved = false, switched = false;
+				for (int k = 0; k < GiScene.LightFloats; k++)
+				{
+					if (Mathf.IsEqualApprox(sig[o + k], _prevLightSig[o + k]))
+						continue;
+					// Position (0-2), direction + cone (8-11) = it moved / turned; anything else (colour,
+					// energy, range, on/off) = switched.
+					if (k <= 2 || (k >= 8 && k <= 11))
+						moved = true;
+					else
+						switched = true;
+				}
+				if (!moved && !switched)
+					continue;
+				// Dynamic lights (flashlights...) that only moved: nearby bricks only, smoothed. Switching
+				// one on / off or changing its colour stays an instant, full-reach update.
+				bool dynamic = !switched && IsDynamicLight(lights[i]);
+				float maxReach = dynamic ? Mathf.Max(DynamicLightReach, 0.5f) : float.PositiveInfinity;
+				float smooth = dynamic ? DynamicLightHysteresis : 0f;
+				foreach (float[] f in new[] { _prevLightSig, sig })
+				{
+					if (f[o + 15] < 0.5f)
+						continue; // light was/is not contributing
+					MarkChanged(LightRegion(f, o), ModeRelight, maxReach, smooth);
+				}
+			}
+		}
+		_prevLightSig = sig;
+	}
+
+	/// Marks bricks whose rays could be affected by a change inside `region` (an entry's rays reach t_end,
+	/// capped at maxReach). `mode` = the trace mode that change needs (ModeFull for geometry, ModeRelight
+	/// for lighting).
+	private void MarkChanged(Aabb region, int mode, float maxReach = float.PositiveInfinity, float smooth = 0f)
+	{
+		if (float.IsFinite(maxReach))
+		{
+			// Reach-limited (characters, small objects, moving lights): only the bricks in the hash cells
+			// around it, instead of every brick for every change and lamp shadow.
+			Aabb area = region.Grow(maxReach);
+			Vector3 size = area.Size;
+			if (size.X * size.Y * size.Z <= HashQueryMaxVolume)
+			{
+				int stamp = ++_stamp;
+				ForHashCells(area, cell =>
+				{
+					if (!_brickHash.TryGetValue(cell, out List<Brick> list))
+						return;
+					foreach (Brick b in list)
+					{
+						if (b.Stamp == stamp)
+							continue;
+						b.Stamp = stamp;
+						MarkIfReached(b, region, mode, maxReach, smooth);
+					}
+				});
+				return;
+			}
+		}
+		for (int ei = 0; ei < _entries.Length; ei++)
+		{
+			if (_entries[ei].TStart > Mathf.Min(_entries[ei].TEnd, maxReach))
+				continue;
+			foreach (Brick b in _bricksByEntry[ei])
+				MarkIfReached(b, region, mode, maxReach, smooth);
+		}
+	}
+
+	/// Bigger reach-limited queries scan all bricks instead (m^3; the hash has 4 m cells).
+	private const float HashQueryMaxVolume = 40f * 40f * 40f;
+
+	/// Marks b if a change inside `region` can reach its rays. A probe sees the change only at distances
+	/// inside its ray interval [TStart, TEnd] (and within maxReach): coarse levels start far out, so nearby
+	/// changes often can't reach them at all. Plain floats: this runs for many bricks per change.
+	private void MarkIfReached(Brick b, Aabb region, int mode, float maxReach, float smooth)
+	{
+		ref readonly Entry e = ref _entries[b.Entry];
+		float tStart = e.TStart, far = MathF.Min(e.TEnd, maxReach);
+		if (tStart > far)
+			return;
+		Vector3 rlo = region.Position, rsz = region.Size, p = b.Bounds.Position, sz = b.Bounds.Size;
+		if (p.X >= rlo.X + rsz.X + far || p.Y >= rlo.Y + rsz.Y + far || p.Z >= rlo.Z + rsz.Z + far
+			|| p.X + sz.X <= rlo.X - far || p.Y + sz.Y <= rlo.Y - far || p.Z + sz.Z <= rlo.Z - far)
+			return;
+		if (tStart <= 0f || MaxDistance(b.Bounds, region) >= tStart)
+			MarkBrick(b, mode, smooth);
+	}
+
+	/// Largest distance between a point of a and a point of b.
+	private static float MaxDistance(Aabb a, Aabb b)
+	{
+		Vector3 alo = a.Position, ahi = a.End, blo = b.Position, bhi = b.End;
+		float dx = MathF.Max(ahi.X - blo.X, bhi.X - alo.X);
+		float dy = MathF.Max(ahi.Y - blo.Y, bhi.Y - alo.Y);
+		float dz = MathF.Max(ahi.Z - blo.Z, bhi.Z - alo.Z);
+		return MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+	}
+
+	/// A light flagged as moving: metadata gi_dynamic = true, or in the "gi_dynamic" group.
+	private static bool IsDynamicLight(Light3D light)
+	{
+		return IsInstanceValid(light) && (light.IsInGroup(GiScene.DynamicLightGroup)
+			|| (light.HasMeta(GiScene.DynamicLightGroup) && light.GetMeta(GiScene.DynamicLightGroup).AsBool()));
+	}
+
+	/// The space a packed light (GiScene.WriteLight layout at f[o]) can light: its range cube, or for a
+	/// spot light the bounding box of its cone (apex, the cap's rim, and the range sphere wherever a
+	/// world axis points into the cone).
+	private static Aabb LightRegion(float[] f, int o)
+	{
+		float r = f[o + 3];
+		var p = new Vector3(f[o], f[o + 1], f[o + 2]);
+		var cube = new Aabb(p - Vector3.One * r, Vector3.One * (2 * r));
+		float cosA = f[o + 11];
+		var d = new Vector3(f[o + 8], f[o + 9], f[o + 10]);
+		if (cosA <= 0f || d.LengthSquared() < 1e-8f)
+			return cube; // omni (cos = -2) or a cone of 90 degrees or more
+		d = d.Normalized();
+		float sinA = Mathf.Sqrt(Mathf.Max(1f - cosA * cosA, 0f));
+		Vector3 rim = p + d * (r * cosA);
+		float rho = r * sinA;
+		var e = new Vector3(rho * Mathf.Sqrt(Mathf.Max(1f - d.X * d.X, 0f)), rho * Mathf.Sqrt(Mathf.Max(1f - d.Y * d.Y, 0f)),
+			rho * Mathf.Sqrt(Mathf.Max(1f - d.Z * d.Z, 0f)));
+		Aabb box = new Aabb(rim - e, e * 2f).Expand(p).Expand(p + d * r);
+		for (int a = 0; a < 3; a++)
+			for (int s = -1; s <= 1; s += 2)
+			{
+				var axis = new Vector3(a == 0 ? s : 0, a == 1 ? s : 0, a == 2 ? s : 0);
+				if (axis.Dot(d) >= cosA)
+					box = box.Expand(p + axis * r); // the sphere's extreme point on this axis is lit
+			}
+		return box;
+	}
+
+	private void MarkAllChanged(int mode)
+	{
+		foreach (Brick b in _bricks)
+			MarkBrick(b, mode);
+	}
+
+	/// smooth > 0: the change only comes from something that should blend in rather than pop (a character,
+	/// a moving light), so the brick's updates use this hysteresis for a while. 0: any other change, which
+	/// makes the brick's next update instant.
+	private void MarkBrick(Brick b, int mode, float smooth = 0f)
+	{
+		b.Changed = true;
+		b.Mode = Math.Min(b.Mode, mode); // lower mode = more work, covers the cheaper ones
+		if (smooth <= 0f)
+			b.StaticChange = true;
+		else
+			AddSmoothing(b, smooth, _frame + (ulong)SmoothFrames(smooth));
+	}
+
+	/// Updates hysteresis h needs to converge to 2%.
+	private static int SmoothFrames(float h)
+	{
+		h = Mathf.Clamp(h, 0f, 0.99f);
+		return h <= 0f ? 0 : Math.Clamp(Mathf.CeilToInt(Mathf.Log(0.02f) / Mathf.Log(h)), 1, 600);
+	}
+
+	/// Smooth b's updates with hysteresis h until `until` (the strongest smoothing in effect wins).
+	private void AddSmoothing(Brick b, float h, ulong until)
+	{
+		if (h <= 0f)
+			return;
+		if (b.SmoothUntil < _frame)
+			b.SmoothH = 0f; // the previous smoothing has run out
+		b.SmoothH = Mathf.Max(b.SmoothH, h);
+		b.SmoothUntil = Math.Max(b.SmoothUntil, until);
+	}
+
+	/// After brick b was traced / merged this frame: hands its smoothing state to what it feeds (the
+	/// level below, or at level 0 its own irradiance update) and keeps smoothed level-0 bricks re-merging
+	/// until they converged.
+	private void SettleSmoothing(Brick b, bool traced)
+	{
+		bool instant = b.ForceInstant || (traced && b.InstantNow);
+		b.ForceInstant = b.InstantNow = false;
+		bool smoothing = !instant && b.SmoothUntil >= _frame && b.SmoothH > 0f;
+		if (_entries[b.Entry].Level > 0)
+		{
+			foreach (Brick lower in b.Below)
+			{
+				if (instant)
+					lower.ForceInstant = true;
+				else if (smoothing)
+					AddSmoothing(lower, b.SmoothH, b.SmoothUntil);
+			}
+			return;
+		}
+		b.H = smoothing ? Mathf.Max(Hysteresis, b.SmoothH) : Hysteresis;
+		if (smoothing && b.SmoothUntil > _frame)
+			b.MergeGen = Math.Max(b.MergeGen, 1); // converge: re-merge (no trace) next frame
+	}
+
+	private static float AabbDistance(Aabb a, Aabb b)
+	{
+		Vector3 gap = (a.Position - b.End).Max(b.Position - a.End).Max(Vector3.Zero);
+		return gap.Length();
+	}
+
+	/// A level-0 brick's irradiance changed: bricks whose rays can reach the surfaces that sample it get
+	/// `gen` more bounce generations (nearby only, see BounceWakeDistance). Bricks never move, so each
+	/// level-0 brick's list is built once (the per-call hash query cost ~15 ms/frame with a door moving).
+	private void WakeForBounce(Brick source, int gen)
+	{
+		float reach = Mathf.Max(BounceWakeDistance, 0f);
+		if (reach != _wakeListDistance)
+		{
+			foreach (Brick b in _bricks)
+				b.Wakes = null; // setting changed: rebuild on demand
+			_wakeListDistance = reach;
+		}
+		source.Wakes ??= BuildWakeList(source, reach);
+		// A smoothed change (character, moving light): its bounce wake-ups are smoothed too.
+		bool smoothing = !(source.InstantNow || source.ForceInstant) && source.SmoothUntil >= _frame && source.SmoothH > 0f;
+		foreach (Brick b in source.Wakes)
+		{
+			b.Pending = Math.Max(b.Pending, gen);
+			if (smoothing)
+				AddSmoothing(b, source.SmoothH, source.SmoothUntil);
+		}
+	}
+
+	private Brick[] BuildWakeList(Brick source, float reach)
+	{
+		// Surfaces within about a spacing of a probe sample it.
+		Aabb area = source.Bounds.Grow(_entries[source.Entry].Spacing);
+		var list = new List<Brick>();
+		int stamp = ++_stamp;
+		ForHashCells(area.Grow(reach), cell =>
+		{
+			if (!_brickHash.TryGetValue(cell, out List<Brick> cellBricks))
+				return;
+			foreach (Brick b in cellBricks)
+			{
+				if (b.Stamp == stamp)
+					continue;
+				b.Stamp = stamp;
+				if (AabbDistance(b.Bounds, area) <= Mathf.Min(_entries[b.Entry].TEnd, reach))
+					list.Add(b);
+			}
+		});
+		return list.ToArray();
+	}
+
+	/// After brick b was traced or re-merged with generation g: the level below must re-merge, and a
+	/// re-traced level-0 brick changes bounce light for whoever sees it. A level-0 re-merge only means
+	/// far (coarse, low-frequency) light changed: not worth waking another bounce generation, and waking
+	/// on it turned every top-level update into a scene-wide bounce wave.
+	private void Propagate(Brick b, int gen, bool traced)
+	{
+		if (_entries[b.Entry].Level > 0)
+		{
+			foreach (Brick lower in b.Below)
+				lower.MergeGen = Math.Max(lower.MergeGen, Math.Max(gen, 1));
+		}
+		else if (traced && gen > 1)
+		{
+			WakeForBounce(b, gen - 1);
+		}
+	}
+
+	private static bool SameFloats(float[] a, float[] b)
+	{
+		if (a.Length != b.Length)
+			return false;
+		for (int i = 0; i < a.Length; i++)
+			if (!Mathf.IsEqualApprox(a[i], b[i]))
+				return false;
+		return true;
+	}
+
+	// ---------------------------------------------------------------- work list
+
+	private int UpdateInterval(int level)
+	{
+		int interval = 1;
+		for (int i = 0; i <= level; i++)
+			interval = i < UpdateIntervals.Length ? UpdateIntervals[i] : interval * 2;
+		return Math.Max(interval, 1);
+	}
+
+	private static float DistanceToAabb(Vector3 p, Aabb box)
+	{
+		// Plain floats: Godot's Vector3 / Aabb helpers cost ~150 ns here, which added up over every brick.
+		Vector3 lo = box.Position, size = box.Size;
+		float dx = MathF.Max(MathF.Max(lo.X - p.X, p.X - lo.X - size.X), 0f);
+		float dy = MathF.Max(MathF.Max(lo.Y - p.Y, p.Y - lo.Y - size.Y), 0f);
+		float dz = MathF.Max(MathF.Max(lo.Z - p.Z, p.Z - lo.Z - size.Z), 0f);
+		return MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+	}
+
+	/// Picks this frame's bricks within RayBudget: changed bricks first (nearest first), then the most
+	/// overdue relative to their target period (level interval stretched with camera distance); asleep
+	/// bricks (SleepWhenSettled, nothing pending) are skipped. Then picks re-merges top-down within
+	/// MergeBudget. Returns one list: trace probes per entry, then merge probes per entry (traced +
+	/// re-merged; the irradiance pass uses the level-0 merge lists). Trace lists are per mode and entry:
+	/// index mode * entries + entry.
+	/// The list is a pooled byte buffer of `length` ints; Dispatch returns it to ArrayPool<byte>.Shared.
+	private byte[] BuildWorkList(out int length, out int[] traceOffsets, out int[] traceCounts, out int[] mergeOffsets, out int[] mergeCounts)
+	{
+		Vector3 cam = GetViewport()?.GetCamera3D()?.GlobalPosition ?? Vector3.Zero;
+		bool sleep = SleepWhenSettled;
+		List<(float Score, Brick B)> candidates = _candidates;
+		candidates.Clear();
+		int awake = 0;
+		_cam = cam;
+		float falloff = Mathf.Max(DistanceFalloff, 0.01f);
+		if (_levelInterval.Length != Cascades)
+			_levelInterval = new int[Cascades];
+		for (int l = 0; l < Cascades; l++)
+			_levelInterval[l] = UpdateInterval(l);
+		foreach (Brick b in _bricks)
+		{
+			if (!b.Changed && sleep && b.Pending <= 0)
+				continue; // asleep (ScheduleMerges measures CamDist for the ones it needs)
+			awake++;
+			b.CamDist = DistanceToAabb(cam, b.Bounds);
+			float period = _levelInterval[_entries[b.Entry].Level] * (1f + b.CamDist / falloff);
+			float age = _frame - b.LastUpdate;
+			bool everTraced = b.TracedFrame != ulong.MaxValue;
+			if (b.Changed)
+			{
+				// Changed bricks go first, but no more often than their level's period: under a change
+				// that lasts (a door sliding), coarse levels - whose rays reach everything - would
+				// otherwise re-trace every frame and re-merge their whole region below.
+				if (!everTraced || age >= period)
+					candidates.Add((1e9f - b.CamDist, b));
+				continue;
+			}
+			if (age >= period)
+				candidates.Add((age / period, b));
+		}
+		candidates.Sort((x, y) => y.Score.CompareTo(x.Score));
+		BricksAwake = awake;
+
+		int n = _entries.Length;
+		if (_tracedBricks.Length != ModeCount * n)
+		{
+			_tracedBricks = new List<Brick>[ModeCount * n];
+			for (int k = 0; k < _tracedBricks.Length; k++)
+				_tracedBricks[k] = [];
+			_mergedBricks = new List<Brick>[n];
+			for (int e = 0; e < n; e++)
+				_mergedBricks[e] = [];
+		}
+		List<Brick>[] traced = _tracedBricks, merged = _mergedBricks;
+		foreach (List<Brick> l in traced)
+			l.Clear();
+		foreach (List<Brick> l in merged)
+			l.Clear();
+		float[] modeCost = { 1f, Mathf.Clamp(RelightCost, 0.05f, 1f), Mathf.Clamp(BounceCost, 0.05f, 1f) };
+		var modeRays = new long[ModeCount];
+		double budget = Math.Max(RayBudget, 1), spent = 0;
+		int waiting = 0;
+		foreach (var (_, b) in candidates)
+		{
+			// Unchanged bricks (bounce generations / periodic refresh) only need the bounce lookup.
+			int mode = b.Changed ? b.Mode : ModeBounce;
+			double cost = b.Cost * modeCost[mode];
+			if (spent + cost > budget && spent > 0)
+			{
+				waiting++;
+				continue; // doesn't fit this frame; a smaller brick further down still might
+			}
+			traced[mode * n + b.Entry].Add(b);
+			spent += cost;
+			modeRays[mode] += b.Cost;
+			// A change that only came from characters / moving lights (smoothed) settles in fewer generations.
+			int settle = b.StaticChange || b.SmoothUntil < _frame ? SettleUpdates : SmoothedSettleUpdates;
+			b.UpdateGen = b.Changed ? Math.Max(settle, b.Pending) : b.Pending;
+			b.InstantNow = b.StaticChange;
+			b.StaticChange = false;
+			b.Pending = 0;
+			b.Changed = false;
+			b.Mode = ModeBounce;
+			b.LastUpdate = _frame;
+			b.TracedFrame = _frame;
+		}
+		RaysFullPerFrame = modeRays[ModeFull];
+		RaysRelitPerFrame = modeRays[ModeRelight];
+		RaysBouncedPerFrame = modeRays[ModeBounce];
+		RaysPerFrame = modeRays[0] + modeRays[1] + modeRays[2];
+		BricksWaiting = waiting;
+
+		if (sleep)
+		{
+			ScheduleMerges(merged);
+		}
+		else
+		{
+			for (int e = 0; e < n; e++)
+				for (int mode = 0; mode < ModeCount; mode++)
+					merged[e].AddRange(traced[mode * n + e]);
+			foreach (Brick b in _bricks)
+				if (b.TracedFrame == _frame)
+					SettleSmoothing(b, traced: true);
+			RaysMergedPerFrame = 0;
+			MergesWaiting = 0;
+		}
+
+		traceOffsets = new int[ModeCount * n];
+		traceCounts = new int[ModeCount * n];
+		mergeOffsets = new int[n];
+		mergeCounts = new int[n];
+		int total = 0;
+		foreach (List<Brick> l in traced)
+			foreach (Brick b in l)
+				total += b.Probes.Length;
+		foreach (List<Brick> l in merged)
+			foreach (Brick b in l)
+				total += b.Probes.Length;
+		byte[] bytes = ArrayPool<byte>.Shared.Rent(Math.Max(total, 1) * 4);
+		Span<int> dst = MemoryMarshal.Cast<byte, int>(bytes.AsSpan(0, total * 4));
+		int pos = 0;
+		for (int k = 0; k < traced.Length; k++)
+		{
+			traceOffsets[k] = pos;
+			foreach (Brick b in traced[k])
+			{
+				b.Probes.CopyTo(dst.Slice(pos));
+				pos += b.Probes.Length;
+			}
+			traceCounts[k] = pos - traceOffsets[k];
+		}
+		for (int e = 0; e < n; e++)
+		{
+			mergeOffsets[e] = pos;
+			bool level0 = _entries[e].Level == 0;
+			foreach (Brick b in merged[e])
+			{
+				if (level0)
+				{
+					// Level-0 merge lists feed the irradiance pass: top 8 bits = the update's hysteresis.
+					int q = Math.Clamp(Mathf.RoundToInt(b.H * 255f), 0, 255) << 24;
+					foreach (int p in b.Probes)
+						dst[pos++] = p | q;
+				}
+				else
+				{
+					b.Probes.CopyTo(dst.Slice(pos));
+					pos += b.Probes.Length;
+				}
+			}
+			mergeCounts[e] = pos - mergeOffsets[e];
+		}
+		length = total;
+		return bytes;
+	}
+
+	private readonly List<(float Score, Brick B)> _candidates = [];
+	private int[] _levelInterval = [];
+	private Vector3 _cam;
+	private List<Brick>[] _tracedBricks = [], _mergedBricks = [];
+
+	/// Top level down (the GPU merges in the same order, so a whole chain resolves in one frame): traced
+	/// bricks are merged anyway; others flagged for a re-merge are added nearest-first within MergeBudget.
+	/// Each merged brick flags the level below and, at level 0, wakes the next bounce generation.
+	private void ScheduleMerges(List<Brick>[] merged)
+	{
+		long budget = Math.Max(MergeBudget, 0), merges = 0;
+		int waiting = 0;
+		var due = new List<Brick>();
+		for (int level = Cascades - 1; level >= 0; level--)
+		{
+			due.Clear();
+			foreach (RegionInfo region in _regions)
+			{
+				foreach (Brick b in _bricksByEntry[region.FirstEntry + level])
+				{
+					if (b.TracedFrame == _frame)
+					{
+						int gen = Math.Max(b.UpdateGen, b.MergeGen);
+						b.MergeGen = 0;
+						merged[b.Entry].Add(b);
+						Propagate(b, gen, traced: true);
+						SettleSmoothing(b, traced: true);
+					}
+					else if (b.MergeGen > 0)
+					{
+						due.Add(b);
+					}
+				}
+			}
+			foreach (Brick b in due)
+				b.CamDist = DistanceToAabb(_cam, b.Bounds);
+			due.Sort((x, y) => x.CamDist.CompareTo(y.CamDist));
+			foreach (Brick b in due)
+			{
+				if (merges + b.Cost > budget)
+				{
+					waiting++;
+					continue;
+				}
+				merges += b.Cost;
+				int gen = b.MergeGen;
+				b.MergeGen = 0;
+				merged[b.Entry].Add(b);
+				Propagate(b, gen, traced: false);
+				SettleSmoothing(b, traced: false);
+			}
+		}
+		RaysMergedPerFrame = merges;
+		MergesWaiting = waiting;
+	}
+
+	// ---------------------------------------------------------------- GPU (render thread)
+
+	private void InitGpu()
+	{
+		_rd = RenderingServer.GetRenderingDevice();
+		if (_rd == null)
+		{
+			GD.PushError("RC: no RenderingDevice (needs the Forward+ or Mobile renderer).");
+			return;
+		}
+
+		_traceShader = CompileShader("rc_trace", "rc_common", "rc_regions", "core/gi_geometry", "rc_scene", "rc_trace");
+		_mergeShader = CompileShader("rc_merge", "rc_common", "rc_merge");
+		_irrShader = CompileShader("rc_irradiance", "rc_common", "rc_irradiance");
+		_linksShader = CompileShader("rc_links", "rc_common", "rc_static_geometry", "core/gi_geometry", "rc_links");
+		_parallaxShader = CompileShader("rc_parallax", "rc_common", "rc_static_geometry", "core/gi_geometry", "rc_parallax");
+		_visShader = CompileShader("rc_visibility", "rc_common", "rc_regions", "rc_static_geometry", "core/gi_geometry", "rc_visibility");
+		if (!_traceShader.IsValid || !_mergeShader.IsValid || !_irrShader.IsValid || !_linksShader.IsValid
+			|| !_parallaxShader.IsValid || !_visShader.IsValid)
+			return;
+
+		_tracePipeline = _rd.ComputePipelineCreate(_traceShader);
+		_mergePipeline = _rd.ComputePipelineCreate(_mergeShader);
+		_irrPipeline = _rd.ComputePipelineCreate(_irrShader);
+		_linksPipeline = _rd.ComputePipelineCreate(_linksShader);
+		_parallaxPipeline = _rd.ComputePipelineCreate(_parallaxShader);
+		_visPipeline = _rd.ComputePipelineCreate(_visShader);
+
+		_paramsBuffer = _rd.UniformBufferCreate(ParamsFloats * 4);
+		byte[] cascadeBytes = GiScene.ToBytes(PackEntries());
+		_cascadeBuffer = _rd.StorageBufferCreate((uint)cascadeBytes.Length, cascadeBytes);
+		byte[] regionBytes = GiScene.ToBytes(PackRegionBuffer());
+		_regionBuffer = _rd.StorageBufferCreate((uint)regionBytes.Length, regionBytes);
+		byte[] probeBytes = GiScene.ToBytes(_probeData);
+		_probeDataBuffer = _rd.StorageBufferCreate((uint)probeBytes.Length, probeBytes);
+		_boxBuffer = _rd.StorageBufferCreate((uint)(GiScene.MaxBoxes * GiScene.BoxStride));
+		_bvhBuffer = _rd.StorageBufferCreate((uint)(BoxBvh.MaxNodes * BoxBvh.NodeStride));
+		_bvhPrimBuffer = _rd.StorageBufferCreate((uint)(GiScene.MaxPrimitives * 4));
+		_instanceBuffer = _rd.StorageBufferCreate((uint)(GiScene.MaxMeshInstances * GiScene.InstanceStride));
+		// Mesh BVHs + triangles: fixed capacity, filled as mesh surfaces get traced (BlasVersion).
+		_blasBuffer = _rd.StorageBufferCreate((uint)(2 * Math.Max(_scene.TriangleCapacity, 1) * BoxBvh.NodeStride));
+		_triBuffer = _rd.StorageBufferCreate((uint)(Math.Max(_scene.TriangleCapacity, 1) * MeshBlas.TriangleStride));
+		// Per-ray caches for the cheap trace modes (hit box + 1, direct light); filled by the start-up full trace.
+		_hitBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
+		_directBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
+		_lightBuffer = _rd.StorageBufferCreate(GiScene.MaxLights * GiScene.LightFloats * 4);
+		// Raw traced rays and merged results, one uint each per ray (shared-exponent rgb + state, rc_common).
+		_rawBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
+		_mergedBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
+		// Merge masks start as "all visible" until computed (a few frames at start).
+		_linkBuffer = _rd.StorageBufferCreate((uint)(_linkCount * 4), Filled(_linkCount * 4, 0xFF));
+		// Parallax masks: one byte per ray, packed 4 per uint.
+		int parallaxBytes = (int)((TotalRays + 3) / 4 * 4);
+		_parallaxBuffer = _rd.StorageBufferCreate((uint)parallaxBytes, Filled(parallaxBytes, 0xFF));
+		_maskListBuffer = _rd.StorageBufferCreate((uint)(Math.Max(MaskRaysPerFrame, 1) * 4));
+		_workListBuffer = _rd.StorageBufferCreate((uint)(Math.Max(_workListCapacity, 1) * 2 * 4)); // trace + merge lists
+		_visListBuffer = _rd.StorageBufferCreate((uint)(Math.Max(VisibilityProbesPerFrame, 1) * 4));
+
+		_irrTex = CreateAtlas(_tilesPerRow * DirectionResolution, _rows * DirectionResolution,
+			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new byte[8]);
+		// Visibility starts as "nothing within range" until each probe's map is traced.
+		_visTex = CreateAtlas(_tilesPerRow * VisibilityResolution, _rows * VisibilityResolution,
+			RenderingDevice.DataFormat.R16Sfloat, BitConverter.GetBytes((Half)1e4f));
+
+		_linearSampler = _rd.SamplerCreate(new RDSamplerState
+		{
+			MagFilter = RenderingDevice.SamplerFilter.Linear,
+			MinFilter = RenderingDevice.SamplerFilter.Linear,
+			RepeatU = RenderingDevice.SamplerRepeatMode.ClampToEdge,
+			RepeatV = RenderingDevice.SamplerRepeatMode.ClampToEdge,
+		});
+
+		RDUniform U(RenderingDevice.UniformType type, int binding, Rid rid)
+		{
+			var u = new RDUniform { UniformType = type, Binding = binding };
+			u.AddId(rid);
+			return u;
+		}
+		RDUniform Sampled(int binding, Rid sampler, Rid texture)
+		{
+			var u = new RDUniform { UniformType = RenderingDevice.UniformType.SamplerWithTexture, Binding = binding };
+			u.AddId(sampler);
+			u.AddId(texture);
+			return u;
+		}
+		const RenderingDevice.UniformType Ubo = RenderingDevice.UniformType.UniformBuffer;
+		const RenderingDevice.UniformType Ssbo = RenderingDevice.UniformType.StorageBuffer;
+		const RenderingDevice.UniformType Img = RenderingDevice.UniformType.Image;
+
+		_linksSet = _rd.UniformSetCreate(
+        [
+            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer),
+			U(Ssbo, 7, _linkBuffer), U(Ssbo, 12, _maskListBuffer),
+		], _linksShader, 0);
+		_parallaxSet = _rd.UniformSetCreate(
+        [
+            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer),
+			U(Ssbo, 11, _parallaxBuffer), U(Ssbo, 12, _maskListBuffer),
+		], _parallaxShader, 0);
+		_visSet = _rd.UniformSetCreate(
+        [
+            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Img, 4, _visTex), U(Ssbo, 5, _cascadeBuffer),
+			U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 9, _visListBuffer), U(Ssbo, 14, _regionBuffer),
+		], _visShader, 0);
+		_traceSet = _rd.UniformSetCreate(
+        [
+            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 2, _rawBuffer), Sampled(3, _linearSampler, _irrTex),
+			U(Img, 4, _visTex), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 8, _lightBuffer),
+			U(Ssbo, 13, _workListBuffer), U(Ssbo, 14, _regionBuffer), U(Ssbo, 17, _hitBuffer), U(Ssbo, 18, _directBuffer),
+		], _traceShader, 0);
+		_mergeSet = _rd.UniformSetCreate(
+        [
+            U(Ubo, 0, _paramsBuffer), U(Ssbo, 2, _rawBuffer), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer),
+			U(Ssbo, 7, _linkBuffer), U(Ssbo, 10, _mergedBuffer), U(Ssbo, 11, _parallaxBuffer), U(Ssbo, 13, _workListBuffer),
+		], _mergeShader, 0);
+		_irrSet = _rd.UniformSetCreate(
+        [
+            U(Ubo, 0, _paramsBuffer), U(Ssbo, 2, _rawBuffer), U(Img, 3, _irrTex), U(Ssbo, 5, _cascadeBuffer),
+			U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 10, _mergedBuffer), U(Ssbo, 13, _workListBuffer),
+		], _irrShader, 0);
+
+		_irradianceTexture.TextureRdRid = _irrTex;
+		_visibilityTexture.TextureRdRid = _visTex;
+		_gpuReady = true;
+	}
+
+	/// 4 vec4 per entry; layout documented in rc_common.comp.
+	private float[] PackEntries()
+	{
+		var f = new float[_entries.Length * 16];
+		for (int i = 0; i < _entries.Length; i++)
+		{
+			Entry e = _entries[i];
+			int o = i * 16;
+			GiScene.PutVec4(f, o + 0, e.Origin, e.Spacing);
+			GiScene.PutVec4(f, o + 4, new Vector3(e.Counts.X, e.Counts.Y, e.Counts.Z), e.DirRes);
+			f[o + 8] = e.TStart;
+			f[o + 9] = e.TEnd;
+			f[o + 10] = e.RayOffset; // exact in float up to 16.7M rays
+			f[o + 11] = e.ProbeCount;
+			f[o + 12] = e.LinkOffset;
+			f[o + 13] = e.Level;
+			f[o + 14] = e.Upper;
+			f[o + 15] = e.PdOffset;
+		}
+		return f;
+	}
+
+	private Rid CompileShader(string name, params string[] parts)
+	{
+		var src = new System.Text.StringBuilder("#version 450\n");
+		src.Append($"#define RC_N0 {DirectionResolution}\n");
+		src.Append($"#define RC_VIS {VisibilityResolution}\n");
+		foreach (string part in parts)
+			src.Append(FileAccess.GetFileAsString(part.Contains('/') ? $"{GiPaths.Root}/{part}.comp" : $"{GiPaths.Rc}/{part}.comp")).Append('\n');
+
+		var source = new RDShaderSource { Language = RenderingDevice.ShaderLanguage.Glsl, SourceCompute = src.ToString() };
+		RDShaderSpirV spirv = _rd.ShaderCompileSpirVFromSource(source);
+		if (!string.IsNullOrEmpty(spirv.CompileErrorCompute))
+		{
+			GD.PushError($"RC: {name} failed to compile:\n{spirv.CompileErrorCompute}");
+			return new Rid();
+		}
+		return _rd.ShaderCreateFromSpirV(spirv, name);
+	}
+
+	/// Creates a sampled + storage 2D texture with every texel set to `texel` (raw bytes of one texel).
+	private Rid CreateAtlas(int width, int height, RenderingDevice.DataFormat dataFormat, byte[] texel)
+	{
+		var format = new RDTextureFormat
+		{
+			Format = dataFormat,
+			TextureType = RenderingDevice.TextureType.Type2D,
+			Width = (uint)width,
+			Height = (uint)height,
+			UsageBits = RenderingDevice.TextureUsageBits.SamplingBit
+				| RenderingDevice.TextureUsageBits.StorageBit
+				| RenderingDevice.TextureUsageBits.CanUpdateBit
+				| RenderingDevice.TextureUsageBits.CanCopyFromBit,
+		};
+		var data = new byte[width * height * texel.Length];
+		for (int i = 0; i < data.Length; i += texel.Length)
+			Buffer.BlockCopy(texel, 0, data, i, texel.Length);
+		return _rd.TextureCreate(format, new RDTextureView(), [data]);
+	}
+
+	private static byte[] Filled(int length, byte value)
+	{
+		var b = new byte[length];
+		Array.Fill(b, value);
+		return b;
+	}
+
+	private void Dispatch(byte[] paramsData, byte[] boxData, byte[] instanceData, byte[] bvhData, byte[] bvhPrimData,
+		byte[] blasData, byte[] triData, byte[] lightData, int[] visBatch,
+		int[] maskList, int[] maskOffsets, int[] maskCounts, byte[] workList, int workLength, int[] traceOffsets, int[] traceCounts,
+		int[] mergeOffsets, int[] mergeCounts)
+	{
+		if (!_gpuReady)
+		{
+			ArrayPool<byte>.Shared.Return(workList);
+			return;
+		}
+
+		_rd.BufferUpdate(_paramsBuffer, 0, (uint)paramsData.Length, paramsData);
+		if (boxData.Length > 0)
+			_rd.BufferUpdate(_boxBuffer, 0, (uint)boxData.Length, boxData);
+		if (bvhData.Length > 0)
+			_rd.BufferUpdate(_bvhBuffer, 0, (uint)bvhData.Length, bvhData);
+		if (bvhPrimData.Length > 0)
+			_rd.BufferUpdate(_bvhPrimBuffer, 0, (uint)bvhPrimData.Length, bvhPrimData);
+		if (instanceData.Length > 0)
+			_rd.BufferUpdate(_instanceBuffer, 0, (uint)instanceData.Length, instanceData);
+		if (blasData.Length > 0)
+			_rd.BufferUpdate(_blasBuffer, 0, (uint)blasData.Length, blasData);
+		if (triData.Length > 0)
+			_rd.BufferUpdate(_triBuffer, 0, (uint)triData.Length, triData);
+		_rd.BufferUpdate(_lightBuffer, 0, (uint)lightData.Length, lightData);
+
+		ReadTimestamps();
+		_rd.CaptureTimestamp("rc_begin");
+		if (visBatch.Length > 0)
+		{
+			UploadInts(_visListBuffer, visBatch);
+			RunPass(_visPipeline, _visSet, visBatch.Length, visBatch.Length);
+		}
+		if (maskList.Length > 0)
+		{
+			UploadInts(_maskListBuffer, maskList);
+			for (int e = 0; e < maskCounts.Length; e++)
+			{
+				if (maskCounts[e] == 0)
+					continue;
+				RunPass(_linksPipeline, _linksSet, GroupsFor(maskCounts[e], 64), e, maskOffsets[e], maskCounts[e]);
+				RunPass(_parallaxPipeline, _parallaxSet, GroupsFor((long)maskCounts[e] * _entries[e].Dirs, 64),
+					e, maskOffsets[e], maskCounts[e]);
+			}
+		}
+		if (workLength > 0)
+			_rd.BufferUpdate(_workListBuffer, 0, (uint)(workLength * 4), workList);
+		ArrayPool<byte>.Shared.Return(workList);
+		_rd.CaptureTimestamp("rc_prep");
+
+		// One compute list per stage. Dispatches inside a list get no barriers between them, so the many
+		// small ones overlap on the GPU; separate lists were serialised (they all write the same buffers).
+		// Trace: every dispatch writes its own rays.
+		long list = BeginList(_tracePipeline, _traceSet);
+		for (int mode = 0; mode < ModeCount; mode++)
+			for (int e = 0; e < _entries.Length; e++)
+			{
+				int k = mode * _entries.Length + e;
+				if (traceCounts[k] > 0)
+					DispatchIn(list, GroupsFor((long)traceCounts[k] * _entries[e].Dirs, 64), e, traceOffsets[k], traceCounts[k], mode);
+			}
+		_rd.ComputeListEnd();
+		_rd.CaptureTimestamp("rc_trace");
+
+		// Each region from its top level down: lower levels merge against the freshest upper results, so
+		// a barrier between levels; a level's regions are independent.
+		list = BeginList(_mergePipeline, _mergeSet);
+		bool pending = false;
+		for (int level = Cascades - 1; level >= 0; level--)
+		{
+			if (pending)
+			{
+				_rd.ComputeListAddBarrier(list);
+				pending = false;
+			}
+			foreach (RegionInfo region in _regions)
+			{
+				int e = region.FirstEntry + level;
+				if (mergeCounts[e] == 0)
+					continue;
+				DispatchIn(list, GroupsFor((long)mergeCounts[e] * _entries[e].Dirs, 64), e, mergeOffsets[e], mergeCounts[e]);
+				pending = true;
+			}
+		}
+		_rd.ComputeListEnd();
+		_rd.CaptureTimestamp("rc_merge");
+
+		list = BeginList(_irrPipeline, _irrSet);
+		foreach (RegionInfo region in _regions)
+		{
+			int e = region.FirstEntry;
+			if (mergeCounts[e] > 0)
+				DispatchIn(list, GroupsFor(mergeCounts[e], IrrProbesPerGroup), e, mergeOffsets[e], mergeCounts[e]);
+		}
+		_rd.ComputeListEnd();
+		_rd.CaptureTimestamp("rc_irradiance");
+	}
+
+	private void UploadInts(Rid buffer, int[] values)
+	{
+		var bytes = new byte[values.Length * 4];
+		Buffer.BlockCopy(values, 0, bytes, 0, bytes.Length);
+		_rd.BufferUpdate(buffer, 0, (uint)bytes.Length, bytes);
+	}
+
+	private static long GroupsFor(long items, int perGroup) => (items + perGroup - 1) / perGroup;
+
+	/// Level-0 probes per rc_irradiance workgroup (must match IRR_PROBES in rc_irradiance.comp).
+	private const int IrrProbesPerGroup = 4;
+
+	private long BeginList(Rid pipeline, Rid set)
+	{
+		long list = _rd.ComputeListBegin();
+		_rd.ComputeListBindComputePipeline(list, pipeline);
+		_rd.ComputeListBindUniformSet(list, set, 0);
+		return list;
+	}
+
+	private readonly byte[] _push = new byte[16];
+
+	/// One dispatch inside a list from BeginList; push = the pass's ivec4 push constant (up to 4 ints).
+	private void DispatchIn(long list, long groups, params int[] push)
+	{
+		Array.Clear(_push);
+		Buffer.BlockCopy(push, 0, _push, 0, Math.Min(push.Length, 4) * 4);
+		_rd.ComputeListSetPushConstant(list, _push, 16);
+		_rd.ComputeListDispatch(list, (uint)Math.Min(groups, MaxGroupsX), (uint)((groups + MaxGroupsX - 1) / MaxGroupsX), 1);
+	}
+
+	/// push: up to 4 ints for the pass's ivec4 push constant; none = the pass has no push constant.
+	private void RunPass(Rid pipeline, Rid set, long groups, params int[] push)
+	{
+		uint x = (uint)Math.Min(groups, MaxGroupsX);
+		uint y = (uint)((groups + MaxGroupsX - 1) / MaxGroupsX);
+		long list = _rd.ComputeListBegin();
+		_rd.ComputeListBindComputePipeline(list, pipeline);
+		_rd.ComputeListBindUniformSet(list, set, 0);
+		if (push.Length > 0)
+		{
+			var bytes = new byte[16];
+			Buffer.BlockCopy(push, 0, bytes, 0, Math.Min(push.Length, 4) * 4);
+			_rd.ComputeListSetPushConstant(list, bytes, 16);
+		}
+		_rd.ComputeListDispatch(list, x, y, 1);
+		_rd.ComputeListEnd();
+	}
+
+	private void ReadTimestamps()
+	{
+		// Timestamps are in nanoseconds.
+		ulong begin = 0, prep = 0, trace = 0, merge = 0, irr = 0;
+		uint count = _rd.GetCapturedTimestampsCount();
+		for (uint i = 0; i < count; i++)
+		{
+			switch (_rd.GetCapturedTimestampName(i))
+			{
+				case "rc_begin": begin = _rd.GetCapturedTimestampGpuTime(i); break;
+				case "rc_prep": prep = _rd.GetCapturedTimestampGpuTime(i); break;
+				case "rc_trace": trace = _rd.GetCapturedTimestampGpuTime(i); break;
+				case "rc_merge": merge = _rd.GetCapturedTimestampGpuTime(i); break;
+				case "rc_irradiance": irr = _rd.GetCapturedTimestampGpuTime(i); break;
+			}
+		}
+		if (begin == 0 || prep < begin || trace < prep || merge < trace || irr < merge)
+			return;
+		_gpuPrepMs = Mathf.Lerp(_gpuPrepMs, (prep - begin) / 1e6f, TimingSmoothing);
+		_gpuTraceMs = Mathf.Lerp(_gpuTraceMs, (trace - prep) / 1e6f, TimingSmoothing);
+		_gpuMergeMs = Mathf.Lerp(_gpuMergeMs, (merge - trace) / 1e6f, TimingSmoothing);
+		_gpuIrrMs = Mathf.Lerp(_gpuIrrMs, (irr - merge) / 1e6f, TimingSmoothing);
+	}
+
+	// ---------------------------------------------------------------- per frame
+
+	public override void _Process(double delta)
+	{
+		if (!_enabled || !_gpuReady || !_scene.GiEnabled)
+			return;
+		// Submit GI work at most once per drawn frame. When nothing is drawn (window minimised or hidden),
+		// _Process keeps running but the GPU frame doesn't advance, so the work would pile up on one frame
+		// (and overflow its timestamp queries).
+		ulong drawn = (ulong)Engine.GetFramesDrawn();
+		if (drawn == _lastFramesDrawn)
+			return;
+		_lastFramesDrawn = drawn;
+
+		long cpuStart = System.Diagnostics.Stopwatch.GetTimestamp();
+		if (TuningSignature() != _appliedTuning)
+			ApplyTuning();
+		DetectGeometryChanges();
+		DetectLightChanges();
+		DetectSettingChanges();
+		int[] visBatch = TakeVisibilityBatch();
+		int[] maskList = TakeMaskBatch(out int[] maskOffsets, out int[] maskCounts);
+		long tDetect = System.Diagnostics.Stopwatch.GetTimestamp();
+		_frame++;
+		byte[] workList = BuildWorkList(out int workLength, out int[] traceOffsets, out int[] traceCounts, out int[] mergeOffsets, out int[] mergeCounts);
+		long tSchedule = System.Diagnostics.Stopwatch.GetTimestamp();
+		byte[] lightData = _scene.PackLights(out int lightCount);
+		// Boxes, mesh instances + top-level BVH only when they changed since our last upload.
+		byte[] boxData = [], instanceData = [];
+		byte[] bvhData = [], bvhPrimData = [];
+		if (_scene.GeometryVersion != _uploadedGeometryVersion)
+		{
+			_uploadedGeometryVersion = _scene.GeometryVersion;
+			boxData = _scene.BoxData;
+			instanceData = _scene.InstanceData;
+			bvhData = _scene.BvhNodes;
+			bvhPrimData = _scene.BvhPrims;
+		}
+		byte[] blasData = [], triData = [];
+		if (_scene.BlasVersion != _uploadedBlasVersion)
+		{
+			_uploadedBlasVersion = _scene.BlasVersion;
+			blasData = _scene.BlasNodeData;
+			triData = _scene.TriangleData;
+		}
+		byte[] paramsData = PackParams(lightCount);
+		float cpuMs = (float)((System.Diagnostics.Stopwatch.GetTimestamp() - cpuStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+		double toMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+		long tEnd = System.Diagnostics.Stopwatch.GetTimestamp();
+		CpuDetectMs = Mathf.Lerp(CpuDetectMs, (float)((tDetect - cpuStart) * toMs), TimingSmoothing);
+		CpuScheduleMs = Mathf.Lerp(CpuScheduleMs, (float)((tSchedule - tDetect) * toMs), TimingSmoothing);
+		CpuPackMs = Mathf.Lerp(CpuPackMs, (float)((tEnd - tSchedule) * toMs), TimingSmoothing);
+		CpuMs = Mathf.Lerp(CpuMs, cpuMs, TimingSmoothing);
+		RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(paramsData, boxData, instanceData, bvhData, bvhPrimData, blasData, triData, lightData, visBatch,
+			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts)));
+	}
+
+	/// Params UBO; layout documented in rc_common.comp.
+	private byte[] PackParams(int lightCount)
+	{
+		var f = new float[ParamsFloats];
+		f[0] = _scene.Boxes.Count;
+		f[1] = lightCount;
+		f[2] = _entries.Length;
+		f[3] = _tilesPerRow;
+		GiScene.PutVec4(f, 4, _scene.SunDirection, _scene.SunOn ? 1 : 0);
+		GiScene.PutColor(f, 8, _scene.SunColor, 1);
+		_scene.GetSky(out Color top, out Color horizon, out Color ground);
+		GiScene.PutColor(f, 12, top, 1);
+		GiScene.PutColor(f, 16, horizon, 1);
+		GiScene.PutColor(f, 20, ground, 1);
+		f[24] = NormalBias;
+		f[25] = ViewBias;
+		f[26] = BounceEnergy;
+		f[27] = Hysteresis;
+		f[28] = BackfaceThreshold;
+		f[29] = VisibilityRange;
+		f[30] = UseVisibility ? 1 : 0;
+		f[31] = UseMergeLinks ? 1 : 0;
+		f[32] = _regions.Count;
+		f[33] = UseMergeParallax ? MergeParallaxCascades : 0;
+		f[34] = BounceFromBaseRegion ? 1 : 0;
+		f[35] = CharacterClearance;
+		f[36] = _scene.PrimitiveCount;
+		return GiScene.ToBytes(f);
+	}
+
+	// ---------------------------------------------------------------- teardown
+
+	public override void _ExitTree()
+	{
+		_gpuReady = false;
+		_irradianceTexture.TextureRdRid = new Rid();
+		_visibilityTexture.TextureRdRid = new Rid();
+		RenderingDevice rd = _rd;
+		if (rd == null)
+			return;
+		Rid[] rids =
+		{
+			_traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet,
+			_tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline,
+			_traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader,
+			_paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer,
+			_instanceBuffer, _blasBuffer, _triBuffer,
+			_hitBuffer, _directBuffer,
+			_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer,
+			_irrTex, _visTex, _linearSampler,
+		};
+		RenderingServer.CallOnRenderThread(Callable.From(() =>
+		{
+			foreach (Rid rid in rids)
+				if (rid.IsValid)
+					rd.FreeRid(rid);
+		}));
+	}
+}

@@ -1,0 +1,31 @@
+// Visibility map for listed level-0 probes (global indices, any region): RC_VIS x RC_VIS octahedral directions, each storing the
+// distance to the first surface (capped at the visibility range). Shading uses it to reject probes
+// behind walls. Run for all probes at start (spread over frames), then only near boxes that moved.
+
+layout(local_size_x = RC_VIS, local_size_y = RC_VIS, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform Push {
+	ivec4 info; // x = entries in the list
+}
+pc;
+
+layout(set = 0, binding = 4, r16f) uniform restrict writeonly image2D visibility_atlas;
+
+layout(set = 0, binding = 9, std430) restrict readonly buffer VisList {
+	int vis_list[];
+};
+
+void main() {
+	int slot = int(flat_group());
+	if (slot >= pc.info.x) {
+		return;
+	}
+	int gp = vis_list[slot];
+	if (probe_data[gp].w < 0.5) {
+		return; // disabled probes have no atlas tile
+	}
+	int c = entry_of_global_probe(gp);
+	ivec2 tex = ivec2(gl_LocalInvocationID.xy);
+	float hit = nearest_hit(probe_world(c, gp - c_pd_offset(c)), dir_from_texel(tex, RC_VIS), vis_range(c));
+	imageStore(visibility_atlas, vis_tile(gp) + tex, vec4(hit, 0.0, 0.0, 0.0));
+}

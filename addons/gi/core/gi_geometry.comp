@@ -1,0 +1,408 @@
+// Traced scene geometry (boxes + triangle meshes) and ray queries for the RC passes (rc/*.comp).
+// Needs box_count() and geometry_count() (boxes + mesh instances) from the including
+// method's common file. Layouts match GiScene.RefreshGeometry / BoxBvh.
+//
+// Two-level BVH:
+//   - top level (bvh + bvh_prims): over all primitives, rebuilt on the CPU when something moves.
+//     Primitive p < box_count() is box p, otherwise mesh instance p - box_count().
+//   - bottom level (blas_nodes + tris): one per mesh surface, in the mesh's local space, built once at
+//     load and shared by every instance of that surface. A ray reaching an instance is moved into its
+//     local space (affine, so distances along the ray are unchanged) and walks that BVH.
+// All BVHs are stored depth-first: an inner node's first child is the next node, and `skip` is the node
+// after its whole subtree, so traversal needs no stack: on a hit go down (node + 1), on a miss or after
+// a leaf go to `skip`. A root's skip is its node count.
+//
+// Hits are identified by a uint id (cached per ray by RC, so ids stay valid across top-level rebuilds):
+//   box b:                          b                                   (b < 2^31)
+//   triangle t of mesh instance i:  0x80000000 | (i << 21) | t          (i < 1024, t < 2^21)
+//   nothing:                        GEO_NONE
+// Triangles are oriented outward (GiScene, from the vertex normals), so hitting one from behind means
+// the ray started inside a (closed) mesh: treated like starting inside a box. Instances flagged
+// two-sided (open meshes like clothing) skip that: a hit from behind is an ordinary surface hit,
+// shaded with the normal facing the ray (hit_normal_facing). Dynamic instances (characters) ignore hits
+// from behind altogether: they walk through static probes, and a probe inside one must see through it
+// rather than its dark interior (which would blink the probe - and the walls it lights - as they pass).
+
+#define GEO_NONE 0xFFFFFFFFu
+#define GEO_MESH_BIT 0x80000000u
+#define MESH_TWO_SIDED 1
+#define MESH_DYNAMIC 2 // skinned (characters): skipped by passes that define GEO_STATIC_ONLY
+
+// Hits on dynamic instances closer than this to the ray origin are ignored. A pass sets it around its
+// probe-ray queries (RC: CharacterClearance): a probe right next to a hand would otherwise see mostly
+// skin and spread that colour over its whole cell, blinking as the hand moves from probe to probe.
+float geo_dynamic_min_t = 0.0;
+
+// 64 bytes. world_to_local maps the box to the unit cube [-0.5, 0.5]^3, stored as the 3 rows of the
+// affine matrix: local[k] = dot(rows[k].xyz, p) + rows[k].w. Colours are halves:
+// x = albedo.rg, y = (albedo.b, emission.r), z = emission.gb (albedo linear, emission linear rgb * energy).
+struct Box {
+	vec4 rows[3];
+	uvec4 colors;
+};
+
+layout(set = 0, binding = 1, std430) restrict readonly buffer Boxes {
+	Box boxes[];
+};
+
+// 32 bytes. AABB (world space for the top level, mesh space for meshes, padded);
+// leaf = (first entry << 8) | entry count, 0 for inner nodes.
+struct BvhNode {
+	vec3 lo;
+	uint skip;
+	vec3 hi;
+	uint leaf;
+};
+
+layout(set = 0, binding = 15, std430) restrict readonly buffer Bvh {
+	BvhNode bvh[];
+};
+
+layout(set = 0, binding = 16, std430) restrict readonly buffer BvhPrims {
+	uint bvh_prims[]; // primitive indices in top-level leaf order
+};
+
+// 80 bytes. rows = world_to_local (mesh space), colours packed as for boxes,
+// blas.x = first node of its surface's BVH in blas_nodes, blas.y = first triangle in tris,
+// blas.z = flags (MESH_TWO_SIDED, MESH_DYNAMIC).
+struct MeshInstance {
+	vec4 rows[3];
+	uvec4 colors;
+	ivec4 blas;
+};
+
+layout(set = 0, binding = 19, std430) restrict readonly buffer MeshInstances {
+	MeshInstance instances[];
+};
+
+layout(set = 0, binding = 20, std430) restrict readonly buffer BlasNodes {
+	BvhNode blas_nodes[]; // per surface, node indices (skip) relative to its first node
+};
+
+// 48 bytes, mesh space, in each surface's leaf order: v0, e1 = v1 - v0, e2 = v2 - v0;
+// cross(e1, e2) points out of the mesh.
+struct Triangle {
+	vec4 v0;
+	vec4 e1;
+	vec4 e2;
+};
+
+layout(set = 0, binding = 21, std430) restrict readonly buffer Triangles {
+	Triangle tris[];
+};
+
+// ---------------------------------------------------------------- affine transforms + colours
+
+vec3 rows_point(vec4 r0, vec4 r1, vec4 r2, vec3 p) {
+	vec4 p1 = vec4(p, 1.0);
+	return vec3(dot(r0, p1), dot(r1, p1), dot(r2, p1));
+}
+
+vec3 rows_dir(vec4 r0, vec4 r1, vec4 r2, vec3 d) {
+	return vec3(dot(r0.xyz, d), dot(r1.xyz, d), dot(r2.xyz, d));
+}
+
+// Normals transform with the inverse transpose of local_to_world = transpose(world_to_local).
+vec3 rows_normal(vec4 r0, vec4 r1, vec4 r2, vec3 n) {
+	return normalize(n.x * r0.xyz + n.y * r1.xyz + n.z * r2.xyz);
+}
+
+vec3 colors_albedo(uvec4 c) {
+	return vec3(unpackHalf2x16(c.x), unpackHalf2x16(c.y).x);
+}
+
+vec3 colors_emission(uvec4 c) {
+	return vec3(unpackHalf2x16(c.y).y, unpackHalf2x16(c.z));
+}
+
+vec3 safe_inverse(vec3 d) {
+	vec3 sgn = vec3(d.x >= 0.0 ? 1.0 : -1.0, d.y >= 0.0 ? 1.0 : -1.0, d.z >= 0.0 ? 1.0 : -1.0);
+	return 1.0 / (sgn * max(abs(d), vec3(1e-8)));
+}
+
+bool aabb_overlaps(vec3 lo, vec3 hi, vec3 o, vec3 inv_d, float t0, float t1) {
+	vec3 a = (lo - o) * inv_d;
+	vec3 b = (hi - o) * inv_d;
+	vec3 tmin = min(a, b);
+	vec3 tmax = max(a, b);
+	return max(max(max(tmin.x, tmin.y), tmin.z), t0) <= min(min(min(tmax.x, tmax.y), tmax.z), t1);
+}
+
+// ---------------------------------------------------------------- primitives
+
+bool intersect_box(int i, vec3 o, vec3 d, out float t_near, out float t_far) {
+	vec3 lo = rows_point(boxes[i].rows[0], boxes[i].rows[1], boxes[i].rows[2], o);
+	vec3 inv = safe_inverse(rows_dir(boxes[i].rows[0], boxes[i].rows[1], boxes[i].rows[2], d));
+	vec3 t1 = (-0.5 - lo) * inv;
+	vec3 t2 = (0.5 - lo) * inv;
+	vec3 tmin = min(t1, t2);
+	vec3 tmax = max(t1, t2);
+	t_near = max(max(tmin.x, tmin.y), tmin.z);
+	t_far = min(min(tmax.x, tmax.y), tmax.z);
+	return t_far >= max(t_near, 0.0);
+}
+
+vec3 box_normal(int i, vec3 p) {
+	vec3 lp = rows_point(boxes[i].rows[0], boxes[i].rows[1], boxes[i].rows[2], p);
+	vec3 a = abs(lp);
+	vec3 n;
+	if (a.x > a.y && a.x > a.z) {
+		n = vec3(sign(lp.x), 0.0, 0.0);
+	} else if (a.y > a.z) {
+		n = vec3(0.0, sign(lp.y), 0.0);
+	} else {
+		n = vec3(0.0, 0.0, sign(lp.z));
+	}
+	return rows_normal(boxes[i].rows[0], boxes[i].rows[1], boxes[i].rows[2], n);
+}
+
+// Moller-Trumbore in mesh space (d need not be unit length: t is the same parameter as in world
+// space). back = the ray hits the triangle from inside the mesh.
+bool intersect_tri(int t, vec3 o, vec3 d, out float th, out bool back) {
+	th = 0.0;
+	back = false;
+	vec3 e1 = tris[t].e1.xyz;
+	vec3 e2 = tris[t].e2.xyz;
+	vec3 p = cross(d, e2);
+	float det = dot(e1, p); // = -dot(d, cross(e1, e2))
+	if (det == 0.0) {
+		return false;
+	}
+	float inv = 1.0 / det;
+	vec3 s = o - tris[t].v0.xyz;
+	float u = dot(s, p) * inv;
+	if (u < 0.0 || u > 1.0) {
+		return false;
+	}
+	vec3 q = cross(s, e1);
+	float v = dot(d, q) * inv;
+	if (v < 0.0 || u + v > 1.0) {
+		return false;
+	}
+	th = dot(e2, q) * inv;
+	back = det < 0.0;
+	return true;
+}
+
+uint mesh_hit_id(int inst, int local_tri) {
+	return GEO_MESH_BIT | (uint(inst) << 21u) | uint(local_tri);
+}
+
+// ---------------------------------------------------------------- hit info (by id)
+
+vec3 hit_normal(uint id, vec3 p) {
+	if ((id & GEO_MESH_BIT) == 0u) {
+		return box_normal(int(id), p);
+	}
+	int inst = int((id >> 21u) & 0x3FFu);
+	int t = instances[inst].blas.y + int(id & 0x1FFFFFu);
+	MeshInstance m = instances[inst];
+	return rows_normal(m.rows[0], m.rows[1], m.rows[2], cross(tris[t].e1.xyz, tris[t].e2.xyz));
+}
+
+// hit_normal() turned to face against the ray direction d: two-sided meshes are hit from either side.
+// (Hits on boxes and closed meshes already face the ray; inside hits are never shaded.)
+vec3 hit_normal_facing(uint id, vec3 p, vec3 d) {
+	vec3 n = hit_normal(id, p);
+	return dot(n, d) > 0.0 ? -n : n;
+}
+
+vec3 hit_albedo(uint id) {
+	return (id & GEO_MESH_BIT) == 0u ? colors_albedo(boxes[id].colors) : colors_albedo(instances[(id >> 21u) & 0x3FFu].colors);
+}
+
+vec3 hit_emission(uint id) {
+	return (id & GEO_MESH_BIT) == 0u ? colors_emission(boxes[id].colors) : colors_emission(instances[(id >> 21u) & 0x3FFu].colors);
+}
+
+// ---------------------------------------------------------------- queries
+
+// One query walks the top level and, inside mesh instances, their own BVH. The per-hit rule differs:
+#define Q_ANY 0 // occluded(): any hit in [0, max_t)
+#define Q_NEAREST 1 // nearest_hit(): closest surface distance
+#define Q_INTERVAL 2 // closest_in_interval(): RC's interval rule (inside = blocked at t0)
+
+struct Query {
+	int kind;
+	float t0; // interval start (Q_INTERVAL), else 0
+	float best; // max distance, shrinks as hits are found
+	uint id; // best hit (GEO_NONE = none)
+	bool flag; // Q_ANY: found; Q_INTERVAL: inside
+};
+
+// Ties go to the higher id for Q_INTERVAL (as a plain loop over boxes did with <=), so results don't
+// depend on BVH visit order.
+void consider_box(inout Query q, int i, vec3 o, vec3 d) {
+	float tn, tf;
+	if (!intersect_box(i, o, d, tn, tf)) {
+		return;
+	}
+	uint id = uint(i);
+	if (q.kind == Q_ANY) {
+		q.flag = q.flag || max(tn, 0.0) < q.best;
+	} else if (q.kind == Q_NEAREST) {
+		q.best = min(q.best, max(tn, 0.0));
+	} else {
+		// Q_INTERVAL
+		if (tn < q.t0) {
+			// Interval starts inside this box: blocked right at its start.
+			if (tf >= q.t0 && (q.t0 < q.best || (q.t0 == q.best && (q.id == GEO_NONE || id > q.id)))) {
+				q.best = q.t0;
+				q.id = id;
+				q.flag = true;
+			}
+		} else if (tn < q.best || (tn == q.best && (q.id == GEO_NONE || id > q.id))) {
+			q.best = tn;
+			q.id = id;
+			q.flag = false;
+		}
+	}
+}
+
+void consider_tri(inout Query q, int inst, int local_tri, int t, vec3 o, vec3 d, bool two_sided, bool cull_back) {
+	float th;
+	bool back;
+	if (!intersect_tri(t, o, d, th, back) || th < q.t0 || (cull_back && (back || th < geo_dynamic_min_t))) {
+		return;
+	}
+	back = back && !two_sided; // open mesh: the back of a triangle is just another surface
+	uint id = mesh_hit_id(inst, local_tri);
+	if (q.kind == Q_ANY) {
+		q.flag = q.flag || th < q.best;
+	} else if (q.kind == Q_NEAREST) {
+		q.best = min(q.best, th);
+	} else {
+		// Q_INTERVAL, ordered by the actual crossing distance: only if the nearest crossing is a backface did the
+		// interval start inside the mesh (finish_interval() then moves it to t0). A backface farther
+		// than some front face is just the far side of something already hit.
+		if (th < q.best || (th == q.best && (q.id == GEO_NONE || id > q.id))) {
+			q.best = th;
+			q.id = id;
+			q.flag = back;
+		}
+	}
+}
+
+void consider_mesh(inout Query q, int inst, vec3 o, vec3 d) {
+	MeshInstance m = instances[inst];
+#ifdef GEO_STATIC_ONLY
+	// Merge masks and visibility maps guard against light leaking through walls; moving characters
+	// shouldn't block them (and a cached mask would keep whatever pose they had).
+	if ((m.blas.z & MESH_DYNAMIC) != 0) {
+		return;
+	}
+#endif
+	vec3 lo = rows_point(m.rows[0], m.rows[1], m.rows[2], o);
+	vec3 ld = rows_dir(m.rows[0], m.rows[1], m.rows[2], d);
+	vec3 inv_d = safe_inverse(ld);
+	int base = m.blas.x;
+	int first_tri = m.blas.y;
+	bool two_sided = (m.blas.z & MESH_TWO_SIDED) != 0;
+	bool cull_back = (m.blas.z & MESH_DYNAMIC) != 0;
+	int end = int(blas_nodes[base].skip);
+	int node = 0;
+	while (node < end && !(q.kind == Q_ANY && q.flag)) {
+		BvhNode n = blas_nodes[base + node];
+		bool hit = aabb_overlaps(n.lo, n.hi, lo, inv_d, q.t0, q.best);
+		if (hit && n.leaf != 0u) {
+			int first = int(n.leaf >> 8u);
+			int count = int(n.leaf & 0xFFu);
+			for (int k = first; k < first + count; k++) {
+				consider_tri(q, inst, k, first_tri + k, lo, ld, two_sided, cull_back);
+			}
+			node = int(n.skip);
+		} else {
+			node = hit ? node + 1 : int(n.skip);
+		}
+	}
+}
+
+void run_query(inout Query q, vec3 o, vec3 d) {
+	int end = geometry_count() > 0 ? int(bvh[0].skip) : 0;
+	int boxes_n = box_count();
+	vec3 inv_d = safe_inverse(d);
+	int node = 0;
+	while (node < end && !(q.kind == Q_ANY && q.flag)) {
+		bool hit = aabb_overlaps(bvh[node].lo, bvh[node].hi, o, inv_d, q.t0, q.best);
+		uint leaf = bvh[node].leaf;
+		if (hit && leaf != 0u) {
+			int first = int(leaf >> 8u);
+			int count = int(leaf & 0xFFu);
+			for (int k = first; k < first + count; k++) {
+				int p = int(bvh_prims[k]);
+				if (p < boxes_n) {
+					consider_box(q, p, o, d);
+				} else {
+					consider_mesh(q, p - boxes_n, o, d);
+				}
+			}
+			node = int(bvh[node].skip);
+		} else {
+			node = hit && leaf == 0u ? node + 1 : int(bvh[node].skip);
+		}
+	}
+}
+
+// Q_INTERVAL result: an inside hit (box or mesh) is blocked right at the interval start.
+void finish_interval(inout Query q) {
+	if (q.flag) {
+		q.best = q.t0;
+	}
+}
+
+Query new_query(int kind, float t0, float t1) {
+	Query q;
+	q.kind = kind;
+	q.t0 = t0;
+	q.best = t1;
+	q.id = GEO_NONE;
+	q.flag = false;
+	return q;
+}
+
+// Any hit closer than max_t (a ray starting inside a box counts as blocked).
+bool occluded(vec3 o, vec3 d, float max_t) {
+	Query q = new_query(Q_ANY, 0.0, max_t);
+	run_query(q, o, d);
+	return q.flag;
+}
+
+// Distance to the first surface along the ray, capped at max_t (0 if the ray starts inside a box).
+float nearest_hit(vec3 o, vec3 d, float max_t) {
+	Query q = new_query(Q_NEAREST, 0.0, max_t);
+	run_query(q, o, d);
+	return q.best;
+}
+
+// First surface in the interval [t0, t1]. Returns its id (GEO_NONE = none) and distance; `inside` =
+// the interval starts inside that box / mesh (best = t0).
+uint closest_in_interval(vec3 o, vec3 d, float t0, float t1, out float best, out bool inside) {
+	Query q = new_query(Q_INTERVAL, t0, t1);
+	run_query(q, o, d);
+	finish_interval(q);
+	best = q.best;
+	inside = q.flag;
+	return q.id;
+}
+
+// The interval test of closest_in_interval() for one known hit (RC's cached hits: geometry near the
+// ray hasn't moved, so it is still the closest). False if it no longer intersects.
+bool hit_in_interval(uint id, vec3 o, vec3 d, float t0, float t1, out float best, out bool inside) {
+	Query q = new_query(Q_INTERVAL, t0, t1);
+	if ((id & GEO_MESH_BIT) == 0u) {
+		consider_box(q, int(id), o, d);
+	} else {
+		int inst = int((id >> 21u) & 0x3FFu);
+		int local_tri = int(id & 0x1FFFFFu);
+		MeshInstance m = instances[inst];
+		vec3 lo = rows_point(m.rows[0], m.rows[1], m.rows[2], o);
+		vec3 ld = rows_dir(m.rows[0], m.rows[1], m.rows[2], d);
+		consider_tri(q, inst, local_tri, m.blas.y + local_tri, lo, ld, (m.blas.z & MESH_TWO_SIDED) != 0,
+		(m.blas.z & MESH_DYNAMIC) != 0);
+	}
+	finish_interval(q);
+	best = q.best;
+	inside = q.flag;
+	return q.id != GEO_NONE;
+}
+

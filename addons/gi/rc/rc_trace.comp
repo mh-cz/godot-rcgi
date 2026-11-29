@@ -1,0 +1,103 @@
+// Pass 1 (per cascade entry and update mode): the listed probes (this frame's work list) trace each of
+// their directions over the cascade's distance interval. Output per ray in rays_raw:
+// rgb = radiance found inside the interval, state = RAY_HIT / RAY_INSIDE, or RAY_MISS (transparent: the
+// merge pass adds light from the next cascade). A region's top level traces to infinity, so its misses
+// see the sky.
+//
+// A ray's radiance = direct (emission + sun + lamps) + bounce (last frame's RC irradiance at the hit).
+// They change at different rates, so each ray caches its hit box and its direct light, and the
+// update mode (push constant w, chosen per brick by RcManager) redoes only what changed:
+//   MODE_FULL    geometry nearby moved: BVH traversal, direct light, bounce
+//   MODE_RELIGHT lights / emission changed: cached hit (one box / triangle test), direct light, bounce
+//   MODE_BOUNCE  only bounce light changed: cached hit, cached direct light, bounce
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform Push {
+	ivec4 cascade; // x = cascade entry, y = work-list offset, z = work-list count, w = update mode
+}
+pc;
+
+// This frame's work list: probe indices per cascade (bricks picked by RcManager.BuildWorkList).
+// trace, merge and irradiance only process listed probes; push constant y/z = list offset/count.
+layout(set = 0, binding = 13, std430) restrict readonly buffer WorkList {
+	int work_list[];
+};
+
+layout(set = 0, binding = 2, std430) restrict writeonly buffer RaysRaw {
+	uint rays_raw[];
+};
+
+// Per ray: hit id of the closest hit (GEO_NONE = miss; see gi_geometry.comp), written by MODE_FULL.
+layout(set = 0, binding = 17, std430) restrict buffer HitCache {
+	uint hit_cache[];
+};
+
+// Per ray: direct light at the hit (pack_ray encoding, state unused), written by MODE_FULL / MODE_RELIGHT.
+layout(set = 0, binding = 18, std430) restrict buffer DirectCache {
+	uint direct_cache[];
+};
+
+#define MODE_FULL 0
+#define MODE_RELIGHT 1
+#define MODE_BOUNCE 2
+
+void main() {
+	int c = pc.cascade.x;
+	int mode = pc.cascade.w;
+	int res = c_dir_res(c);
+	int dirs = res * res;
+	int idx = int(flat_group() * 64u + gl_LocalInvocationID.x);
+	int entry = idx / dirs;
+	if (entry >= pc.cascade.z) {
+		return;
+	}
+	int probe = work_list[pc.cascade.y + entry];
+	int d = idx % dirs;
+	int out_index = c_ray_offset(c) + probe * dirs + d;
+	if (!probe_active(c, probe)) {
+		rays_raw[out_index] = pack_ray(vec3(0.0), RAY_INSIDE); // disabled cascade-0 probe: never used
+		hit_cache[out_index] = GEO_NONE;
+		return;
+	}
+	vec3 o = probe_world(c, probe);
+	vec3 dir = dir_from_texel(ivec2(d % res, d / res), res);
+	float t0 = c_t_start(c);
+	float t1 = c_t_end(c);
+
+	float best;
+	bool inside;
+	uint hit;
+	geo_dynamic_min_t = params.misc2.w * c_spacing(c); // CharacterClearance
+	if (mode == MODE_FULL) {
+		hit = closest_in_interval(o, dir, t0, t1, best, inside);
+		hit_cache[out_index] = hit;
+	} else {
+		hit = hit_cache[out_index];
+		if (hit != GEO_NONE && !hit_in_interval(hit, o, dir, t0, t1, best, inside)) {
+			hit = GEO_NONE; // can't happen unless geometry moved without a full update
+		}
+	}
+	geo_dynamic_min_t = 0.0; // shadow rays from the hit keep contact shadows
+
+	if (hit == GEO_NONE) {
+		bool top = c_upper(c) < 0;
+		rays_raw[out_index] = pack_ray(top ? sky(dir) : vec3(0.0), RAY_MISS);
+		return;
+	}
+	uint state = best < 1e-4 ? RAY_INSIDE : RAY_HIT;
+	if (inside) {
+		rays_raw[out_index] = pack_ray(vec3(0.0), state);
+		return;
+	}
+	vec3 p = o + dir * best;
+	vec3 n = hit_normal_facing(hit, p, dir);
+	vec3 direct;
+	if (mode == MODE_BOUNCE) {
+		direct = ray_rgb(direct_cache[out_index]);
+	} else {
+		direct = direct_light(hit, p, n);
+		direct_cache[out_index] = pack_ray(direct, RAY_HIT);
+	}
+	rays_raw[out_index] = pack_ray(direct + bounce_light(hit, p, n, dir), state);
+}
