@@ -21,6 +21,7 @@ uniform int rc_tile = 4; // directions per side of a level-0 probe = atlas tile 
 uniform float rc_normal_bias = 0.25; // fraction of the region's level-0 spacing
 uniform float rc_view_bias = 0.25; // fraction of the region's level-0 spacing
 uniform bool rc_use_visibility = true; // debug: switch the per-probe visibility test off
+uniform bool rc_smooth_visibility = true; // GiScene.SmoothVisibility: 2x2 filtered test, else nearest texel
 group_uniforms;
 
 const int RC_PROBE_DATA_WIDTH = 1024; // must match RcManager.ProbeDataWidth
@@ -74,10 +75,26 @@ vec4 rc_probe_irradiance_at(int slot, vec2 tile_uv, vec2 offset) {
 	return texture(rc_irradiance, vec2(rc_slot_tile(slot)) * tile_uv + offset);
 }
 
-float rc_probe_visibility(int slot, vec3 dir) {
-	ivec2 t = clamp(ivec2((rc_oct_encode(dir) * 0.5 + 0.5) * float(rc_vis_res)), ivec2(0), ivec2(rc_vis_res - 1));
-	ivec2 tile = rc_slot_tile(slot) * rc_vis_res;
-	return texelFetch(rc_visibility, tile + t, 0).x;
+// How visible a point at distance `dist` along `dir` is from the probe (0..1). The 2x2 map texels
+// around the direction are each tested (one textureGather) and blended bilinearly, like filtered
+// shadow-map lookups: testing only the nearest texel made the probe pop in and out along a hard line,
+// a visible cut in the light next to thin occluders. Texels whose ray reached `range` hit nothing.
+// inv_size = 1 / the visibility atlas size (once per lookup).
+float rc_probe_visibility_factor(int slot, vec3 dir, float dist, float range, float ramp, vec2 inv_size) {
+	float res = float(rc_vis_res);
+	// Texel space, kept half a texel inside the tile so the 2x2 footprint stays in this probe's map.
+	vec2 t = clamp((rc_oct_encode(dir) * 0.5 + 0.5) * res, vec2(0.5), vec2(res - 0.5));
+	vec2 tile = vec2(rc_slot_tile(slot)) * res;
+	if (!rc_smooth_visibility) {
+		float hit = texelFetch(rc_visibility, ivec2(tile + t), 0).x; // nearest texel only
+		return hit >= range * 0.999 ? 1.0 : clamp((hit - dist) / ramp + 1.0, 0.0, 1.0);
+	}
+	vec4 hits = textureGather(rc_visibility, (tile + t) * inv_size, 0);
+	vec4 vis = clamp((hits - dist) / ramp + 1.0, 0.0, 1.0);
+	vis = mix(vis, vec4(1.0), step(vec4(range * 0.999), hits));
+	vec2 f = fract(t - 0.5);
+	// textureGather order: x = (0,1), y = (1,1), z = (1,0), w = (0,0).
+	return mix(mix(vis.w, vis.z, f.x), mix(vis.x, vis.y, f.x), f.y);
 }
 
 // One region's level-0 probes. Returns rgb = irradiance, a = total probe weight (0 = none usable).
@@ -98,6 +115,7 @@ vec4 rc_sample_region(int r, vec3 P, vec3 N, vec3 S, vec3 V) {
 
 	vec2 irr_offset = rc_irradiance_offset(S); // once per lookup, not per probe
 	vec2 tile_uv = vec2(float(rc_tile)) / vec2(textureSize(rc_irradiance, 0));
+	vec2 vis_inv_size = 1.0 / vec2(textureSize(rc_visibility, 0));
 
 	vec3 sum = vec3(0.0);
 	float wsum = 0.0;
@@ -119,9 +137,8 @@ vec4 rc_sample_region(int r, vec3 P, vec3 N, vec3 S, vec3 V) {
 
 		vec3 d = Pb - pp;
 		float dist = length(d);
-		float hit = rc_probe_visibility(slot, d / max(dist, 1e-4));
-		if (rc_use_visibility && hit < range * 0.999) {
-			float vis = clamp((hit - dist) / (0.1 * spacing) + 1.0, 0.0, 1.0);
+		if (rc_use_visibility) {
+			float vis = rc_probe_visibility_factor(slot, d / max(dist, 1e-4), dist, range, 0.1 * spacing, vis_inv_size);
 			w *= vis * vis;
 		}
 		w = max(w, 1e-6);

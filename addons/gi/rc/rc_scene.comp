@@ -14,7 +14,8 @@ layout(set = 0, binding = 8, std430) restrict readonly buffer Lights {
 
 // Sampled with hardware bilinear filtering (RcManager: linear, clamped): one fetch instead of four.
 layout(set = 0, binding = 3) uniform sampler2D irradiance_atlas;
-layout(set = 0, binding = 4, r16f) uniform restrict readonly image2D visibility_atlas;
+// Nearest-filtered sampler (RcManager): read with textureGather, see load_visibility_factor.
+layout(set = 0, binding = 4) uniform sampler2D visibility_atlas;
 
 vec3 sky(vec3 d) {
 	if (d.y >= 0.0) {
@@ -31,9 +32,16 @@ vec4 load_irradiance(int gp, vec3 dir) {
 	return textureLod(irradiance_atlas, (vec2(probe_tile(gp)) + t) / vec2(textureSize(irradiance_atlas, 0)), 0.0);
 }
 
-float load_visibility(int gp, vec3 dir) {
-	ivec2 t = clamp(ivec2((oct_encode(dir) * 0.5 + 0.5) * float(RC_VIS)), ivec2(0), ivec2(RC_VIS - 1));
-	return imageLoad(visibility_atlas, vis_tile(gp) + t).x;
+// Same as rc_probe_visibility_factor() in rc_sample.gdshaderinc: the 2x2 texels around the direction
+// each tested and blended bilinearly.
+float load_visibility_factor(int gp, vec3 dir, float dist, float range, float ramp) {
+	float res = float(RC_VIS);
+	vec2 t = clamp((oct_encode(dir) * 0.5 + 0.5) * res, vec2(0.5), vec2(res - 0.5));
+	vec4 hits = textureGather(visibility_atlas, (vec2(vis_tile(gp)) + t) / vec2(textureSize(visibility_atlas, 0)), 0);
+	vec4 vis = clamp((hits - dist) / ramp + 1.0, 0.0, 1.0);
+	vis = mix(vis, vec4(1.0), step(vec4(range * 0.999), hits));
+	vec2 f = fract(t - 0.5);
+	return mix(mix(vis.w, vis.z, f.x), mix(vis.x, vis.y, f.x), f.y);
 }
 
 // Same algorithm as rc_sample_region() in rc_sample.gdshaderinc - keep them in sync.
@@ -67,9 +75,8 @@ vec4 sample_region(int e, vec3 P, vec3 N, vec3 V) {
 		// direction, the point is behind it.
 		vec3 d = Pb - pp;
 		float dist = length(d);
-		float hit = load_visibility(gp, d / max(dist, 1e-4));
-		if (params.misc.z > 0.5 && hit < range * 0.999) {
-			float vis = clamp((hit - dist) / (0.1 * s) + 1.0, 0.0, 1.0);
+		if (params.misc.z > 0.5) {
+			float vis = load_visibility_factor(gp, d / max(dist, 1e-4), dist, range, 0.1 * s);
 			w *= vis * vis;
 		}
 		w = max(w, 1e-6);

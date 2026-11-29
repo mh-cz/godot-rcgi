@@ -183,6 +183,10 @@ public partial class GiScene : Node
 	[ExportSubgroup("Leak prevention")]
 	/// Per-probe visibility test at shading (rejects probes behind walls).
 	[Export] public bool UseVisibility = true;
+	/// Shading tests the 2x2 visibility-map texels around each probe direction and blends them, so a
+	/// probe fades in and out softly around thin occluders. Off = only the nearest texel: ~25% cheaper GI
+	/// shading, but light can end in a hard line next to thin objects (a screen on a desk).
+	[Export] public bool SmoothVisibility = true;
 	/// Visibility map ray length, in level-0 spacings (must cover probe-to-point distances, ~1.75).
 	/// Changing it re-traces the visibility maps.
 	[Export(PropertyHint.Range, "1,4,0.05")] public float VisibilityRange = 2f;

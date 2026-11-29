@@ -68,6 +68,7 @@ public partial class RcManager : Node
 
 	// Runtime settings live on GiScene (Radiance Cascades group); these forward to it.
 	public bool UseVisibility { get => Scene?.UseVisibility ?? true; set { if (Scene != null) Scene.UseVisibility = value; } }
+	public bool SmoothVisibility { get => Scene?.SmoothVisibility ?? true; set { if (Scene != null) Scene.SmoothVisibility = value; } }
 	public bool UseMergeLinks { get => Scene?.UseMergeLinks ?? true; set { if (Scene != null) Scene.UseMergeLinks = value; } }
 	public bool UseMergeParallax { get => Scene?.UseMergeParallax ?? true; set { if (Scene != null) Scene.UseMergeParallax = value; } }
 	public int MergeParallaxCascades { get => Scene?.MergeParallaxCascades ?? 2; set { if (Scene != null) Scene.MergeParallaxCascades = value; } }
@@ -266,6 +267,7 @@ public partial class RcManager : Node
 	private Rid _linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer;
 	private Rid _irrTex, _visTex;
 	private Rid _linearSampler; // trace pass: hardware bilinear lookups into the irradiance atlas
+	private Rid _nearestSampler; // trace pass: textureGather on the visibility atlas
 	private Rid _traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader;
 	private Rid _tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline;
 	private Rid _traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet;
@@ -697,6 +699,7 @@ public partial class RcManager : Node
 		_scene.SetMaterialParam("rc_normal_bias", NormalBias);
 		_scene.SetMaterialParam("rc_view_bias", ViewBias);
 		_scene.SetMaterialParam("rc_use_visibility", UseVisibility);
+		_scene.SetMaterialParam("rc_smooth_visibility", SmoothVisibility);
 	}
 
 	/// Applies Energy / biases / the visibility toggle to the materials now. Optional: _Process applies
@@ -707,8 +710,9 @@ public partial class RcManager : Node
 		_appliedTuning = TuningSignature();
 	}
 
-	private (float, float, float, bool, float) _appliedTuning;
-	private (float, float, float, bool, float) TuningSignature() => (Energy, NormalBias, ViewBias, UseVisibility, VisibilityRange);
+	private (float, float, float, bool, float, bool) _appliedTuning;
+	private (float, float, float, bool, float, bool) TuningSignature() =>
+		(Energy, NormalBias, ViewBias, UseVisibility, VisibilityRange, SmoothVisibility);
 
 	// ---------------------------------------------------------------- visibility maps
 
@@ -1750,6 +1754,14 @@ public partial class RcManager : Node
 			RepeatV = RenderingDevice.SamplerRepeatMode.ClampToEdge,
 		});
 
+		_nearestSampler = _rd.SamplerCreate(new RDSamplerState
+		{
+			MagFilter = RenderingDevice.SamplerFilter.Nearest,
+			MinFilter = RenderingDevice.SamplerFilter.Nearest,
+			RepeatU = RenderingDevice.SamplerRepeatMode.ClampToEdge,
+			RepeatV = RenderingDevice.SamplerRepeatMode.ClampToEdge,
+		});
+
 		RDUniform U(RenderingDevice.UniformType type, int binding, Rid rid)
 		{
 			var u = new RDUniform { UniformType = type, Binding = binding };
@@ -1785,7 +1797,7 @@ public partial class RcManager : Node
 		_traceSet = _rd.UniformSetCreate(
         [
             U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 2, _rawBuffer), Sampled(3, _linearSampler, _irrTex),
-			U(Img, 4, _visTex), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 8, _lightBuffer),
+			Sampled(4, _nearestSampler, _visTex), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 8, _lightBuffer),
 			U(Ssbo, 13, _workListBuffer), U(Ssbo, 14, _regionBuffer), U(Ssbo, 17, _hitBuffer), U(Ssbo, 18, _directBuffer),
 		], _traceShader, 0);
 		_mergeSet = _rd.UniformSetCreate(
@@ -2148,7 +2160,7 @@ public partial class RcManager : Node
 			_instanceBuffer, _blasBuffer, _triBuffer,
 			_hitBuffer, _directBuffer,
 			_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer,
-			_irrTex, _visTex, _linearSampler,
+			_irrTex, _visTex, _linearSampler, _nearestSampler,
 		};
 		RenderingServer.CallOnRenderThread(Callable.From(() =>
 		{
