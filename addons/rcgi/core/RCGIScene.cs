@@ -2036,6 +2036,14 @@ public partial class RCGIScene : Node
 	/// shown/hidden or changed colour). GI managers upload them only when this differs from what they
 	/// uploaded.
 	public int GeometryVersion { get { RefreshGeometry(); return _geometryVersion; } }
+
+	// Change stamps: primitive i (box i, mesh m at box count + m) last changed (added, removed, moved,
+	// shown / hidden, recoloured) at refresh _primStamp[i]. The GI managers only look at primitives
+	// stamped after their last look, so their per-frame cost follows what changes, not the world size.
+	private long _geometryClock;
+	private long[] _primStamp = [];
+	public long GeometryClock { get { RefreshGeometry(); return _geometryClock; } }
+	public long PrimStamp(int i) => i < _primStamp.Length ? _primStamp[i] : long.MaxValue;
 	/// Box buffer (binding 1), in Boxes order (layout in core/rcgi_geometry.comp). Per box, BoxStride bytes:
 	/// 3 vec4 rows of the affine world_to_local (unit cube), then 6 halves: albedo rgb (linear),
 	/// emission rgb (linear * energy), 2 halves padding.
@@ -2105,6 +2113,7 @@ public partial class RCGIScene : Node
 	private bool[] _primVisible = [];
 	private Color[] _primAlbedo = [], _primEmission = [];
 	private float[] _lightSig = [];
+	private int[] _lightIdle = [], _meshIdle = [];
 
 	/// Reads what the GI managers and RefreshGeometry need from the scene tree once per frame (each
 	/// property read is an engine call; change detection and the geometry upload used to repeat them).
@@ -2164,22 +2173,48 @@ public partial class RCGIScene : Node
 			bool visible = false;
 			if (m.Alive && IsInstanceValid(m.Node))
 			{
-				if (m.Node != lastNode) // a skinned mesh's bone pieces share their node
+				if (m.Node == lastNode) // a skinned mesh's bone pieces share their node
+					visible = lastVisible;
+				else if (all || i >= _meshIdle.Length || _meshIdle[i] < BoxHotFrames || i % ColdPollEvery == _pollPhase
+					|| boxes + i >= _primVisible.Length)
 				{
-					lastNode = m.Node;
-					lastVisible = m.Node.IsVisibleInTree();
+					visible = m.Node.IsVisibleInTree();
+					if (i < _meshIdle.Length && visible != _primVisible[boxes + i])
+						_meshIdle[i] = 0;
 				}
-				visible = lastVisible;
+				else
+				{
+					visible = _primVisible[boxes + i];
+				}
+				lastNode = m.Node;
+				lastVisible = visible;
 			}
 			_primVisible[boxes + i] = visible;
 			TracedColors(visible, m.Albedo, m.Emission, m.EmissionEnergy, out _primAlbedo[boxes + i], out _primEmission[boxes + i],
 				m.Skeleton != null);
 		}
+		// Lights: like boxes, the ones that changed lately every frame, the others a quarter per frame.
 		var sig = new float[_localLights.Count * LightFloats];
+		bool allLights = _lightIdle.Length != _localLights.Count || _lightSig.Length != sig.Length;
+		if (_lightIdle.Length != _localLights.Count)
+			_lightIdle = new int[_localLights.Count];
 		for (int i = 0; i < _localLights.Count; i++)
-			WriteLight(_localLights[i], sig, i * LightFloats);
+		{
+			int o = i * LightFloats;
+			if (allLights || all || _lightIdle[i] < BoxHotFrames || i % ColdPollEvery == _pollPhase)
+			{
+				WriteLight(_localLights[i], sig, o);
+				bool changed = allLights || !sig.AsSpan(o, LightFloats).SequenceEqual(_lightSig.AsSpan(o, LightFloats));
+				_lightIdle[i] = changed ? 0 : Math.Min(_lightIdle[i] + 1, BoxHotFrames);
+			}
+			else
+			{
+				Array.Copy(_lightSig, o, sig, o, LightFloats);
+			}
+		}
 		_lightSig = sig;
 		ReadSky(out _skyTop, out _skyHorizon, out _skyGround);
+
 	}
 
 	private Color _skyTop, _skyHorizon, _skyGround;
@@ -2225,6 +2260,7 @@ public partial class RCGIScene : Node
 				Array.Copy(_meshXf, grown, Math.Min(_meshXf.Length, grown.Length));
 			_meshXf = grown;
 			_meshXfFresh = new bool[_meshes.Count];
+			Array.Resize(ref _meshIdle, _meshes.Count);
 		}
 		bool skinnedDue = frame % (ulong)Math.Max(SkinnedUpdateInterval, 1) == 0;
 		for (int i = 0; i < _meshes.Count; i++)
@@ -2238,9 +2274,15 @@ public partial class RCGIScene : Node
 			bool skinned = m.Skeleton != null && IsInstanceValid(m.Skeleton);
 			if (skinned && !skinnedDue && _meshXfFresh[i])
 				continue;
+			// Rigid pieces that stood still for a while: a quarter per frame (as boxes).
+			if (!skinned && _meshXfFresh[i] && _meshIdle[i] >= BoxHotFrames && i % ColdPollEvery != _pollPhase)
+				continue;
+			bool fresh = _meshXfFresh[i];
 			_meshXfFresh[i] = true;
 			Transform3D xf = m.Node.GlobalTransform;
-			_meshXf[i] = skinned ? xf * m.Skeleton.GetBoneGlobalPose(m.Bone) : xf;
+			xf = skinned ? xf * m.Skeleton.GetBoneGlobalPose(m.Bone) : xf;
+			_meshIdle[i] = fresh && xf == _meshXf[i] ? Math.Min(_meshIdle[i] + 1, BoxHotFrames) : 0;
+			_meshXf[i] = xf;
 		}
 	}
 
@@ -2270,6 +2312,7 @@ public partial class RCGIScene : Node
 		if (frame == _geometryRefreshFrame)
 			return;
 		_geometryRefreshFrame = frame;
+		_geometryClock++;
 		if (_blasDirty)
 		{
 			_blasDirty = false;
@@ -2298,6 +2341,7 @@ public partial class RCGIScene : Node
 		if (_primXf.Length != prims)
 		{
 			_primXf = new Transform3D[prims];
+			_primStamp = new long[prims];
 			_primAlive = new bool[prims];
 			_packedAlbedo = new Color[prims];
 			_packedEmission = new Color[prims];
@@ -2345,7 +2389,10 @@ public partial class RCGIScene : Node
 			if (alive)
 				_primXf[i] = xf;
 			if (dirty)
+			{
 				_dirtyPrims.Add(i);
+				_primStamp[i] = _geometryClock;
+			}
 		}
 
 		if (_dirtyPrims.Count > 0)

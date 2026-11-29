@@ -1029,6 +1029,7 @@ public partial class RCGIManager : Node
 		IReadOnlyList<RCGIScene.BoxSource> boxes = _scene.Boxes;
 		IReadOnlyList<RCGIScene.MeshSource> meshes = _scene.Meshes;
 		bool first = _prevBoxTransform == null;
+		long clock = _scene.GeometryClock;
 		// Per-primitive state, boxes at even and mesh pieces at odd indices (both grow without limit).
 		int need = 2 * Math.Max(boxes.Count, meshes.Count) + 2;
 		if (first || _prevAlive.Length < need)
@@ -1047,6 +1048,10 @@ public partial class RCGIManager : Node
 			bool isBox = slot < boxes.Count;
 			int m = slot - boxes.Count;
 			int k = isBox ? 2 * slot : 2 * m + 1;
+			// Only what the scene saw change since our last look (it stamps added / removed / moved /
+			// shown / recoloured primitives): the cost follows the changes, not the world size.
+			if (!first && _scene.PrimStamp(slot) <= _seenGeometryClock)
+				continue;
 			MeshInstance3D node = isBox ? boxes[slot].Node : meshes[m].Node;
 			bool alive = isBox ? boxes[slot].Alive && IsInstanceValid(node) : _scene.MeshTraced(m);
 			if (!alive)
@@ -1102,6 +1107,7 @@ public partial class RCGIManager : Node
 			_prevBoxAlbedo[k] = albedo;
 			_prevBoxEmission[k] = emission;
 		}
+		_seenGeometryClock = clock;
 		UpdateMoving();
 		foreach (var (node, changed) in _movedByNode)
 		{
@@ -1206,6 +1212,7 @@ public partial class RCGIManager : Node
 	}
 
 	private bool[] _prevAlive;
+	private long _seenGeometryClock;
 	private Aabb[] _prevBounds;
 	private Node[] _prevNode;
 	private readonly Dictionary<Node, bool> _skinnedByNode = [];
