@@ -3,7 +3,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 
-/// Binned-SAH BVH builder over AABBs for core/gi_geometry.comp. Used for the top level over boxes + mesh
+/// Binned-SAH BVH builder over AABBs for core/rcgi_geometry.comp. Used for the top level over boxes + mesh
 /// instances (rebuilt when primitives come or go, refitted when they only move) and for
 /// each mesh surface's triangles (MeshBlas, once at load).
 ///

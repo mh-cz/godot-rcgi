@@ -1,5 +1,5 @@
 // Scene shading for the RC trace pass: omni/spot lights, sky, and last frame's level-0 irradiance of
-// every region for multi-bounce. Needs rc_regions and core/gi_geometry. Light layout matches GiScene.WriteLight.
+// every region for multi-bounce. Needs rc_regions and core/rcgi_geometry. Light layout matches GiScene.WriteLight.
 
 struct Light {
 	vec4 position_range; // xyz position, w range
@@ -145,7 +145,7 @@ float light_attenuation(float dist, float range, float decay) {
 	return nd * pow(max(dist, 0.0001), -decay);
 }
 
-// Outgoing radiance at hit `hit` (gi_geometry id; point p, normal n) from emission + sun + lamps. Changes only
+// Outgoing radiance at hit `hit` (rcgi_geometry id; point p, normal n) from emission + sun + lamps. Changes only
 // when lights, emission or geometry change, so rc_trace caches it per ray.
 vec3 direct_light(uint hit, vec3 p, vec3 n) {
 	vec3 albedo = hit_albedo(hit);

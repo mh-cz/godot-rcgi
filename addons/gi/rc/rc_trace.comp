@@ -28,7 +28,7 @@ layout(set = 0, binding = 2, std430) restrict writeonly buffer RaysRaw {
 	uint rays_raw[];
 };
 
-// Per ray: hit id of the closest hit (GEO_NONE = miss; see gi_geometry.comp), written by MODE_FULL.
+// Per ray: hit id of the closest hit (GEO_NONE = miss; see rcgi_geometry.comp), written by MODE_FULL.
 layout(set = 0, binding = 17, std430) restrict buffer HitCache {
 	uint hit_cache[];
 };

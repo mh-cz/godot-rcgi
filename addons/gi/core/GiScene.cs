@@ -6,9 +6,9 @@ using System.Collections.Generic;
 /// The GI node: add one next to the level (Add Node > GiScene). It collects the traced scene and starts
 /// Radiance Cascades (RcManager) itself; its settings drive both.
 ///
-/// Tracks every MeshInstance3D under LevelPath, or under a node in the "gi" group, with StandardMaterial3D
+/// Tracks every MeshInstance3D under LevelPath, or under a node in the "rcgi" group, with StandardMaterial3D
 /// or ORMMaterial3D materials - at start and whenever one enters or leaves the tree (spawned characters,
-/// props) - and switches them to gi_surface (albedo texture, transparency and culling carried over):
+/// props) - and switches them to rcgi_surface (albedo texture, transparency and culling carried over):
 /// BoxMesh instances are traced as oriented boxes, any other triangle mesh as mesh instances (one per
 /// surface, with a BVH per mesh surface built the first time that surface is seen). Skinned surfaces
 /// are split into rigid per-bone pieces that follow the skeleton's pose. Boxes and mesh pieces live in
@@ -51,7 +51,7 @@ public partial class GiScene : Node
 		set
 		{
 			_giEnabled = value;
-			SetMaterialParam("gi_mode", EffectiveMode);
+			SetMaterialParam("rcgi_mode", EffectiveMode);
 		}
 	}
 	/// One setting for cost vs quality: sets the Advanced values it controls (ray / merge budgets, update
@@ -127,7 +127,7 @@ public partial class GiScene : Node
 	[ExportGroup("Scene (found automatically)")]
 	/// Root of the level: every MeshInstance3D below it (boxes and meshes with a StandardMaterial3D /
 	/// ORMMaterial3D) gets a GI material and is traced; nodes added or removed at runtime are picked up.
-	/// Empty = this node's parent (everything next to and below the GI node). Subtrees in the "gi_ignore"
+	/// Empty = this node's parent (everything next to and below the GI node). Subtrees in the "rcgi_ignore"
 	/// group are left out.
 	[Export] public NodePath LevelPath = "";
 	/// The DirectionalLight3D used as the sun (its energy, indirect energy and colour count). Empty = the
@@ -236,7 +236,7 @@ public partial class GiScene : Node
 	/// level's ray reach): bounce light from a small change fades quickly with distance.
 	[Export(PropertyHint.Range, "0,32,0.5,or_greater")] public float BounceWakeDistance = 8f;
 	[ExportSubgroup("Moving lights")]
-	/// Lights flagged as moving (group "gi_dynamic", or metadata gi_dynamic = true; e.g. a flashlight) only
+	/// Lights flagged as moving (group "rcgi_dynamic", or metadata rcgi_dynamic = true; e.g. a flashlight) only
 	/// update bricks within this distance (m) of the space they light when they move or turn, instead of
 	/// every brick whose rays could reach it: their bounce light keeps up near the player rather than
 	/// the whole region relighting every frame. Switching one on / off or changing its colour or energy
@@ -297,12 +297,12 @@ public partial class GiScene : Node
 	[ExportGroup("")] // ends the groups above
 
 	/// Name of the group that makes a subtree tracked outside LevelPath (e.g. a spawned character).
-	public const string GiGroup = "gi";
+	public const string GiGroup = "rcgi";
 	/// Group (or bool metadata of the same name) that marks a light as moving: flashlights, lamps carried
 	/// or swinging. See DynamicLightReach / DynamicLightHysteresis.
-	public const string DynamicLightGroup = "gi_dynamic";
+	public const string DynamicLightGroup = "rcgi_dynamic";
 	/// Group that keeps a subtree out of the GI (not traced, materials untouched): HUD props, view models.
-	public const string IgnoreGroup = "gi_ignore";
+	public const string IgnoreGroup = "rcgi_ignore";
 
 	public enum QualityLevel { Low, Medium, High, Ultra, Custom }
 
@@ -333,7 +333,7 @@ public partial class GiScene : Node
 		public int Bone;
 		/// Open geometry: hitting a triangle from behind is a normal hit, not "inside the mesh". Set for
 		/// skinned meshes (clothing has openings, the per-bone split cuts every mesh open) and for nodes
-		/// with the metadata gi_two_sided = true.
+		/// with the metadata rcgi_two_sided = true.
 		public bool TwoSided;
 		public Color Albedo; // linear
 		public Color Emission; // linear, without energy
@@ -403,7 +403,7 @@ public partial class GiScene : Node
 		set
 		{
 			_debugView = value;
-			SetMaterialParam("gi_debug", value);
+			SetMaterialParam("rcgi_debug", value);
 		}
 	}
 
@@ -418,7 +418,7 @@ public partial class GiScene : Node
 		set
 		{
 			_mode = value;
-			SetMaterialParam("gi_mode", EffectiveMode);
+			SetMaterialParam("rcgi_mode", EffectiveMode);
 		}
 	}
 
@@ -455,7 +455,7 @@ public partial class GiScene : Node
 		foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
 			if (n is OmniLight3D or SpotLight3D)
 				_localLights.Add((Light3D)n);
-		SetMaterialParam("gi_mode", EffectiveMode);
+		SetMaterialParam("rcgi_mode", EffectiveMode);
 		GD.Print($"GI scene: {_boxes.Count} boxes, {_meshes.Count} mesh pieces ({_triangleList.Count / MeshBlas.TriangleStride} of {TriangleCapacity} triangles), " +
 			$"{_untracedTransparent} transparent surfaces lit but not traced, " +
 			$"{_localLights.Count} omni/spot lights, {_levelMaterials.Count} materials");
@@ -600,7 +600,7 @@ public partial class GiScene : Node
 	}
 
 	/// World bounds of the static meshes in and under `node` (characters - meshes under a Skeleton3D - and
-	/// "gi_ignore" subtrees left out); null if there are none.
+	/// "rcgi_ignore" subtrees left out); null if there are none.
 	private Aabb? VolumeBounds(Node node)
 	{
 		if (node == this || node.IsInGroup(IgnoreGroup) || node is Skeleton3D || node.Name == "GIVolumes")
@@ -741,7 +741,7 @@ public partial class GiScene : Node
 	private Vector4 _capsuleBounds;
 	private float _capsuleStrength = -1f;
 
-	/// Capsules for the material's character occlusion (gi_surface: gi_capsules, 2 texels each:
+	/// Capsules for the material's character occlusion (rcgi_surface: rcgi_capsules, 2 texels each:
 	/// end a + radius, end b), from the skinned pieces' boxes at their current pose. Only while
 	/// CharactersAffectGi is off (otherwise the probes already see the characters).
 	private void UpdateCapsules()
@@ -782,7 +782,7 @@ public partial class GiScene : Node
 		if (n != _capsuleCount)
 		{
 			_capsuleCount = n;
-			SetMaterialParam("gi_capsule_count", n);
+			SetMaterialParam("rcgi_capsule_count", n);
 		}
 		if (n == 0)
 			return;
@@ -792,12 +792,12 @@ public partial class GiScene : Node
 		if (bounds != _capsuleBounds) // per material: only when it changed
 		{
 			_capsuleBounds = bounds;
-			SetMaterialParam("gi_capsule_bounds", bounds);
+			SetMaterialParam("rcgi_capsule_bounds", bounds);
 		}
 		if (CharacterOcclusion != _capsuleStrength)
 		{
 			_capsuleStrength = CharacterOcclusion;
-			SetMaterialParam("gi_capsule_strength", CharacterOcclusion);
+			SetMaterialParam("rcgi_capsule_strength", CharacterOcclusion);
 		}
 		if (_capsuleTexture != null && _capsules.AsSpan(0, n * 8).SequenceEqual(_capsulesUploaded.AsSpan(0, n * 8)))
 			return;
@@ -808,7 +808,7 @@ public partial class GiScene : Node
 		if (_capsuleTexture == null)
 		{
 			_capsuleTexture = ImageTexture.CreateFromImage(img);
-			SetMaterialParam("gi_capsules", _capsuleTexture);
+			SetMaterialParam("rcgi_capsules", _capsuleTexture);
 		}
 		else
 		{
@@ -831,7 +831,7 @@ public partial class GiScene : Node
 	}
 
 	/// The material a surface really uses, seen through our own conversion (a node that left and came
-	/// back still carries the gi_surface material we gave it).
+	/// back still carries the rcgi_surface material we gave it).
 	private BaseMaterial3D SourceMaterial(Material m)
 	{
 		if (m is BaseMaterial3D b)
@@ -931,7 +931,7 @@ public partial class GiScene : Node
 			ShaderMaterial sm = Convert(src);
 			mi.SetSurfaceOverrideMaterial(surface, sm);
 			if (IsSkinned(mi.Mesh, surface))
-				sm.SetShaderParameter("gi_capsule_receive", false); // characters: no capsule self-occlusion (SSAO's job)
+				sm.SetShaderParameter("rcgi_capsule_receive", false); // characters: no capsule self-occlusion (SSAO's job)
 			if (src.Transparency != BaseMaterial3D.TransparencyEnum.Disabled)
 			{
 				// Hair cards, eyelashes, foliage...: mostly see-through, so tracing them as solid
@@ -967,7 +967,7 @@ public partial class GiScene : Node
 				Node = mi,
 				Surface = surface,
 				Blas = blas,
-				TwoSided = mi.HasMeta("gi_two_sided") && mi.GetMeta("gi_two_sided").AsBool(),
+				TwoSided = mi.HasMeta("rcgi_two_sided") && mi.GetMeta("rcgi_two_sided").AsBool(),
 				Albedo = TracedAlbedo(src),
 				Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
 				EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
@@ -1293,8 +1293,8 @@ public partial class GiScene : Node
 	private readonly Dictionary<string, Shader> _surfaceShaders = [];
 	private readonly Dictionary<Texture2D, Color> _textureAverages = [];
 
-	/// The gi_surface variant matching a source material's transparency and culling: the opaque,
-	/// single-sided one is gi_surface.gdshader, the others are built here from the same include.
+	/// The rcgi_surface variant matching a source material's transparency and culling: the opaque,
+	/// single-sided one is rcgi_surface.gdshader, the others are built here from the same include.
 	private Shader SurfaceShader(BaseMaterial3D src)
 	{
 		bool doubleSided = src.CullMode == BaseMaterial3D.CullModeEnum.Disabled;
@@ -1311,7 +1311,7 @@ public partial class GiScene : Node
 			return shader;
 		if (key == "")
 		{
-			shader = GD.Load<Shader>(GiPaths.Core + "/gi_surface.gdshader");
+			shader = GD.Load<Shader>(GiPaths.Core + "/rcgi_surface.gdshader");
 		}
 		else
 		{
@@ -1331,7 +1331,7 @@ public partial class GiScene : Node
 				code.Append("#define GI_ALPHA_BLEND\n");
 			if (normalMap)
 				code.Append("#define GI_NORMAL_MAP\n");
-			code.Append($"#include \"{GiPaths.Core}/gi_surface.gdshaderinc\"\n");
+			code.Append($"#include \"{GiPaths.Core}/rcgi_surface.gdshaderinc\"\n");
 			shader = new Shader { Code = code.ToString() };
 		}
 		_surfaceShaders[key] = shader;
@@ -1577,7 +1577,7 @@ public partial class GiScene : Node
 	/// shown/hidden or changed colour). GI managers upload them only when this differs from what they
 	/// uploaded.
 	public int GeometryVersion { get { RefreshGeometry(); return _geometryVersion; } }
-	/// Box buffer (binding 1), in Boxes order (layout in core/gi_geometry.comp). Per box, BoxStride bytes:
+	/// Box buffer (binding 1), in Boxes order (layout in core/rcgi_geometry.comp). Per box, BoxStride bytes:
 	/// 3 vec4 rows of the affine world_to_local (unit cube), then 6 halves: albedo rgb (linear),
 	/// emission rgb (linear * energy), 2 halves padding.
 	public byte[] BoxData { get { RefreshGeometry(); return _boxData; } }

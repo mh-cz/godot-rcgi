@@ -3,7 +3,7 @@
 // IRRADIANCE/RADIANCE override the engine's ambient + reflection. Godot applies SDFGI and VoxelGI
 // after this, so keep them off in scenes that use RC.
 //
-// Included by gi_surface.gdshader (opaque, back faces culled) and by the variants GiScene builds per
+// Included by rcgi_surface.gdshader (opaque, back faces culled) and by the variants GiScene builds per
 // source material (shader_type + render_mode, then these defines before the include):
 //   GI_DOUBLE_SIDED  render_mode cull_disabled: back faces lit with the flipped normal
 //   GI_ALPHA_SCISSOR alpha-tested (alpha scissor / hash materials)
@@ -22,28 +22,28 @@ uniform float emission_energy = 0.0;
 uniform sampler2D normal_texture : hint_roughness_normal, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform float normal_scale = 1.0;
 #endif
-uniform int gi_mode = 0;
-uniform int gi_debug = 0;
+uniform int rcgi_mode = 0;
+uniform int rcgi_debug = 0;
 // Character occlusion (GiScene.UpdateCapsules, CharactersAffectGi off): 2 texels per capsule,
 // (end a, radius) and (end b, 0); skipped outside the bounding sphere (xyz centre, w radius).
-uniform sampler2D gi_capsules : filter_nearest, repeat_disable;
-uniform int gi_capsule_count = 0;
-uniform vec4 gi_capsule_bounds = vec4(0.0);
-uniform float gi_capsule_strength = 1.0;
-uniform bool gi_capsule_receive = true; // false on characters' own materials // 1 = show only the GI (indirect) light; 2 = RC region map (colour = region share)
+uniform sampler2D rcgi_capsules : filter_nearest, repeat_disable;
+uniform int rcgi_capsule_count = 0;
+uniform vec4 rcgi_capsule_bounds = vec4(0.0);
+uniform float rcgi_capsule_strength = 1.0;
+uniform bool rcgi_capsule_receive = true; // false on characters' own materials // 1 = show only the GI (indirect) light; 2 = RC region map (colour = region share)
 
 #include "res://addons/gi/rc/rc_sample.gdshaderinc"
 
 // Ambient occlusion of the capsules at P (normal N): per capsule the cosine-weighted solid angle of a
 // sphere at its closest axis point, (r / l)^2 * max(cos, 0), at most 0.6 per capsule.
-float gi_capsule_occlusion(vec3 P, vec3 N) {
-	if (!gi_capsule_receive || gi_capsule_count == 0 || distance(P, gi_capsule_bounds.xyz) > gi_capsule_bounds.w) {
+float rcgi_capsule_occlusion(vec3 P, vec3 N) {
+	if (!rcgi_capsule_receive || rcgi_capsule_count == 0 || distance(P, rcgi_capsule_bounds.xyz) > rcgi_capsule_bounds.w) {
 		return 1.0;
 	}
 	float vis = 1.0;
-	for (int i = 0; i < gi_capsule_count; i++) {
-		vec4 a = texelFetch(gi_capsules, ivec2(i * 2, 0), 0);
-		vec3 b = texelFetch(gi_capsules, ivec2(i * 2 + 1, 0), 0).xyz;
+	for (int i = 0; i < rcgi_capsule_count; i++) {
+		vec4 a = texelFetch(rcgi_capsules, ivec2(i * 2, 0), 0);
+		vec3 b = texelFetch(rcgi_capsules, ivec2(i * 2 + 1, 0), 0).xyz;
 		vec3 ba = b - a.xyz;
 		float h = clamp(dot(P - a.xyz, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
 		vec3 d = a.xyz + ba * h - P;
@@ -51,7 +51,7 @@ float gi_capsule_occlusion(vec3 P, vec3 N) {
 		float o = max(dot(N, d) * inversesqrt(l2), 0.0) * a.w * a.w / max(l2, a.w * a.w);
 		vis *= 1.0 - min(o, 0.6); // capped: a foot capsule dipping into the floor would go black
 	}
-	return mix(1.0, vis, gi_capsule_strength);
+	return mix(1.0, vis, rcgi_capsule_strength);
 }
 
 varying vec3 v_world_pos;
@@ -82,7 +82,7 @@ void fragment() {
 #endif
 
 	vec4 gi = vec4(0.0); // a = 0 keeps the engine's ambient
-	if (gi_mode != 0) {
+	if (rcgi_mode != 0) {
 		vec3 n = normalize(v_world_normal);
 #ifdef GI_DOUBLE_SIDED
 		n = FRONT_FACING ? n : -n;
@@ -98,18 +98,18 @@ void fragment() {
 #endif
 		vec3 v = normalize(CAMERA_POSITION_WORLD - v_world_pos);
 		vec4 rc = rc_sample(v_world_pos, n, s, v);
-		gi = vec4(rc.rgb * rc_energy * gi_capsule_occlusion(v_world_pos, n), rc.a);
+		gi = vec4(rc.rgb * rc_energy * rcgi_capsule_occlusion(v_world_pos, n), rc.a);
 	}
 	IRRADIANCE = gi;
 	// Rough materials: use the diffuse GI as a stand-in for reflections, otherwise interiors pick
 	// up bright sky reflections.
 	RADIANCE = gi;
-	if (gi_debug == 1) {
+	if (rcgi_debug == 1) {
 		// GI-only view: no direct light or reflections, irradiance shown as emission.
 		ALBEDO = vec3(0.0);
 		SPECULAR = 0.0;
 		EMISSION = gi.rgb;
-	} else if (gi_debug == 2) {
+	} else if (rcgi_debug == 2) {
 		// Region map: which RC region shades this point; blend bands show as colour gradients.
 		ALBEDO = vec3(0.0);
 		SPECULAR = 0.0;

@@ -1,6 +1,6 @@
 // Shared by all Radiance Cascades compute passes. RcManager.cs prepends "#version 450",
 // "#define RC_N0 <level-0 direction resolution>" and "#define RC_VIS <visibility map resolution>",
-// then concatenates rc_common [+ rc_regions] [+ core/gi_geometry [+ rc_scene]] + <pass>.
+// then concatenates rc_common [+ rc_regions] [+ core/rcgi_geometry [+ rc_scene]] + <pass>.
 //
 // Every RC region (RcVolume) has its own cascade stack. Each (region, level) pair is one "cascade entry"
 // c in the cascade table; passes take an entry index. Level l: probes on a cell-centred grid with
@@ -23,7 +23,7 @@ layout(set = 0, binding = 0, std140) uniform Params {
 	           // z use visibility test (debug toggle), w use merge line-of-sight (debug toggle)
 	vec4 misc2; // x region count, y parallax check applies to merges into levels < y,
 	            // z bounce light from the base (lowest-priority) region only,
-	            // w character clearance (fraction of the cascade's spacing; see gi_geometry geo_dynamic_min_t)
+	            // w character clearance (fraction of the cascade's spacing; see rcgi_geometry geo_dynamic_min_t)
 	vec4 counts; // x traced primitives (boxes + mesh instances)
 }
 params;

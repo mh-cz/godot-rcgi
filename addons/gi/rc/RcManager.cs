@@ -1287,7 +1287,7 @@ public partial class RcManager : Node
 		return MathF.Sqrt(dx * dx + dy * dy + dz * dz);
 	}
 
-	/// A light flagged as moving: metadata gi_dynamic = true, or in the "gi_dynamic" group.
+	/// A light flagged as moving: metadata rcgi_dynamic = true, or in the "rcgi_dynamic" group.
 	private static bool IsDynamicLight(Light3D light)
 	{
 		return IsInstanceValid(light) && (light.IsInGroup(GiScene.DynamicLightGroup)
@@ -1717,12 +1717,12 @@ public partial class RcManager : Node
 			return;
 		}
 
-		_traceShader = CompileShader("rc_trace", "rc_common", "rc_regions", "core/gi_geometry", "rc_scene", "rc_trace");
+		_traceShader = CompileShader("rc_trace", "rc_common", "rc_regions", "core/rcgi_geometry", "rc_scene", "rc_trace");
 		_mergeShader = CompileShader("rc_merge", "rc_common", "rc_merge");
 		_irrShader = CompileShader("rc_irradiance", "rc_common", "rc_irradiance");
-		_linksShader = CompileShader("rc_links", "rc_common", "rc_static_geometry", "core/gi_geometry", "rc_links");
-		_parallaxShader = CompileShader("rc_parallax", "rc_common", "rc_static_geometry", "core/gi_geometry", "rc_parallax");
-		_visShader = CompileShader("rc_visibility", "rc_common", "rc_regions", "rc_static_geometry", "core/gi_geometry", "rc_visibility");
+		_linksShader = CompileShader("rc_links", "rc_common", "rc_static_geometry", "core/rcgi_geometry", "rc_links");
+		_parallaxShader = CompileShader("rc_parallax", "rc_common", "rc_static_geometry", "core/rcgi_geometry", "rc_parallax");
+		_visShader = CompileShader("rc_visibility", "rc_common", "rc_regions", "rc_static_geometry", "core/rcgi_geometry", "rc_visibility");
 		if (!_traceShader.IsValid || !_mergeShader.IsValid || !_irrShader.IsValid || !_linksShader.IsValid
 			|| !_parallaxShader.IsValid || !_visShader.IsValid)
 			return;

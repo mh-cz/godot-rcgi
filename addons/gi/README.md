@@ -1,4 +1,4 @@
-# GI addon: Radiance Cascades
+# Radiance Cascades GI (rcgi)
 
 Real-time global illumination for Redot / Godot 4 (C#, Forward+ or Mobile renderer).
 
@@ -6,13 +6,13 @@ Real-time global illumination for Redot / Godot 4 (C#, Forward+ or Mobile render
 
 | Folder    | Contents |
 |-----------|----------|
-| `core/`   | `GiScene` (collects geometry, lights and materials; holds the runtime settings), BVH and triangle tracing (`BoxBvh`, `MeshBlas`, `gi_geometry.comp`), the GI material shader (`gi_surface.*`), `GiMeshDebug`, `EditorDocs` (inspector tooltips), `GiPaths` |
+| `core/`   | `GiScene` (collects geometry, lights and materials; holds the runtime settings), BVH and triangle tracing (`BoxBvh`, `MeshBlas`, `rcgi_geometry.comp`), the GI material shader (`rcgi_surface.*`), `GiMeshDebug`, `EditorDocs` (inspector tooltips), `GiPaths` |
 | `rc/`     | Radiance Cascades: `RcManager`, `RcVolume`, compute shaders, `rc_sample.gdshaderinc` |
 | `editor/` | Editor plugin: `RcVolume` outline gizmo with resize handles |
 
 ## Setup
 
-1. Copy `addons/gi` into the project, build the C# solution, and enable **GI (Radiance Cascades)** in
+1. Copy `addons/gi` into the project, build the C# solution, and enable **Radiance Cascades GI** in
    Project Settings > Plugins (for the volume gizmos).
 2. Add a **GiScene** node (Add Node > GiScene) next to your level. That's all that's required:
    - the level is GiScene's parent (everything next to and below it), the sun is the first
@@ -29,8 +29,8 @@ Real-time global illumination for Redot / Godot 4 (C#, Forward+ or Mobile render
 Building the level:
 - Meshes need `StandardMaterial3D` / `ORMMaterial3D`; GiScene swaps them for the GI material at start.
   `BoxMesh` instances are traced as exact boxes (cheapest), any other mesh as triangles.
-- Groups: `gi` traces a subtree outside the level, `gi_ignore` leaves one out (view models, HUD props),
-  `gi_dynamic` on a light marks it as moving (flashlights).
+- Groups: `rcgi` traces a subtree outside the level, `rcgi_ignore` leaves one out (view models, HUD props),
+  `rcgi_dynamic` on a light marks it as moving (flashlights).
 - Omni / spot lights take part unless their bake mode is Disabled; glowing (emissive) materials light
   the level too.
 - Characters (skinned meshes) receive GI; `CharactersAffectGi` decides whether they also block and
@@ -43,4 +43,4 @@ before this version, with an `RcManager` node, keep working.
 
 Shaders are loaded from `GiPaths.Root` (`res://addons/gi`) and the material shaders `#include` that path
 literally. To put the addon elsewhere, change `GiPaths.Root` and the `#include` lines in
-`core/gi_surface.gdshader` and `core/gi_surface.gdshaderinc`.
+`core/rcgi_surface.gdshader` and `core/rcgi_surface.gdshaderinc`.

@@ -4,12 +4,12 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 
-/// Bottom-level BVH of one mesh surface for core/gi_geometry.comp: built once at load in the mesh's local
+/// Bottom-level BVH of one mesh surface for core/rcgi_geometry.comp: built once at load in the mesh's local
 /// space and shared by every MeshInstance3D that uses that surface.
 public sealed class MeshBlas
 {
 	public const int TriangleStride = 48; // bytes: vec4 v0, vec4 e1, vec4 e2
-	/// Hit ids keep 21 bits for the triangle (gi_geometry.comp).
+	/// Hit ids keep 21 bits for the triangle (rcgi_geometry.comp).
 	public const int MaxTriangles = 1 << 21;
 	/// AABB padding (m) so float error in the slab test never culls a grazing hit on a flat triangle.
 	private const float Pad = 1e-4f;
