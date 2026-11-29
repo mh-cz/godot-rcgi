@@ -4,7 +4,7 @@ using System.Collections.Generic;
 
 /// RCGIVolume gizmo:
 /// - click a volume's box (its faces or outline) in the 3D view to select it; the "RC volumes" toggle in
-///   the 3D toolbar turns face picking off when volumes are in the way of clicking level geometry;
+///   the 3D toolbar hides volumes (and their clicks) except the selected one;
 /// - a selected volume shows tinted faces and six face dots: drag a dot to move that face (the opposite
 ///   one stays), hold Ctrl to snap it to a 0.25 m grid; undoable.
 /// The visible outline is drawn by RCGIVolume itself, so it shows even without this plugin.
@@ -15,8 +15,6 @@ public partial class RCGIVolumeGizmoPlugin : EditorNode3DGizmoPlugin
 
 	public EditorUndoRedoManager UndoRedo { get; set; }
 
-	/// Faces take clicks (RCGIPlugin's toolbar toggle). Outline edges and dots always do.
-	public static bool FacesPickable = true;
 
 	private const float SnapStep = 0.25f; // m, with Ctrl held while dragging a face dot
 
@@ -34,8 +32,8 @@ public partial class RCGIVolumeGizmoPlugin : EditorNode3DGizmoPlugin
 	public override void _Redraw(EditorNode3DGizmo gizmo)
 	{
 		gizmo.Clear();
-		if (gizmo.GetNode3D() is not RCGIVolume v)
-			return;
+		if (gizmo.GetNode3D() is not RCGIVolume v || !v.EditorDrawn())
+			return; // "RC volumes" off: only the selected volume is drawn and clickable
 
 		// The region is axis-aligned in world space and ignores node rotation/scale; gizmo geometry is in
 		// node-local space, so world offsets are mapped through the inverse basis.
@@ -88,8 +86,7 @@ public partial class RCGIVolumeGizmoPlugin : EditorNode3DGizmoPlugin
 		arrays.Resize((int)Mesh.ArrayType.Max);
 		arrays[(int)Mesh.ArrayType.Vertex] = faces.ToArray();
 		faceMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
-		if (FacesPickable)
-			gizmo.AddCollisionTriangles(faceMesh.GenerateTriangleMesh());
+		gizmo.AddCollisionTriangles(faceMesh.GenerateTriangleMesh());
 		if (EditorInterface.Singleton.GetSelection().GetSelectedNodes().Contains(v))
 			gizmo.AddMesh(faceMesh, GetMaterial("faces", gizmo));
 

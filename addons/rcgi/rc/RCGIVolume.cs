@@ -76,6 +76,29 @@ public partial class RCGIVolume : Node3D
 		}
 	}
 
+	/// Editor: whether volumes are drawn and clickable (RCGIPlugin's "RC volumes" toggle). When off, only
+	/// the selected volume shows (outline, probe dots, handles). Kept on the main loop object so it
+	/// survives the C# reload after a build.
+	public static bool EditorShowVolumes
+	{
+		get
+		{
+			GodotObject loop = Engine.GetMainLoop();
+			return loop == null || !loop.HasMeta("rcgi_show_volumes") || loop.GetMeta("rcgi_show_volumes").AsBool();
+		}
+		set => Engine.GetMainLoop()?.SetMeta("rcgi_show_volumes", value);
+	}
+
+	/// Drawn in the editor right now: volumes shown, or this one selected.
+	public bool EditorDrawn()
+	{
+#if TOOLS
+		return EditorShowVolumes || EditorInterface.Singleton.GetSelection().GetSelectedNodes().Contains(this);
+#else
+		return true;
+#endif
+	}
+
 	private MultiMeshInstance3D _dots;
 	private const int MaxDots = 100_000;
 
@@ -119,13 +142,26 @@ public partial class RCGIVolume : Node3D
 		return warnings.ToArray();
 	}
 
-	private void RefreshEditorView()
+	/// Redraws the editor view (outline, probe dots, gizmo): after edits, selection changes and the
+	/// "RC volumes" toggle (RCGIPlugin).
+	public void RefreshEditorView()
 	{
 		if (!Engine.IsEditorHint() || !IsInsideTree())
 			return;
-		UpdateGizmos(); // selection edges + resize handles from the RC Tools plugin
+		UpdateGizmos(); // selection edges + resize handles from the plugin
+		if (!EditorDrawn())
+		{
+			if (_outline != null)
+				_outline.Visible = false;
+			if (_dots != null)
+				_dots.Visible = false;
+			return;
+		}
 		DrawOutline();
+		_outline.Visible = true;
 		DrawProbes();
+		if (_dots != null)
+			_dots.Visible = true;
 	}
 
 	/// Wireframe of the region (axis-aligned, like the probe grid), coloured by priority, with the

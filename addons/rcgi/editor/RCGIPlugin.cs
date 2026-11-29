@@ -18,10 +18,10 @@ public partial class RCGIPlugin : EditorPlugin
 		{
 			Text = "RC volumes",
 			ToggleMode = true,
-			ButtonPressed = RCGIVolumeGizmoPlugin.FacesPickable,
+			ButtonPressed = RCGIVolume.EditorShowVolumes,
 			Flat = true,
-			TooltipText = "Click a Radiance Cascades volume's box to select it.\nTurn off when volumes are in the way of " +
-				"clicking level geometry (their outlines and dots still work).",
+			TooltipText = "Show Radiance Cascades volumes in the 3D view (outlines, probe dots) and select them by\n" +
+				"clicking their box. Off: only the selected volume is shown - select others in the scene tree.",
 		};
 		_pickToggle.Connect(BaseButton.SignalName.Toggled, new Callable(this, MethodName.OnPickToggled));
 		AddControlToContainer(CustomControlContainer.SpatialEditorMenu, _pickToggle);
@@ -90,9 +90,10 @@ public partial class RCGIPlugin : EditorPlugin
 
 	private void OnSceneChanged(Node sceneRoot) => RefreshVolumes();
 
+	/// "RC volumes": draw volumes (and take clicks on them), or only the selected one.
 	private void OnPickToggled(bool on)
 	{
-		RCGIVolumeGizmoPlugin.FacesPickable = on;
+		RCGIVolume.EditorShowVolumes = on;
 		RefreshVolumes();
 	}
 
@@ -183,14 +184,14 @@ public partial class RCGIPlugin : EditorPlugin
 		{
 			if (root is RCGIVolume r)
 			{
-				r.UpdateGizmos();
+				r.RefreshEditorView();
 				count++;
 			}
 			foreach (Node n in root.FindChildren("*", "", true, false))
 			{
 				if (n is RCGIVolume v)
 				{
-					v.UpdateGizmos();
+					v.RefreshEditorView(); // outline, dots and gizmo follow the toggle and the selection
 					count++;
 				}
 			}
