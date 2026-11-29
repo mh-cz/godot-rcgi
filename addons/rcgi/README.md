@@ -50,7 +50,15 @@ Building the level:
 - Characters (skinned meshes) receive GI; `CharactersAffectGi` decides whether they also block and
   bounce it (off = no flicker around them, capsule contact shadows instead).
 
-Scripts reach the Radiance Cascades manager (stats, debug toggles) through `RCGIScene.Rc`. Scenes made
+Large worlds: set **Load Distance** on RCGIScene (metres). Only volumes that close to the camera are built
+and use GPU memory. When the camera brings new volumes into range (or leaves old ones behind), the GI
+for the new set is built in the background while the current one keeps lighting, then takes over (a
+fraction of a second for a few rooms). Volumes unload a bit farther out than they load. Mark a coarse
+volume over the whole map **Always Loaded** so that areas without a loaded fine volume still get GI.
+0 (default) keeps every volume loaded.
+
+Scripts reach the Radiance Cascades manager (stats, debug toggles) through `RCGIScene.Rc`; with Load
+Distance set it is replaced when the loaded volumes change, so read it each time rather than keeping it. Scenes made
 before this version, with an `RCGIManager` node, keep working.
 
 ## Moving the addon

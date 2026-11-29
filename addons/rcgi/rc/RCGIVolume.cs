@@ -57,6 +57,10 @@ public partial class RCGIVolume : Node3D
 		}
 	}
 
+	/// With RCGIScene.LoadDistance (large worlds): keep this volume loaded wherever the camera is, e.g.
+	/// a coarse volume over the whole map that the finer room volumes fall back to.
+	[Export] public bool AlwaysLoaded;
+
 	/// Width (m) of the fade into lower-priority regions at this region's faces. Extend the region through
 	/// its bounding walls by at least this much so the fade happens inside the walls.
 	[Export(PropertyHint.Range, "0.05,4,0.05,or_greater")] public float BlendDistance = 0.5f;
@@ -108,6 +112,10 @@ public partial class RCGIVolume : Node3D
 	// ---------------------------------------------------------------- editor outline
 
 	private MeshInstance3D _outline;
+
+	public const string Group = "rcgi_volumes";
+
+	public override void _EnterTree() => AddToGroup(Group);
 
 	public override void _Ready()
 	{

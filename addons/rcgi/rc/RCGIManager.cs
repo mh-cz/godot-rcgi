@@ -97,6 +97,30 @@ public partial class RCGIManager : Node
 		set { _enabled = value; ApplyMode(); }
 	}
 
+	/// Streaming (RCGIScene.LoadDistance): which volumes this manager builds; null = all of them.
+	public Func<RCGIVolume, bool> VolumeFilter;
+	/// The volumes it was built with (for streaming: compared with the wanted set).
+	public HashSet<RCGIVolume> BuiltVolumes { get; } = [];
+	/// Drives the materials (material parameters, Mode). A streaming rebuild runs inactive next to the
+	/// active manager until it is Warm, then takes over (Activate) and the old one is freed.
+	public bool Active = true;
+	/// Startup work done: probe layout, visibility maps, merge masks, the first full trace, and bounce
+	/// light mostly settled (or 3 s). An inactive manager is ready to take over.
+	public bool Warm => _layoutOk && _gpuReady && _gpuFrames >= 8 && VisibilityPending == 0 && MaskPending == 0
+		&& BricksWaiting == 0 && MergesWaiting == 0 && (BricksAwake * 4 <= _bricks.Count || _gpuFrames >= 180);
+	/// The layout couldn't be built (no volumes, too many rays...): nothing will ever be Warm.
+	public bool Failed => !_layoutOk && _setupTask == null;
+	private int _gpuFrames;
+	private System.Threading.Tasks.Task _setupTask;
+
+	public void Activate()
+	{
+		Active = true;
+		UpdateMaterialParams();
+		_appliedTuning = TuningSignature();
+		ApplyMode();
+	}
+
 	public int RegionCount => _regions.Count;
 	public int ProbeCount0 { get; private set; }
 	public int ActiveProbes0 { get; private set; }
@@ -147,6 +171,8 @@ public partial class RCGIManager : Node
 	private sealed class RegionInfo
 	{
 		public RCGIVolume Node;
+		public string Name; // copies: the layout may be built on a worker thread
+		public int Priority;
 		public Vector3 Min, Max;
 		public float Spacing;
 		public float Blend;
@@ -302,7 +328,10 @@ public partial class RCGIManager : Node
 		CollectRegions();
 		if (_regions.Count == 0)
 		{
-			GD.PushWarning("RC: no RCGIVolume nodes in the scene; Radiance Cascades is disabled.");
+			if (VolumeFilter == null)
+				GD.PushWarning("RC: no RCGIVolume nodes in the scene; Radiance Cascades is disabled.");
+			else // streaming: no volume near the camera
+				ApplyMode();
 			_layoutOk = false;
 			return;
 		}
@@ -311,6 +340,24 @@ public partial class RCGIManager : Node
 			GD.PushError($"RC: {_regions.Count} RcVolumes, at most {MaxRegions} are supported; the lowest-priority ones are ignored.");
 			_regions.RemoveRange(MaxRegions, _regions.Count - MaxRegions);
 		}
+		// A streaming rebuild lays out probes on a worker thread (the active manager keeps lighting
+		// meanwhile); it only reads this manager's own data and the scene's static geometry.
+		if (Active)
+		{
+			BuildLayout();
+			FinishStart();
+		}
+		else
+		{
+			// The scene's distance lookups build their grids on first use: here, not on the worker.
+			_scene.SceneDistance(Vector3.Zero, 0f);
+			_scene.EmissiveDistance(Vector3.Zero, 0f);
+			_setupTask = System.Threading.Tasks.Task.Run(BuildLayout);
+		}
+	}
+
+	private void BuildLayout()
+	{
 		BuildEntries();
 
 		ulong t0 = Time.GetTicksMsec();
@@ -337,15 +384,21 @@ public partial class RCGIManager : Node
 				EnqueueMask(e, i);
 		}
 		BuildBricks();
+	}
 
+	private void FinishStart()
+	{
 		_probeDataTexture = ImageTexture.CreateFromImage(Image.CreateFromData(
 			ProbeDataWidth, _probeData.Length / 4 / ProbeDataWidth, false, Image.Format.Rgbaf, RCGIScene.ToBytes(_probeData)));
 		float[] regionTexels = PackRegionTexture();
 		_regionTable = new float[MaxRegions * 16];
 		Array.Copy(regionTexels, _regionTable, Math.Min(regionTexels.Length, _regionTable.Length));
 
-		UpdateMaterialParams();
-		ApplyMode();
+		if (Active)
+		{
+			UpdateMaterialParams();
+			ApplyMode();
+		}
 		if (_layoutOk)
 			RenderingServer.CallOnRenderThread(Callable.From(InitGpu));
 	}
@@ -354,7 +407,7 @@ public partial class RCGIManager : Node
 	{
 		var nodes = new List<RCGIVolume>();
 		foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
-			if (n is RCGIVolume v && v.IsVisibleInTree())
+			if (n is RCGIVolume v && v.IsVisibleInTree() && (VolumeFilter == null || VolumeFilter(v)))
 				nodes.Add(v);
 		// Highest priority first; ties: denser region first. Shaders walk regions in this order.
 		nodes.Sort((a, b) =>
@@ -362,7 +415,7 @@ public partial class RCGIManager : Node
 			int p = b.Priority.CompareTo(a.Priority);
 			return p != 0 ? p : a.ProbeSpacing.CompareTo(b.ProbeSpacing);
 		});
-		if (nodes.Count == 0)
+		if (nodes.Count == 0 && VolumeFilter == null)
 		{
 			// No RCGIVolume: one around the level, probe spacing from RCGIScene.AutoProbeBudget.
 			Aabb bounds = _scene.StaticBounds().Grow(0.25f);
@@ -376,7 +429,11 @@ public partial class RCGIManager : Node
 				"\"Generate GI volumes\" for one volume per room.");
 		}
 		foreach (RCGIVolume v in nodes)
-			_regions.Add(new RegionInfo { Node = v, Min = v.Min, Max = v.Max, Spacing = v.ProbeSpacing, Blend = v.BlendDistance });
+		{
+			_regions.Add(new RegionInfo { Node = v, Name = v.Name, Priority = v.Priority, Min = v.Min, Max = v.Max,
+				Spacing = v.ProbeSpacing, Blend = v.BlendDistance });
+			BuiltVolumes.Add(v);
+		}
 	}
 
 	private void BuildEntries()
@@ -474,8 +531,8 @@ public partial class RCGIManager : Node
 			for (int l = 0; l < Cascades; l++)
 				foreach (Brick b in _bricksByEntry[region.FirstEntry + l])
 					regionRays += (long)BrickProbeSlots(_entries[region.FirstEntry + l], b.Coord) * _entries[region.FirstEntry + l].Dirs;
-			GD.Print($"  {region.Node.Name}: level 0 {e0.Counts.X}x{e0.Counts.Y}x{e0.Counts.Z} @ {e0.Spacing:0.##} m, " +
-				$"levels reach {belowTop.TEnd:0} m (top level: unlimited), {regionRays} rays, priority {region.Node.Priority}");
+			GD.Print($"  {region.Name}: level 0 {e0.Counts.X}x{e0.Counts.Y}x{e0.Counts.Z} @ {e0.Spacing:0.##} m, " +
+				$"levels reach {belowTop.TEnd:0} m (top level: unlimited), {regionRays} rays, priority {region.Priority}");
 		}
 		long rayMb = TotalRays * 4 * 4 / (1024 * 1024); // raw, merged, hit and direct caches
 		if (TotalRays >= 1L << 30)
@@ -510,7 +567,7 @@ public partial class RCGIManager : Node
 			float emClear = Mathf.Min(EmissiveClearance * s, 1f);
 			_scene.EmissiveDistance(Vector3.Zero, 0f); // builds its lookup grid here, before the parallel loop
 
-			Parallel.For(0, e0.ProbeCount, i =>
+			Parallel.For(0, e0.ProbeCount, LayoutParallelism, i =>
 			{
 				var p = new Vector3(i % e0.Counts.X, (i / e0.Counts.X) % e0.Counts.Y, i / (e0.Counts.X * e0.Counts.Y));
 				Vector3 basePos = e0.Origin + p * s;
@@ -683,7 +740,7 @@ public partial class RCGIManager : Node
 		ulong tw = Time.GetTicksMsec();
 		float wakeReach = Mathf.Max(BounceWakeDistance, 0f);
 		Brick[] level0 = _bricks.Where(b => _entries[b.Entry].Level == 0).ToArray();
-		Parallel.ForEach(level0, b => b.Wakes = BuildWakeList(b, wakeReach));
+		Parallel.ForEach(level0, LayoutParallelism, b => b.Wakes = BuildWakeList(b, wakeReach));
 		_wakeListDistance = wakeReach;
 		GD.Print($"RC: bounce wake lists for {level0.Length} bricks in {Time.GetTicksMsec() - tw} ms");
 		if (_regions.Count > 0)
@@ -761,7 +818,7 @@ public partial class RCGIManager : Node
 
 	private void ApplyMode()
 	{
-		if (_scene == null)
+		if (_scene == null || !Active)
 			return;
 		if (_enabled && _layoutOk)
 			_scene.Mode = RCGIScene.ModeRc;
@@ -801,6 +858,8 @@ public partial class RCGIManager : Node
 
 	private void UpdateMaterialParams()
 	{
+		if (!Active)
+			return;
 		_scene.SetMaterialParam("rc_energy", Energy);
 		_scene.SetMaterialParam("rc_irradiance", _irradianceTexture);
 		_scene.SetMaterialParam("rc_visibility", _visibilityTexture);
@@ -1863,10 +1922,10 @@ public partial class RCGIManager : Node
 		_visListBuffer = _rd.StorageBufferCreate((uint)(Math.Max(VisibilityProbesPerFrame, 1) * 4));
 
 		_irrTex = CreateAtlas(_tilesPerRow * DirectionResolution, _rows * DirectionResolution,
-			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new byte[8]);
+			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
 		// Visibility starts as "nothing within range" until each probe's map is traced.
 		_visTex = CreateAtlas(_tilesPerRow * VisibilityResolution, _rows * VisibilityResolution,
-			RenderingDevice.DataFormat.R16Sfloat, BitConverter.GetBytes((Half)1e4f));
+			RenderingDevice.DataFormat.R16Sfloat, new Color(1e4f, 0, 0, 0));
 
 		_linearSampler = _rd.SamplerCreate(new RDSamplerState
 		{
@@ -1964,6 +2023,15 @@ public partial class RCGIManager : Node
 		return f;
 	}
 
+	private static readonly Dictionary<string, RDShaderSpirV> SpirvCache = [];
+
+	/// A streaming rebuild (inactive) leaves half the cores to the game's main and render threads: with
+	/// all of them busy laying out probes, frames stalled.
+	private ParallelOptions LayoutParallelism => new()
+	{
+		MaxDegreeOfParallelism = Active ? -1 : Math.Max(1, System.Environment.ProcessorCount / 2),
+	};
+
 	private Rid CompileShader(string name, params string[] parts)
 	{
 		var src = new System.Text.StringBuilder("#version 450\n");
@@ -1974,18 +2042,25 @@ public partial class RCGIManager : Node
 		foreach (string part in parts)
 			src.Append(FileAccess.GetFileAsString(part.Contains('/') ? $"{RCGIPaths.Root}/{part}.comp" : $"{RCGIPaths.Rc}/{part}.comp")).Append('\n');
 
-		var source = new RDShaderSource { Language = RenderingDevice.ShaderLanguage.Glsl, SourceCompute = src.ToString() };
-		RDShaderSpirV spirv = _rd.ShaderCompileSpirVFromSource(source);
-		if (!string.IsNullOrEmpty(spirv.CompileErrorCompute))
+		// GLSL -> SPIR-V is most of the start-up cost here: streaming starts a manager whenever the loaded
+		// volumes change, so compiled code is kept for the session (keyed by the full source).
+		string text = src.ToString();
+		if (!SpirvCache.TryGetValue(text, out RDShaderSpirV spirv))
 		{
-			GD.PushError($"RC: {name} failed to compile:\n{spirv.CompileErrorCompute}");
-			return new Rid();
+			var source = new RDShaderSource { Language = RenderingDevice.ShaderLanguage.Glsl, SourceCompute = text };
+			spirv = _rd.ShaderCompileSpirVFromSource(source);
+			if (!string.IsNullOrEmpty(spirv.CompileErrorCompute))
+			{
+				GD.PushError($"RC: {name} failed to compile:\n{spirv.CompileErrorCompute}");
+				return new Rid();
+			}
+			SpirvCache[text] = spirv;
 		}
 		return _rd.ShaderCreateFromSpirV(spirv, name);
 	}
 
 	/// Creates a sampled + storage 2D texture with every texel set to `texel` (raw bytes of one texel).
-	private Rid CreateAtlas(int width, int height, RenderingDevice.DataFormat dataFormat, byte[] texel)
+	private Rid CreateAtlas(int width, int height, RenderingDevice.DataFormat dataFormat, Color fill)
 	{
 		var format = new RDTextureFormat
 		{
@@ -1996,12 +2071,14 @@ public partial class RCGIManager : Node
 			UsageBits = RenderingDevice.TextureUsageBits.SamplingBit
 				| RenderingDevice.TextureUsageBits.StorageBit
 				| RenderingDevice.TextureUsageBits.CanUpdateBit
-				| RenderingDevice.TextureUsageBits.CanCopyFromBit,
+				| RenderingDevice.TextureUsageBits.CanCopyFromBit
+				| RenderingDevice.TextureUsageBits.CanCopyToBit, // TextureClear
 		};
-		var data = new byte[width * height * texel.Length];
-		for (int i = 0; i < data.Length; i += texel.Length)
-			Buffer.BlockCopy(texel, 0, data, i, texel.Length);
-		return _rd.TextureCreate(format, new RDTextureView(), [data]);
+		// Filled on the GPU: building the initial data on the CPU took tens of ms for big atlases (on the
+		// main thread, a hitch whenever streaming swaps in a new manager).
+		Rid tex = _rd.TextureCreate(format, new RDTextureView());
+		_rd.TextureClear(tex, fill, 0, 1, 0, 1);
+		return tex;
 	}
 
 	private static byte[] UintBytes(uint[] values)
@@ -2193,6 +2270,18 @@ public partial class RCGIManager : Node
 
 	public override void _Process(double delta)
 	{
+		if (_setupTask != null && _setupTask.IsCompleted)
+		{
+			System.Threading.Tasks.Task task = _setupTask;
+			_setupTask = null;
+			if (task.Exception != null)
+			{
+				GD.PushError($"RC: probe layout failed: {task.Exception.InnerException}");
+				_layoutOk = false;
+			}
+			else
+				FinishStart();
+		}
 		if (!_enabled || !_gpuReady || !_scene.GiEnabled)
 			return;
 		// Submit GI work at most once per drawn frame. When nothing is drawn (window minimised or hidden),
@@ -2202,6 +2291,7 @@ public partial class RCGIManager : Node
 		if (drawn == _lastFramesDrawn)
 			return;
 		_lastFramesDrawn = drawn;
+		_gpuFrames++;
 
 		long cpuStart = System.Diagnostics.Stopwatch.GetTimestamp();
 		if (TuningSignature() != _appliedTuning)
@@ -2292,6 +2382,7 @@ public partial class RCGIManager : Node
 	/// be left behind). _ExitTree then has nothing left to do.
 	public void ShutdownNow()
 	{
+		_setupTask?.Wait(); // not across a C# reload
 		_gpuReady = false;
 		_irradianceTexture.TextureRdRid = new Rid();
 		_visibilityTexture.TextureRdRid = new Rid();
@@ -2317,6 +2408,7 @@ public partial class RCGIManager : Node
 
 	public override void _ExitTree()
 	{
+		_setupTask?.Wait();
 		_gpuReady = false;
 		_irradianceTexture.TextureRdRid = new Rid();
 		_visibilityTexture.TextureRdRid = new Rid();

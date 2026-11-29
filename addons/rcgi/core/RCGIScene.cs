@@ -2,6 +2,7 @@ using Godot;
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Linq;
 
 /// The GI node: add one next to the level (Add Node > RCGIScene). It collects the traced scene and starts
 /// Radiance Cascades (RCGIManager) itself; its settings drive both.
@@ -123,6 +124,14 @@ public partial class RCGIScene : Node
 	/// floor, a shoulder against a wall). Each traced bone piece acts as a capsule whose analytic
 	/// occlusion is applied in the material shader, so it moves smoothly with the pose. 0 = none.
 	[Export(PropertyHint.Range, "0,1.5,0.05")] public float CharacterOcclusion = 1f;
+
+	/// Large worlds: only RCGIVolumes within this distance (m) of the camera are built and kept in GPU
+	/// memory; the others cost nothing, and where a fine volume isn't loaded, a coarser one under it (if
+	/// loaded) lights the area. Volumes marked AlwaysLoaded stay loaded. When the set of nearby volumes
+	/// changes, the GI for the new set is built in the background while the current one keeps lighting,
+	/// then takes over. Volumes are unloaded a little farther out than they load (no back and forth at
+	/// the edge). 0 = every volume is always loaded.
+	[Export(PropertyHint.Range, "0,500,1,or_greater,suffix:m")] public float LoadDistance;
 
 	[ExportGroup("Scene (found automatically)")]
 	/// Root of the level: every MeshInstance3D below it (boxes and meshes with a StandardMaterial3D /
@@ -520,12 +529,98 @@ public partial class RCGIScene : Node
 				if (n is RCGIManager existing)
 				{
 					Rc = existing;
+					existing.VolumeFilter = StreamFilter([]);
 					existing.Attach(this);
 					return;
 				}
-		Rc = new RCGIManager { Name = "RCGIManager" };
+		Rc = new RCGIManager { Name = "RCGIManager", VolumeFilter = StreamFilter([]) };
 		Rc.Attach(this); // before AddChild: its _Ready starts it
 		AddChild(Rc);
+	}
+
+	// ---------------------------------------------------------------- streaming (LoadDistance)
+
+	private RCGIManager _pendingRc;
+	private double _streamTimer;
+
+	/// The camera volumes are loaded around: the game's, or in the editor preview the main 3D viewport's.
+	private Camera3D StreamCamera()
+	{
+#if TOOLS
+		if (Engine.IsEditorHint())
+			return EditorInterface.Singleton.GetEditorViewport3D(0)?.GetCamera3D();
+#endif
+		return GetViewport()?.GetCamera3D();
+	}
+
+	/// The volumes to have loaded now (null = all: streaming off). `loaded` are kept out to the unload
+	/// distance.
+	private HashSet<RCGIVolume> WantedVolumes(HashSet<RCGIVolume> loaded)
+	{
+		if (LoadDistance <= 0f)
+			return null;
+		Camera3D cam = StreamCamera();
+		var wanted = new HashSet<RCGIVolume>();
+		float unload = LoadDistance + Mathf.Max(4f, LoadDistance * 0.25f);
+		foreach (Node n in GetTree().GetNodesInGroup(RCGIVolume.Group))
+		{
+			if (n is not RCGIVolume v || !v.IsVisibleInTree())
+				continue;
+			// No camera (yet): only the AlwaysLoaded ones; the rest follow once there is one.
+			float d = float.PositiveInfinity;
+			if (cam != null)
+			{
+				Vector3 p = cam.GlobalPosition;
+				d = p.DistanceTo(p.Clamp(v.Min, v.Max));
+			}
+			if (v.AlwaysLoaded || d <= LoadDistance || (loaded.Contains(v) && d <= unload))
+				wanted.Add(v);
+		}
+		return wanted;
+	}
+
+	private Func<RCGIVolume, bool> StreamFilter(HashSet<RCGIVolume> loaded)
+	{
+		HashSet<RCGIVolume> wanted = WantedVolumes(loaded);
+		return wanted == null ? null : wanted.Contains;
+	}
+
+	/// Every 0.25 s: when the wanted volumes differ from the active manager's, build a manager for them
+	/// (inactive, in the background); once it is warmed up it takes over and the old one is freed.
+	private void UpdateStreaming(double delta)
+	{
+		if (Rc == null || !IsInstanceValid(Rc))
+			return;
+		if (_pendingRc != null)
+		{
+			if (!IsInstanceValid(_pendingRc))
+				_pendingRc = null;
+			else if (_pendingRc.Warm || _pendingRc.Failed)
+				SwapToPending();
+			return;
+		}
+		_streamTimer += delta;
+		if (_streamTimer < 0.25)
+			return;
+		_streamTimer = 0;
+		HashSet<RCGIVolume> wanted = WantedVolumes(Rc.BuiltVolumes);
+		if (wanted == null ? Rc.VolumeFilter == null : wanted.SetEquals(Rc.BuiltVolumes))
+			return;
+		_pendingRc = new RCGIManager { Name = "RCGIManagerNext", Active = false, VolumeFilter = wanted == null ? null : wanted.Contains };
+		_pendingRc.Attach(this);
+		AddChild(_pendingRc, false, InternalMode.Back);
+	}
+
+	private void SwapToPending()
+	{
+		RCGIManager old = Rc;
+		Rc = _pendingRc;
+		_pendingRc = null;
+		Rc.Enabled = old.Enabled;
+		Rc.Activate();
+		old.QueueFree();
+		GD.Print($"RC: streaming: {Rc.BuiltVolumes.Count} volumes loaded " +
+			$"({string.Join(", ", Rc.BuiltVolumes.Select(v => v.Name.ToString()))})");
 	}
 
 	/// "Generate GI volumes" (editor): see GenerateVolumesButton.
@@ -911,7 +1006,11 @@ public partial class RCGIScene : Node
 		if (p == null || !IsInstanceValid(p))
 			return;
 		if (now)
+		{
 			p.Rc?.ShutdownNow();
+			if (p._pendingRc != null && IsInstanceValid(p._pendingRc))
+				p._pendingRc.ShutdownNow();
+		}
 		if (p.GetParent() == this)
 			RemoveChild(p); // exits the tree now: materials restored before a new copy applies its own
 		p.Free(); // and gone now: nothing of it left outside the tree
@@ -1000,6 +1099,7 @@ public partial class RCGIScene : Node
 			if (!IsInstanceValid(mi))
 				Unregister(mi);
 		UpdateCapsules();
+		UpdateStreaming(delta);
 	}
 
 	// ---------------------------------------------------------------- character occlusion capsules
