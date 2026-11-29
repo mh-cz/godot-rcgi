@@ -9,8 +9,7 @@ using System.Threading.Tasks;
 public sealed class RCGIMeshBlas
 {
 	public const int TriangleStride = 48; // bytes: vec4 v0, vec4 e1, vec4 e2
-	/// Hit ids keep 21 bits for the triangle (rcgi_geometry.comp).
-	public const int MaxTriangles = 1 << 21;
+	public const int MaxTriangles = 1 << 24; // BVH leaves address 2^24 triangles of a surface
 	/// AABB padding (m) so float error in the slab test never culls a grazing hit on a flat triangle.
 	private const float Pad = 1e-4f;
 

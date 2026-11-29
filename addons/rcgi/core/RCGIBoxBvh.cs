@@ -13,7 +13,6 @@ using System.Collections.Generic;
 public static class RCGIBoxBvh
 {
 	public const int NodeStride = 32; // bytes: vec3 lo, uint skip, vec3 hi, uint leaf
-	public const int MaxNodes = 2 * RCGIScene.MaxPrimitives; // top level
 
 	/// Leaves hold at most this many boxes when a split is possible (box tests are cheap next to the
 	/// memory traffic of a node visit, so small leaves are fine but 1 is wasteful).

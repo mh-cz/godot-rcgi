@@ -25,14 +25,12 @@ public partial class RCGIScene : Node
 	public string _get_property_warning(StringName property) => RCGIEditorDocs.Describe(this, property);
 #endif
 
-	public const int MaxBoxes = 512;
+	// Boxes, mesh pieces and lights have no fixed limit: the GI's GPU buffers grow as they're added.
 	public const int BoxStride = 64; // bytes: 3 vec4 rows of world_to_local + albedo/emission as halves
-	/// Traced mesh instances (one per MeshInstance3D surface); hit ids keep 10 bits for them.
-	public const int MaxMeshInstances = 1024;
-	public const int MaxPrimitives = MaxBoxes + MaxMeshInstances;
-	public const int InstanceStride = 80; // bytes: 3 vec4 rows + albedo/emission halves + ivec4 BVH offsets
-	public const int MaxLights = 64;
+	public const int InstanceStride = 80; // bytes: 3 vec4 rows + albedo/emission halves + ivec4 BVH offsets / hit base
 	public const int LightFloats = 16; // 4 vec4 per light
+	/// Mesh hit ids (rcgi_geometry.comp) come in pages of this many; each mesh piece owns whole pages.
+	public const int HitPageSize = 4096;
 
 	public const int ModeOff = 0; // engine ambient
 	public const int ModeRc = 1; // Radiance Cascades
@@ -304,9 +302,10 @@ public partial class RCGIScene : Node
 	/// Merge-mask work per frame, in probe directions (links + parallax are cached and recomputed only at
 	/// start and near boxes that moved).
 	[Export(PropertyHint.Range, "16384,2097152,16384,or_greater")] public int MaskRaysPerFrame = 262144;
-	/// GPU space for mesh triangles (all mesh surfaces ever traced, ~112 bytes each with their BVH nodes).
-	/// Fixed when the GI starts; a mesh that doesn't fit is lit but not traced.
-	[Export] public int TriangleCapacity = 262144;
+	/// Most mesh triangles traced at once (all mesh surfaces in use, ~112 bytes of GPU memory each with
+	/// their BVH nodes). The GPU buffers grow with what is actually traced, up to this; a mesh that would
+	/// go beyond it is lit but not traced.
+	[Export] public int TriangleCapacity = 4_194_304;
 	[ExportGroup("")] // ends the groups above
 
 	/// Name of the group that makes a subtree tracked outside LevelPath (e.g. a spawned character).
@@ -352,6 +351,49 @@ public partial class RCGIScene : Node
 		public Color Emission; // linear, without energy
 		public float EmissionEnergy;
 		public ShaderMaterial Material;
+		/// First of its hit ids (AllocHitRange): fixed while it lives, so RC's cached hits stay valid.
+		public int HitBase;
+	}
+
+	// Mesh hit id pages (HitPageSize ids each) -> mesh slot. Allocated from the end and never moved (a
+	// cached hit stays valid while its piece lives); when the id space runs out they're handed out again
+	// to the live pieces only, and HitIdEpoch tells the GI that ids moved (it re-traces everything).
+	private readonly List<int> _hitPages = [];
+	private byte[] _hitPageData = new byte[4];
+	private bool _hitPagesDirty = true;
+	public int HitIdEpoch { get; private set; }
+	public byte[] HitPageData { get { RefreshGeometry(); return _hitPageData; } }
+
+	private bool AllocHitRange(int slot, int tris, out int hitBase)
+	{
+		const int maxPages = (int)(0x7FFFFFFFL / HitPageSize);
+		int pages = Math.Max(1, (tris + HitPageSize - 1) / HitPageSize);
+		if (_hitPages.Count + pages > maxPages)
+		{
+			_hitPages.Clear();
+			for (int m = 0; m < _meshes.Count; m++)
+				if (_meshes[m].Alive && m != slot)
+				{
+					MeshSource live = _meshes[m];
+					live.HitBase = _hitPages.Count * HitPageSize;
+					for (int p = Math.Max(1, (live.Blas.TriCount + HitPageSize - 1) / HitPageSize); p > 0; p--)
+						_hitPages.Add(m);
+					_meshes[m] = live;
+				}
+			HitIdEpoch++;
+			_structureChanged = true;
+			if (_hitPages.Count + pages > maxPages)
+			{
+				_hitPagesDirty = true;
+				hitBase = 0;
+				return false;
+			}
+		}
+		hitBase = _hitPages.Count * HitPageSize;
+		for (int p = 0; p < pages; p++)
+			_hitPages.Add(slot);
+		_hitPagesDirty = true;
+		return true;
 	}
 
 	private struct Obb
@@ -1298,12 +1340,7 @@ public partial class RCGIScene : Node
 			UseGiMaterial(mi, 0, sm);
 			if (whole != null)
 				DropWholeOverride(mi);
-			int slot = _freeBoxes.Count > 0 ? _freeBoxes.Pop() : _boxes.Count < MaxBoxes ? _boxes.Count : -1;
-			if (slot < 0)
-			{
-				GD.PushWarning($"GI: more than {MaxBoxes} boxes; {mi.Name} is lit but not traced.");
-				return;
-			}
+			int slot = _freeBoxes.Count > 0 ? _freeBoxes.Pop() : _boxes.Count;
 			var source = new BoxSource
 			{
 				Alive = true,
@@ -1400,10 +1437,12 @@ public partial class RCGIScene : Node
 
 	private bool AddMeshPiece(MeshSource piece)
 	{
-		int slot = _freeMeshes.Count > 0 ? _freeMeshes.Pop() : _meshes.Count < MaxMeshInstances ? _meshes.Count : -1;
-		if (slot < 0)
+		int slot = _freeMeshes.Count > 0 ? _freeMeshes.Pop() : _meshes.Count;
+		if (!AllocHitRange(slot, piece.Blas.TriCount, out piece.HitBase))
 		{
-			GD.PushWarning($"GI: more than {MaxMeshInstances} mesh pieces; part of {piece.Node.Name} is lit but not traced.");
+			if (slot < _meshes.Count)
+				_freeMeshes.Push(slot);
+			GD.PushWarning($"GI: out of mesh hit ids; part of {piece.Node.Name} is lit but not traced.");
 			return false;
 		}
 		if (slot == _meshes.Count)
@@ -2242,6 +2281,15 @@ public partial class RCGIScene : Node
 
 		int boxes = _boxes.Count, meshes = _meshes.Count, prims = boxes + meshes;
 		Snapshot();
+		if (_hitPagesDirty)
+		{
+			_hitPagesDirty = false;
+			var pages = new byte[Math.Max(_hitPages.Count, 1) * 4];
+			for (int p = 0; p < _hitPages.Count; p++)
+				BinaryPrimitives.WriteInt32LittleEndian(pages.AsSpan(p * 4), _hitPages[p]);
+			_hitPageData = pages;
+			_structureChanged = true; // uploaded with the instance data (GeometryVersion)
+		}
 		bool structural = _structureChanged || _primXf.Length != prims || _boxData.Length != boxes * BoxStride
 			|| _instanceData.Length != meshes * InstanceStride;
 		_structureChanged = false;
@@ -2330,6 +2378,7 @@ public partial class RCGIScene : Node
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(68), _meshes[m].Blas.TriBase);
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(72), // MESH_TWO_SIDED | MESH_DYNAMIC
 					(_meshes[m].TwoSided ? 1 : 0) | (_meshes[m].Skeleton != null ? 2 : 0));
+				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(76), _meshes[m].HitBase);
 			}
 			_boxData = boxBytes;
 			_instanceData = instBytes;
@@ -2478,19 +2527,32 @@ public partial class RCGIScene : Node
 		return true;
 	}
 
+	private float[] _packedLightSig;
+	private byte[] _packedLights = new byte[LightFloats * 4];
+	private int _packedLightCount;
+
+	/// Contributing lights (layout of WriteLight), any number. Repacked only when a light changed (the
+	/// same array is returned otherwise, so the GI skips the upload).
 	public byte[] PackLights(out int count)
 	{
 		float[] sig = LightSignature;
-		count = 0;
-		for (int o = 0; o < sig.Length; o += LightFloats)
-			if (sig[o + 15] > 0.5f && count < MaxLights)
-				count++;
-		var f = new float[Mathf.Max(count, 1) * LightFloats];
-		int k = 0;
-		for (int o = 0; o < sig.Length && k < count; o += LightFloats)
-			if (sig[o + 15] > 0.5f) // contributing (WriteLight)
-				Array.Copy(sig, o, f, k++ * LightFloats, LightFloats);
-		return ToBytes(f);
+		if (_packedLightSig == null || !sig.AsSpan().SequenceEqual(_packedLightSig))
+		{
+			_packedLightSig = (float[])sig.Clone();
+			int n = 0;
+			for (int o = 0; o < sig.Length; o += LightFloats)
+				if (sig[o + 15] > 0.5f) // contributing (WriteLight)
+					n++;
+			var f = new float[Mathf.Max(n, 1) * LightFloats];
+			int k = 0;
+			for (int o = 0; o < sig.Length; o += LightFloats)
+				if (sig[o + 15] > 0.5f)
+					Array.Copy(sig, o, f, k++ * LightFloats, LightFloats);
+			_packedLights = ToBytes(f);
+			_packedLightCount = n;
+		}
+		count = _packedLightCount;
+		return _packedLights;
 	}
 
 	public bool SunOn => Sun != null && Sun.IsVisibleInTree() && Sun.LightBakeMode != Light3D.BakeMode.Disabled;

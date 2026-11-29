@@ -172,6 +172,8 @@ vec3 direct_light(uint hit, vec3 p, vec3 n) {
 		}
 	}
 
+	// Every light, no spatial lookup: all invocations read the same light at once (a broadcast), so an
+	// out-of-range light costs one distance test; a grid measured slower even with 1000 lights.
 	int light_n = light_count();
 	for (int l = 0; l < light_n; l++) {
 		vec3 to_light = lights[l].position_range.xyz - p;

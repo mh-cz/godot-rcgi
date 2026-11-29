@@ -14,7 +14,9 @@
 //
 // Hits are identified by a uint id (cached per ray by RC, so ids stay valid across top-level rebuilds):
 //   box b:                          b                                   (b < 2^31)
-//   triangle t of mesh instance i:  0x80000000 | (i << 21) | t          (i < 1024, t < 2^21)
+//   triangle t of mesh instance i:  0x80000000 | (hit base of i + t)    (sum of all ranges < 2^31)
+// Each mesh instance owns a range of ids, allocated in 4096-id pages that never move while it lives
+// (RCGIScene.AllocHitRange); hit_pages maps a page to its instance.
 //   nothing:                        GEO_NONE
 // Triangles are oriented outward (RCGIScene, from the vertex normals), so hitting one from behind means
 // the ray started inside a (closed) mesh: treated like starting inside a box. Instances flagged
@@ -90,6 +92,20 @@ struct Triangle {
 layout(set = 0, binding = 21, std430) restrict readonly buffer Triangles {
 	Triangle tris[];
 };
+
+layout(set = 0, binding = 23, std430) restrict readonly buffer HitPages {
+	uint hit_pages[]; // 4096-id page of mesh hit ids -> mesh instance
+};
+
+#define HIT_PAGE_SHIFT 12u
+
+int hit_instance(uint id) {
+	return int(hit_pages[(id & ~GEO_MESH_BIT) >> HIT_PAGE_SHIFT]);
+}
+
+int hit_local_tri(uint id, int inst) {
+	return int((id & ~GEO_MESH_BIT) - uint(instances[inst].blas.w));
+}
 
 // ---------------------------------------------------------------- affine transforms + colours
 
@@ -185,7 +201,7 @@ bool intersect_tri(int t, vec3 o, vec3 d, out float th, out bool back) {
 }
 
 uint mesh_hit_id(int inst, int local_tri) {
-	return GEO_MESH_BIT | (uint(inst) << 21u) | uint(local_tri);
+	return GEO_MESH_BIT | (uint(instances[inst].blas.w) + uint(local_tri));
 }
 
 // ---------------------------------------------------------------- hit info (by id)
@@ -194,8 +210,8 @@ vec3 hit_normal(uint id, vec3 p) {
 	if ((id & GEO_MESH_BIT) == 0u) {
 		return box_normal(int(id), p);
 	}
-	int inst = int((id >> 21u) & 0x3FFu);
-	int t = instances[inst].blas.y + int(id & 0x1FFFFFu);
+	int inst = hit_instance(id);
+	int t = instances[inst].blas.y + hit_local_tri(id, inst);
 	MeshInstance m = instances[inst];
 	return rows_normal(m.rows[0], m.rows[1], m.rows[2], cross(tris[t].e1.xyz, tris[t].e2.xyz));
 }
@@ -208,11 +224,11 @@ vec3 hit_normal_facing(uint id, vec3 p, vec3 d) {
 }
 
 vec3 hit_albedo(uint id) {
-	return (id & GEO_MESH_BIT) == 0u ? colors_albedo(boxes[id].colors) : colors_albedo(instances[(id >> 21u) & 0x3FFu].colors);
+	return (id & GEO_MESH_BIT) == 0u ? colors_albedo(boxes[id].colors) : colors_albedo(instances[hit_instance(id)].colors);
 }
 
 vec3 hit_emission(uint id) {
-	return (id & GEO_MESH_BIT) == 0u ? colors_emission(boxes[id].colors) : colors_emission(instances[(id >> 21u) & 0x3FFu].colors);
+	return (id & GEO_MESH_BIT) == 0u ? colors_emission(boxes[id].colors) : colors_emission(instances[hit_instance(id)].colors);
 }
 
 // ---------------------------------------------------------------- queries
@@ -392,8 +408,8 @@ bool hit_in_interval(uint id, vec3 o, vec3 d, float t0, float t1, out float best
 	if ((id & GEO_MESH_BIT) == 0u) {
 		consider_box(q, int(id), o, d);
 	} else {
-		int inst = int((id >> 21u) & 0x3FFu);
-		int local_tri = int(id & 0x1FFFFFu);
+		int inst = hit_instance(id);
+		int local_tri = hit_local_tri(id, inst);
 		MeshInstance m = instances[inst];
 		vec3 lo = rows_point(m.rows[0], m.rows[1], m.rows[2], o);
 		vec3 ld = rows_dir(m.rows[0], m.rows[1], m.rows[2], d);
