@@ -131,6 +131,11 @@ public partial class RCGIScene : Node
 	/// the edge). 0 = every volume is always loaded.
 	[Export(PropertyHint.Range, "0,500,1,or_greater,suffix:m")] public float LoadDistance;
 
+	/// Keep load-time results (mesh BVHs, probe placement) in user://rcgi_cache between runs: a level
+	/// that didn't change starts faster, and streaming rebuilds of volumes seen before skip placement.
+	/// Entries are keyed by everything they depend on, so edits just miss the cache.
+	[Export] public bool UseDiskCache = true;
+
 	[ExportGroup("Scene (found automatically)")]
 	/// Root of the level: every MeshInstance3D below it (boxes and meshes with a StandardMaterial3D /
 	/// ORMMaterial3D) gets a GI material and is traced; nodes added or removed at runtime are picked up.
@@ -533,6 +538,7 @@ public partial class RCGIScene : Node
 		Environment = env?.Environment ?? GetViewport()?.World3D?.Environment;
 		if (_level == null)
 			GD.PushWarning($"GI: level node '{LevelPath}' not found; only nodes in the \"{GiGroup}\" group are traced.");
+		RCGIDiskCache.Init(UseDiskCache);
 		long collectStart = System.Diagnostics.Stopwatch.GetTimestamp();
 		_initialCollect = true;
 		if (_level != null)
@@ -618,6 +624,7 @@ public partial class RCGIScene : Node
 			_sdfEmissiveBounds[i] = new Aabb(_sdfEmissiveBounds[i].Position + offset, _sdfEmissiveBounds[i].Size);
 		_sdfGrid = null;
 		_emissiveGrid = null;
+		_staticSignature = null;
 		foreach (TerrainSource t in _terrains)
 			t.Terrain.Shift(offset);
 		_terrainHeightsDirty = true;
@@ -959,8 +966,32 @@ public partial class RCGIScene : Node
 	public byte[] TerrainInfo { get { PackTerrains(); return _terrainInfo; } }
 	public byte[] TerrainHeights { get { PackTerrains(); return _terrainHeights; } }
 
+	private string _staticSignature;
+
+	/// Hash of the static geometry probe placement measures against (boxes present at load, glowing
+	/// ones, terrains): part of the placement cache key. Main thread.
+	public string StaticSignature
+	{
+		get
+		{
+			if (_staticSignature != null)
+				return _staticSignature;
+			using var kb = new RCGIDiskCache.KeyBuilder("static");
+			foreach (List<Obb> list in new[] { _sdfBoxes, _sdfEmissive })
+			{
+				kb.Add(list.Count);
+				foreach (Obb b in list)
+					kb.Add(b.Center).Add(b.Half).Add(b.InvRotation.X).Add(b.InvRotation.Y).Add(b.InvRotation.Z);
+			}
+			foreach (TerrainSource t in _terrains)
+				kb.Add(t.Terrain.ContentHash);
+			return _staticSignature = kb.Finish();
+		}
+	}
+
 	private void TerrainsChanged()
 	{
+		_staticSignature = null;
 		_terrainSnapshot = _terrains.ToArray();
 		_terrainHeightsDirty = true;
 		_sdfGrid = null; // probe placement's lookup (terrains are added to every query anyway)
@@ -1548,6 +1579,7 @@ public partial class RCGIScene : Node
 					Half = t.Basis.Scale.Abs() * box.Size * 0.5f,
 				};
 				_sdfBoxes.Add(obb);
+				_staticSignature = null;
 				if (source.EmissionEnergy > 0f && (source.Emission.R + source.Emission.G + source.Emission.B) > 0f)
 				{
 					_sdfEmissive.Add(obb); // glowing: probes keep EmissiveClearance from it

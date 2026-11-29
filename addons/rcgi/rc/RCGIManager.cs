@@ -368,6 +368,7 @@ public partial class RCGIManager : Node
 		}
 		// A streaming rebuild lays out probes on a worker thread (the active manager keeps lighting
 		// meanwhile); it only reads this manager's own data and the scene's static geometry.
+		_staticSignature = RCGIDiskCache.Enabled ? _scene.StaticSignature : null; // main thread
 		if (Active)
 		{
 			BuildLayout();
@@ -576,6 +577,8 @@ public partial class RCGIManager : Node
 
 	/// Move level-0 probes out of geometry; disable those still inside or far from every surface.
 	/// Active probes are numbered (atlas slot); only they get irradiance / visibility tiles.
+	private string _staticSignature;
+
 	private void PlaceProbes()
 	{
 		int dataRows = (ProbeCount0 + ProbeDataWidth - 1) / ProbeDataWidth;
@@ -592,6 +595,24 @@ public partial class RCGIManager : Node
 			float queryRange = Mathf.Max(farLimit, clearance) + 0.01f;
 			float step = s * MaxRelocation / 2f;
 			float emClear = Mathf.Min(EmissiveClearance * s, 1f);
+
+			// Disk cache: the same grid over the same static level with the same settings places the
+			// same way (offsets + keep flags; atlas slots are numbered below).
+			string key = null;
+			if (_staticSignature != null)
+			{
+				using var kb = new RCGIDiskCache.KeyBuilder("place");
+				key = kb.Add(_staticSignature).Add(e0.Origin).Add(s).Add(e0.Counts.X).Add(e0.Counts.Y).Add(e0.Counts.Z)
+					.Add(clearance).Add(farLimit).Add(step).Add(emClear).Add(KeepAboveFloor).Finish();
+				byte[] cached = RCGIDiskCache.Load("place", key);
+				if (cached != null && cached.Length == 4 + e0.ProbeCount * 16)
+				{
+					moved += BitConverter.ToInt32(cached, 0);
+					Buffer.BlockCopy(cached, 4, _probeData, e0.PdOffset * 16, e0.ProbeCount * 16);
+					continue;
+				}
+			}
+			int movedHere = 0;
 			_scene.EmissiveDistance(Vector3.Zero, 0f); // builds its lookup grid here, before the parallel loop
 
 			Parallel.For(0, e0.ProbeCount, LayoutParallelism, i =>
@@ -634,7 +655,7 @@ public partial class RCGIManager : Node
 					offset = found ? bestOff : fallbackOff;
 					d = _scene.SceneDistance(basePos + offset, queryRange);
 					if (offset != Vector3.Zero)
-						System.Threading.Interlocked.Increment(ref moved);
+						System.Threading.Interlocked.Increment(ref movedHere);
 				}
 
 				int gp = e0.PdOffset + i;
@@ -645,6 +666,14 @@ public partial class RCGIManager : Node
 					|| (KeepAboveFloor > 0f && _scene.DistanceBelow(basePos + offset, KeepAboveFloor) <= KeepAboveFloor));
 				_probeData[gp * 4 + 3] = keep ? 1f : 0f;
 			});
+			moved += movedHere;
+			if (key != null)
+			{
+				var data = new byte[4 + e0.ProbeCount * 16];
+				BitConverter.TryWriteBytes(data, movedHere);
+				Buffer.BlockCopy(_probeData, e0.PdOffset * 16, data, 4, e0.ProbeCount * 16);
+				RCGIDiskCache.Save("place", key, data);
+			}
 		}
 
 		// Active probes get consecutive atlas slots, region by region in 3D Morton order of their grid

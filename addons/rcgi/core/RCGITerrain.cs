@@ -21,6 +21,16 @@ public sealed class RCGITerrain
 	public float[] TileMax; // highest height per Tile x Tile cells
 	public int TilesX, TilesZ;
 	public float MinY, MaxY;
+	/// Hash of the grid (RCGIDiskCache keys of probe placement that depends on it).
+	public string ContentHash { get; private set; }
+
+	private void UpdateHash()
+	{
+		using var kb = new RCGIDiskCache.KeyBuilder("terrain");
+		kb.Add(Origin.X).Add(Origin.Y).Add(Cell).Add(Nx).Add(Nz)
+			.Add(System.Runtime.InteropServices.MemoryMarshal.AsBytes(Heights.AsSpan()));
+		ContentHash = kb.Finish();
+	}
 
 	/// Rasterises the mesh's triangles (world space) onto a grid with the given cell size; the highest
 	/// surface wins. cell <= 0: about the mesh's own vertex spacing. Null if it has no triangles.
@@ -86,6 +96,7 @@ public sealed class RCGITerrain
 		for (int i = 0; i < bits.Length; i++)
 			t.Heights[i] = BitConverter.Int32BitsToSingle(bits[i]);
 		t.BuildTiles();
+		t.UpdateHash();
 		return t;
 	}
 
@@ -160,6 +171,7 @@ public sealed class RCGITerrain
 				TileMax[i] += offset.Y;
 		MinY += offset.Y;
 		MaxY += offset.Y;
+		UpdateHash();
 	}
 
 	public Aabb Bounds => new(new Vector3(Origin.X, MinY, Origin.Y),

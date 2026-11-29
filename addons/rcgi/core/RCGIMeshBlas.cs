@@ -215,7 +215,54 @@ public sealed class RCGIMeshBlas
 		return p.Error == null ? Append(p, nodeBuffer, triBuffer) : null;
 	}
 
+	/// Prepare with the disk cache (RCGIDiskCache): the BVH depends only on the triangles.
 	private static Prepared Prepare(List<Tri> tris)
+	{
+		if (tris.Count > MaxTriangles || tris.Count == 0 || !RCGIDiskCache.Enabled)
+			return PrepareNow(tris);
+		string key;
+		using (var kb = new RCGIDiskCache.KeyBuilder("blas"))
+			key = kb.Add(System.Runtime.InteropServices.MemoryMarshal.AsBytes(
+				System.Runtime.InteropServices.CollectionsMarshal.AsSpan(tris))).Finish();
+		byte[] cached = RCGIDiskCache.Load("blas", key);
+		if (cached != null && cached.Length >= 36)
+		{
+			ReadOnlySpan<byte> c = cached;
+			int count = BinaryPrimitives.ReadInt32LittleEndian(c);
+			int nodeBytes = BinaryPrimitives.ReadInt32LittleEndian(c.Slice(4));
+			int triBytes = count * TriangleStride;
+			if (count == tris.Count && 32 + nodeBytes + triBytes == cached.Length)
+				return new Prepared
+				{
+					Count = count,
+					Lo = new Vector3(BinaryPrimitives.ReadSingleLittleEndian(c.Slice(8)), BinaryPrimitives.ReadSingleLittleEndian(c.Slice(12)),
+						BinaryPrimitives.ReadSingleLittleEndian(c.Slice(16))),
+					Hi = new Vector3(BinaryPrimitives.ReadSingleLittleEndian(c.Slice(20)), BinaryPrimitives.ReadSingleLittleEndian(c.Slice(24)),
+						BinaryPrimitives.ReadSingleLittleEndian(c.Slice(28))),
+					Nodes = c.Slice(32, nodeBytes).ToArray(),
+					Tris = c.Slice(32 + nodeBytes, triBytes).ToArray(),
+				};
+		}
+		Prepared p = PrepareNow(tris);
+		if (p.Error == null)
+		{
+			var data = new byte[32 + p.Nodes.Length + p.Tris.Length];
+			Span<byte> d = data;
+			BinaryPrimitives.WriteInt32LittleEndian(d, p.Count);
+			BinaryPrimitives.WriteInt32LittleEndian(d.Slice(4), p.Nodes.Length);
+			for (int k = 0; k < 3; k++)
+			{
+				BinaryPrimitives.WriteSingleLittleEndian(d.Slice(8 + 4 * k), p.Lo[k]);
+				BinaryPrimitives.WriteSingleLittleEndian(d.Slice(20 + 4 * k), p.Hi[k]);
+			}
+			p.Nodes.CopyTo(d.Slice(32));
+			p.Tris.CopyTo(d.Slice(32 + p.Nodes.Length));
+			RCGIDiskCache.Save("blas", key, data);
+		}
+		return p;
+	}
+
+	private static Prepared PrepareNow(List<Tri> tris)
 	{
 		int count = tris.Count;
 		if (count > MaxTriangles)

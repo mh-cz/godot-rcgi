@@ -71,6 +71,11 @@ toward the origin now and then (every node, volumes and camera included) and cal
 `RCGIScene.ShiftOrigin(offset)` with the same offset: the GI keeps showing its lighting on the moved
 world and rebuilds at the new coordinates in the background.
 
+Load-time results (mesh BVHs, probe placement) are cached in `user://rcgi_cache` (**Use Disk Cache** on
+RCGIScene): an unchanged level starts much faster, and streaming rebuilds reuse placements of volumes
+seen before. Entries are keyed by everything they depend on, so edits simply miss; delete the folder to
+clear it.
+
 Scripts reach the Radiance Cascades manager (stats, debug toggles) through `RCGIScene.Rc`; with Load
 Distance set it is replaced when the loaded volumes change, so read it each time rather than keeping it. Scenes made
 before this version, with an `RCGIManager` node, keep working.
