@@ -97,9 +97,10 @@ public partial class RCGIManager : Node
 		set { _enabled = value; ApplyMode(); }
 	}
 
-	/// Streaming (RCGIScene.LoadDistance): which volumes this manager builds; null = all of them.
-	public Func<RCGIVolume, bool> VolumeFilter;
-	/// The volumes it was built with (for streaming: compared with the wanted set).
+	/// Streaming (RCGIScene.LoadDistance, RCGIVolume.FollowCamera): the volumes this manager builds and
+	/// the box each one covers; null = every volume at its own box.
+	public Dictionary<RCGIVolume, Aabb> Layout;
+	/// The volumes it was built with.
 	public HashSet<RCGIVolume> BuiltVolumes { get; } = [];
 	/// Drives the materials (material parameters, Mode). A streaming rebuild runs inactive next to the
 	/// active manager until it is Warm, then takes over (Activate) and the old one is freed.
@@ -328,7 +329,7 @@ public partial class RCGIManager : Node
 		CollectRegions();
 		if (_regions.Count == 0)
 		{
-			if (VolumeFilter == null)
+			if (Layout == null)
 				GD.PushWarning("RC: no RCGIVolume nodes in the scene; Radiance Cascades is disabled.");
 			else // streaming: no volume near the camera
 				ApplyMode();
@@ -407,7 +408,7 @@ public partial class RCGIManager : Node
 	{
 		var nodes = new List<RCGIVolume>();
 		foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
-			if (n is RCGIVolume v && v.IsVisibleInTree() && (VolumeFilter == null || VolumeFilter(v)))
+			if (n is RCGIVolume v && v.IsVisibleInTree() && (Layout == null || Layout.ContainsKey(v)))
 				nodes.Add(v);
 		// Highest priority first; ties: denser region first. Shaders walk regions in this order.
 		nodes.Sort((a, b) =>
@@ -415,7 +416,7 @@ public partial class RCGIManager : Node
 			int p = b.Priority.CompareTo(a.Priority);
 			return p != 0 ? p : a.ProbeSpacing.CompareTo(b.ProbeSpacing);
 		});
-		if (nodes.Count == 0 && VolumeFilter == null)
+		if (nodes.Count == 0 && Layout == null)
 		{
 			// No RCGIVolume: one around the level, probe spacing from RCGIScene.AutoProbeBudget.
 			Aabb bounds = _scene.StaticBounds().Grow(0.25f);
@@ -430,7 +431,8 @@ public partial class RCGIManager : Node
 		}
 		foreach (RCGIVolume v in nodes)
 		{
-			_regions.Add(new RegionInfo { Node = v, Name = v.Name, Priority = v.Priority, Min = v.Min, Max = v.Max,
+			Aabb box = Layout != null && Layout.TryGetValue(v, out Aabb b) ? b : new Aabb(v.Min, v.Max - v.Min);
+			_regions.Add(new RegionInfo { Node = v, Name = v.Name, Priority = v.Priority, Min = box.Position, Max = box.End,
 				Spacing = v.ProbeSpacing, Blend = v.BlendDistance });
 			BuiltVolumes.Add(v);
 		}

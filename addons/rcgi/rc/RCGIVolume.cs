@@ -61,6 +61,20 @@ public partial class RCGIVolume : Node3D
 	/// a coarse volume over the whole map that the finer room volumes fall back to.
 	[Export] public bool AlwaysLoaded;
 
+	/// Open worlds: the volume moves with the camera instead of staying where it is placed (a "clipmap":
+	/// fixed cost and memory however big the world). Each time the camera has moved FollowStep from the
+	/// volume's centre, the GI around the new centre is built in the background while the current one
+	/// keeps lighting, then takes over. Give it a coarse ProbeSpacing and a low Priority so placed room
+	/// volumes win where they exist. In the editor the outline stays at the node; the GI preview follows
+	/// the editor camera.
+	[Export] public bool FollowCamera;
+	/// How far (m) the camera moves before the volume re-centres. 0 = a quarter of its size on each axis.
+	/// Smaller = the camera stays nearer the middle, but more rebuilds.
+	[Export(PropertyHint.Range, "0,64,0.5,or_greater,suffix:m")] public float FollowStep;
+
+	/// Re-centring step per axis.
+	public Vector3 FollowSteps => FollowStep > 0f ? new Vector3(FollowStep, FollowStep, FollowStep) : _size * 0.25f;
+
 	/// Width (m) of the fade into lower-priority regions at this region's faces. Extend the region through
 	/// its bounding walls by at least this much so the fade happens inside the walls.
 	[Export(PropertyHint.Range, "0.05,4,0.05,or_greater")] public float BlendDistance = 0.5f;

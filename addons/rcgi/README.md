@@ -57,6 +57,11 @@ fraction of a second for a few rooms). Volumes unload a bit farther out than the
 volume over the whole map **Always Loaded** so that areas without a loaded fine volume still get GI.
 0 (default) keeps every volume loaded.
 
+Open areas: tick **Follow Camera** on a volume and it moves with the camera (a clipmap), so cost and
+memory stay fixed however big the world is. When the camera is **Follow Step** from its centre (default a
+quarter of its size) it re-centres, built in the background like the streaming above. Use a coarse
+probe spacing and a low priority; placed room volumes still win where they exist.
+
 Scripts reach the Radiance Cascades manager (stats, debug toggles) through `RCGIScene.Rc`; with Load
 Distance set it is replaced when the loaded volumes change, so read it each time rather than keeping it. Scenes made
 before this version, with an `RCGIManager` node, keep working.

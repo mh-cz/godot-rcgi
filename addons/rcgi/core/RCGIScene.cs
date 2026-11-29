@@ -529,11 +529,11 @@ public partial class RCGIScene : Node
 				if (n is RCGIManager existing)
 				{
 					Rc = existing;
-					existing.VolumeFilter = StreamFilter([]);
+					existing.Layout = WantedLayout(null);
 					existing.Attach(this);
 					return;
 				}
-		Rc = new RCGIManager { Name = "RCGIManager", VolumeFilter = StreamFilter([]) };
+		Rc = new RCGIManager { Name = "RCGIManager", Layout = WantedLayout(null) };
 		Rc.Attach(this); // before AddChild: its _Ready starts it
 		AddChild(Rc);
 	}
@@ -553,19 +553,37 @@ public partial class RCGIScene : Node
 		return GetViewport()?.GetCamera3D();
 	}
 
-	/// The volumes to have loaded now (null = all: streaming off). `loaded` are kept out to the unload
-	/// distance.
-	private HashSet<RCGIVolume> WantedVolumes(HashSet<RCGIVolume> loaded)
+	/// The volumes to have built now and the box each covers (null = every volume at its own box:
+	/// nothing streams). `built` is the current layout: loaded volumes are kept out to the unload
+	/// distance, a camera-following volume keeps its centre until the camera is FollowStep away.
+	private Dictionary<RCGIVolume, Aabb> WantedLayout(Dictionary<RCGIVolume, Aabb> built)
 	{
-		if (LoadDistance <= 0f)
+		var volumes = new List<RCGIVolume>();
+		bool follow = false;
+		foreach (Node n in GetTree().GetNodesInGroup(RCGIVolume.Group))
+			if (n is RCGIVolume v && v.IsVisibleInTree())
+			{
+				volumes.Add(v);
+				follow |= v.FollowCamera;
+			}
+		if (LoadDistance <= 0f && !follow)
 			return null;
 		Camera3D cam = StreamCamera();
-		var wanted = new HashSet<RCGIVolume>();
+		var wanted = new Dictionary<RCGIVolume, Aabb>();
 		float unload = LoadDistance + Mathf.Max(4f, LoadDistance * 0.25f);
-		foreach (Node n in GetTree().GetNodesInGroup(RCGIVolume.Group))
+		foreach (RCGIVolume v in volumes)
 		{
-			if (n is not RCGIVolume v || !v.IsVisibleInTree())
+			if (v.FollowCamera)
+			{
+				wanted[v] = FollowBox(v, cam, built != null && built.TryGetValue(v, out Aabb prev) ? prev : null);
 				continue;
+			}
+			var own = new Aabb(v.Min, v.Max - v.Min);
+			if (LoadDistance <= 0f || v.AlwaysLoaded)
+			{
+				wanted[v] = own;
+				continue;
+			}
 			// No camera (yet): only the AlwaysLoaded ones; the rest follow once there is one.
 			float d = float.PositiveInfinity;
 			if (cam != null)
@@ -573,16 +591,39 @@ public partial class RCGIScene : Node
 				Vector3 p = cam.GlobalPosition;
 				d = p.DistanceTo(p.Clamp(v.Min, v.Max));
 			}
-			if (v.AlwaysLoaded || d <= LoadDistance || (loaded.Contains(v) && d <= unload))
-				wanted.Add(v);
+			if (d <= LoadDistance || (built != null && built.ContainsKey(v) && d <= unload))
+				wanted[v] = own;
 		}
 		return wanted;
 	}
 
-	private Func<RCGIVolume, bool> StreamFilter(HashSet<RCGIVolume> loaded)
+	/// A camera-following volume's box: centred on the camera snapped to FollowSteps; the previous centre
+	/// is kept while the camera is within 3/4 of a step of it (no back and forth at a step boundary).
+	private static Aabb FollowBox(RCGIVolume v, Camera3D cam, Aabb? prev)
 	{
-		HashSet<RCGIVolume> wanted = WantedVolumes(loaded);
-		return wanted == null ? null : wanted.Contains;
+		Vector3 size = v.Size, step = v.FollowSteps;
+		Vector3 p = cam?.GlobalPosition ?? v.GlobalPosition;
+		if (prev is Aabb b)
+		{
+			Vector3 c = b.GetCenter(), off = (p - c).Abs();
+			if (b.Size.IsEqualApprox(size) && off.X <= step.X * 0.75f && off.Y <= step.Y * 0.75f && off.Z <= step.Z * 0.75f)
+				return b;
+		}
+		var center = new Vector3(Mathf.Round(p.X / step.X) * step.X, Mathf.Round(p.Y / step.Y) * step.Y,
+			Mathf.Round(p.Z / step.Z) * step.Z);
+		return new Aabb(center - size * 0.5f, size);
+	}
+
+	private static bool SameLayout(Dictionary<RCGIVolume, Aabb> a, Dictionary<RCGIVolume, Aabb> b)
+	{
+		if (a == null || b == null)
+			return a == b;
+		if (a.Count != b.Count)
+			return false;
+		foreach (var (v, box) in a)
+			if (!b.TryGetValue(v, out Aabb other) || !other.Position.IsEqualApprox(box.Position) || !other.Size.IsEqualApprox(box.Size))
+				return false;
+		return true;
 	}
 
 	/// Every 0.25 s: when the wanted volumes differ from the active manager's, build a manager for them
@@ -603,10 +644,10 @@ public partial class RCGIScene : Node
 		if (_streamTimer < 0.25)
 			return;
 		_streamTimer = 0;
-		HashSet<RCGIVolume> wanted = WantedVolumes(Rc.BuiltVolumes);
-		if (wanted == null ? Rc.VolumeFilter == null : wanted.SetEquals(Rc.BuiltVolumes))
+		Dictionary<RCGIVolume, Aabb> wanted = WantedLayout(Rc.Layout);
+		if (SameLayout(wanted, Rc.Layout))
 			return;
-		_pendingRc = new RCGIManager { Name = "RCGIManagerNext", Active = false, VolumeFilter = wanted == null ? null : wanted.Contains };
+		_pendingRc = new RCGIManager { Name = "RCGIManagerNext", Active = false, Layout = wanted };
 		_pendingRc.Attach(this);
 		AddChild(_pendingRc, false, InternalMode.Back);
 	}
@@ -620,7 +661,7 @@ public partial class RCGIScene : Node
 		Rc.Activate();
 		old.QueueFree();
 		GD.Print($"RC: streaming: {Rc.BuiltVolumes.Count} volumes loaded " +
-			$"({string.Join(", ", Rc.BuiltVolumes.Select(v => v.Name.ToString()))})");
+			$"({string.Join(", ", Rc.BuiltVolumes.Select(v => v.FollowCamera && Rc.Layout != null && Rc.Layout.TryGetValue(v, out Aabb b) ? $"{v.Name} at {b.GetCenter()}" : v.Name.ToString()))})");
 	}
 
 	/// "Generate GI volumes" (editor): see GenerateVolumesButton.
