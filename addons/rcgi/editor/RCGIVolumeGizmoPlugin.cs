@@ -2,8 +2,11 @@
 using Godot;
 using System.Collections.Generic;
 
-/// RCGIVolume gizmo: invisible click edges along the region's box (click the outline to select the node)
-/// and six face handles that resize the region while keeping the opposite face in place (undoable).
+/// RCGIVolume gizmo:
+/// - click a volume's box (its faces or outline) in the 3D view to select it; the "RC volumes" toggle in
+///   the 3D toolbar turns face picking off when volumes are in the way of clicking level geometry;
+/// - a selected volume shows tinted faces and six face dots: drag a dot to move that face (the opposite
+///   one stays), hold Ctrl to snap it to a 0.25 m grid; undoable.
 /// The visible outline is drawn by RCGIVolume itself, so it shows even without this plugin.
 [Tool]
 public partial class RCGIVolumeGizmoPlugin : EditorNode3DGizmoPlugin
@@ -12,10 +15,16 @@ public partial class RCGIVolumeGizmoPlugin : EditorNode3DGizmoPlugin
 
 	public EditorUndoRedoManager UndoRedo { get; set; }
 
+	/// Faces take clicks (RCGIPlugin's toolbar toggle). Outline edges and dots always do.
+	public static bool FacesPickable = true;
+
+	private const float SnapStep = 0.25f; // m, with Ctrl held while dragging a face dot
+
 	public RCGIVolumeGizmoPlugin()
 	{
 		CreateMaterial("lines", new Color(0.3f, 1f, 0.6f), false, true); // on top: visible through walls
 		CreateHandleMaterial("handles");
+		CreateMaterial("faces", new Color(0.3f, 1f, 0.6f, 0.07f), false, false); // translucent, selected volume only
 	}
 
 	public override string _GetGizmoName() => "RCGIVolume";
@@ -53,6 +62,37 @@ public partial class RCGIVolumeGizmoPlugin : EditorNode3DGizmoPlugin
 		}
 		gizmo.AddCollisionSegments(lines.ToArray());
 
+		// The six faces, as triangles: clickable (when enabled) and, while selected, drawn tinted.
+		var faces = new List<Vector3>();
+		void Quad(Vector3 a, Vector3 b, Vector3 c, Vector3 d)
+		{
+			faces.Add(toLocal * a); faces.Add(toLocal * b); faces.Add(toLocal * c);
+			faces.Add(toLocal * a); faces.Add(toLocal * c); faces.Add(toLocal * d);
+		}
+		for (int axis = 0; axis < 3; axis++)
+			for (int side = -1; side <= 1; side += 2)
+			{
+				int u = (axis + 1) % 3, w = (axis + 2) % 3;
+				Vector3 Corner(float su, float sw)
+				{
+					var p = Vector3.Zero;
+					p[axis] = side * h[axis];
+					p[u] = su * h[u];
+					p[w] = sw * h[w];
+					return p;
+				}
+				Quad(Corner(-1, -1), Corner(1, -1), Corner(1, 1), Corner(-1, 1));
+			}
+		var faceMesh = new ArrayMesh();
+		var arrays = new Godot.Collections.Array();
+		arrays.Resize((int)Mesh.ArrayType.Max);
+		arrays[(int)Mesh.ArrayType.Vertex] = faces.ToArray();
+		faceMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays);
+		if (FacesPickable)
+			gizmo.AddCollisionTriangles(faceMesh.GenerateTriangleMesh());
+		if (EditorInterface.Singleton.GetSelection().GetSelectedNodes().Contains(v))
+			gizmo.AddMesh(faceMesh, GetMaterial("faces", gizmo));
+
 		var handles = new Vector3[6];
 		for (int i = 0; i < 6; i++)
 		{
@@ -87,6 +127,8 @@ public partial class RCGIVolumeGizmoPlugin : EditorNode3DGizmoPlugin
 		Vector3[] closest = Geometry3D.GetClosestPointsBetweenSegments(
 			center - dir * 10000f, center + dir * 10000f, rayFrom, rayFrom + rayDir * 10000f);
 		float face = (closest[0] - center).Dot(dir); // dragged face, relative to the current centre
+		if (Input.IsKeyPressed(Key.Ctrl))
+			face = Mathf.Snapped(center[axis] + face, SnapStep) - center[axis]; // snap the face's world position
 
 		// Keep the opposite face where it is.
 		float opposite = -sign * v.Size[axis] * 0.5f;
@@ -111,7 +153,7 @@ public partial class RCGIVolumeGizmoPlugin : EditorNode3DGizmoPlugin
 			}
 			return;
 		}
-		UndoRedo.CreateAction("Resize RC region");
+		UndoRedo.CreateAction("Resize RC volume");
 		UndoRedo.AddDoProperty(v, "Size", v.Size);
 		UndoRedo.AddDoProperty(v, "global_position", v.GlobalPosition);
 		UndoRedo.AddUndoProperty(v, "Size", oldSize);

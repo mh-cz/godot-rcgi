@@ -26,6 +26,12 @@ Real-time global illumination for Redot / Godot 4 (C#, Forward+ or Mobile render
    and spaced for the Quality's probe budget, with smaller rooms (corridors) winning at doorways. Edit or
    add volumes freely; Ctrl+Z undoes the generation.
 
+Editing volumes in the 3D view (plugin enabled):
+- click a volume's box to select it (the **RC volumes** toggle in the 3D toolbar turns this off when
+  volumes are in the way of clicking level geometry; outlines and dots still work);
+- a selected volume shows tinted faces and six dots: drag a dot to move that face, the opposite face
+  stays; hold **Ctrl** to snap the face to 0.25 m. Ctrl+Z undoes.
+
 Building the level:
 - Meshes need `StandardMaterial3D` / `ORMMaterial3D`; RCGIScene swaps them for the GI material at start.
   `BoxMesh` instances are traced as exact boxes (cheapest), any other mesh as triangles.
