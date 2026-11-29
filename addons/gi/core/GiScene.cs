@@ -85,9 +85,9 @@ public partial class GiScene : Node
 	// All of these can be changed while the game runs (HUD toggles, or the Remote scene tree's inspector).
 	[ExportSubgroup("Look")]
 	/// Multiplier on RC's indirect light at the surface.
-	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float Energy = 1.5f;
+	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float Energy = 1f;
 	/// Indirect at each bounce; reflectance (albedo x this) is capped at 0.95.
-	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float BounceEnergy = 2f;
+	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float BounceEnergy = 1f;
 	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
 	/// Keep them below half the thinnest wall's thickness.
 	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.25f;
