@@ -574,6 +574,7 @@ public partial class RCGIScene : Node
 				Size = box.Size,
 				ProbeSpacing = spacing,
 				Priority = i + 1,
+				BlendDistance = VolumeMargin,
 			};
 			ur.AddDoMethod(container, Node.MethodName.AddChild, v, true);
 			ur.AddDoProperty(v, Node.PropertyName.Owner, sceneRoot);
@@ -607,6 +608,7 @@ public partial class RCGIScene : Node
 		foreach (Node c in rooms.GetChildren())
 			if (VolumeBounds(c) is Aabb box)
 				found.Add((c.Name, Snap(box, 0.25f)));
+		// Ground-slab check and room count on the fitted boxes; the margin is added at the end.
 		// A ground plane or roof slab under / over several rooms isn't a room: leave it to the rooms' volumes.
 		if (found.Count > 2)
 			found = found.FindAll(f => f.Box.Size.Y >= 1.5f
@@ -625,6 +627,11 @@ public partial class RCGIScene : Node
 				all = all.Merge(f.Box);
 			found = [("Level", all)];
 		}
+		// Each volume reaches VolumeMargin past its geometry, fading out over that margin: walls seen from
+		// outside then lie fully inside the volume. Fitted tight, a wall's outer face sat in the volume's
+		// fade band and took part of its light from probes that barely see it - dark smears beside doors.
+		for (int i = 0; i < found.Count; i++)
+			found[i] = (found[i].Name, found[i].Box.Grow(VolumeMargin));
 		total = 0f;
 		foreach (var f in found)
 			total += f.Box.Size.X * f.Box.Size.Y * f.Box.Size.Z;
@@ -634,6 +641,9 @@ public partial class RCGIScene : Node
 		bySize.Sort((a, b) => (b.Box.Size.X * b.Box.Size.Y * b.Box.Size.Z).CompareTo(a.Box.Size.X * a.Box.Size.Y * a.Box.Size.Z));
 		return bySize;
 	}
+
+	/// How far generated volumes reach past their room's geometry, and their BlendDistance (m).
+	private const float VolumeMargin = 1.5f;
 
 	/// `box` grown outward to multiples of `step`: small edits to a room then don't shift its whole probe grid.
 	private static Aabb Snap(Aabb box, float step)

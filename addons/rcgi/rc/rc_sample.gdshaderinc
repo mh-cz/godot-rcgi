@@ -177,6 +177,14 @@ vec3 rc_region_debug(vec3 P) {
 	return color;
 }
 
+// How much a region's sample can be trusted, from its total probe weight (rgb/a of the sample): near
+// zero where its probes are nearly all behind walls or disabled - e.g. on the outside of a room whose
+// volume ends just past its walls. Such a region hands the point over to the next one instead of
+// shading it with its few, dark, barely visible probes.
+float rc_region_confidence(float w) {
+	return smoothstep(0.01, 0.15, w);
+}
+
 // Returns rgb = irradiance, a = 1 if some region covers the point with usable probes.
 // Regions are sorted by priority; each takes its share (fading out over its blend distance at its
 // faces) of what higher-priority regions left.
@@ -199,7 +207,7 @@ vec4 rc_sample(vec3 P, vec3 N, vec3 S, vec3 V) {
 		}
 		vec3 e = min(P - bmin, bmax - P);
 		float edge = smoothstep(0.0, 1.0, min(e.x, min(e.y, e.z)) / max(r0.w, 1e-3));
-		float take = remaining * max(edge, 1e-3);
+		float take = remaining * max(edge * rc_region_confidence(s.a), 1e-3);
 		result += s.rgb * take;
 		remaining -= take;
 	}

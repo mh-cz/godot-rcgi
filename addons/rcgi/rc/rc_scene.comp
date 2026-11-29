@@ -92,6 +92,14 @@ vec4 sample_region(int e, vec3 P, vec3 N, vec3 V) {
 	return wsum > 1e-5 ? vec4(sum / wsum, wsum) : vec4(0.0);
 }
 
+// How much a region's sample can be trusted, from its total probe weight (rgb/a of the sample): near
+// zero where its probes are nearly all behind walls or disabled - e.g. on the outside of a room whose
+// volume ends just past its walls. Such a region hands the point over to the next one instead of
+// shading it with its few, dark, barely visible probes.
+float region_confidence(float w) {
+	return smoothstep(0.01, 0.15, w);
+}
+
 // Same algorithm as rc_sample() in rc_sample.gdshaderinc. Regions are sorted by priority; each takes
 // its share (fading out over its blend distance at its faces) of what higher-priority regions left.
 vec3 sample_rc(vec3 P, vec3 N, vec3 V) {
@@ -110,7 +118,7 @@ vec3 sample_rc(vec3 P, vec3 N, vec3 V) {
 		}
 		vec3 e = min(P - bmin, bmax - P);
 		float edge = smoothstep(0.0, 1.0, min(e.x, min(e.y, e.z)) / max(region_blend(r), 1e-3));
-		float take = remaining * max(edge, 1e-3);
+		float take = remaining * max(edge * region_confidence(s.a), 1e-3);
 		result += s.rgb * take;
 		remaining -= take;
 	}
@@ -122,16 +130,20 @@ vec3 sample_rc(vec3 P, vec3 N, vec3 V) {
 // Keeps the multi-bounce feedback loop identical across regions, so overlapping fine regions don't
 // amplify their small differences (with reflectance near 1 the loop multiplies indirect light ~4-5x).
 vec3 sample_rc_base(vec3 P, vec3 N, vec3 V) {
+	vec4 best = vec4(0.0);
 	for (int r = region_count() - 1; r >= 0; r--) {
 		if (any(lessThan(P, region_min(r))) || any(greaterThan(P, region_max(r)))) {
 			continue;
 		}
 		vec4 s = sample_region(region_entry0(r), P, N, V);
-		if (s.a > 1e-5) {
+		if (region_confidence(s.a) > 0.5) {
 			return s.rgb;
 		}
+		if (s.a > best.a) {
+			best = s; // no confident region: the best of the rest
+		}
 	}
-	return vec3(0.0);
+	return best.a > 1e-5 ? best.rgb : vec3(0.0);
 }
 
 // ---------------------------------------------------------------- shading

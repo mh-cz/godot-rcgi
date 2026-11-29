@@ -437,8 +437,17 @@ public partial class RCGIManager : Node
 			GD.Print($"  {region.Node.Name}: level 0 {e0.Counts.X}x{e0.Counts.Y}x{e0.Counts.Z} @ {e0.Spacing:0.##} m, " +
 				$"levels reach {belowTop.TEnd:0} m (top level: unlimited), {rays} rays, priority {region.Node.Priority}");
 		}
-		if (TotalRays > 16_000_000)
-			GD.PushWarning("RC: over 16M rays in total; ray offsets lose precision. Use coarser or smaller regions.");
+		long rayMb = TotalRays * 4 * 4 / (1024 * 1024); // raw, merged, hit and direct caches
+		if (TotalRays >= 1L << 30)
+		{
+			_layoutOk = false;
+			GD.PushError($"RC: {TotalRays} rays is too many (max ~1 billion); use coarser or smaller volumes. RC is disabled.");
+		}
+		else if (rayMb > 256)
+		{
+			GD.PushWarning($"RC: the volumes need {rayMb} MB of GPU memory for rays. A big volume covering open " +
+				"ground needs far fewer probes: give it a coarse ProbeSpacing (2-4 m) and keep fine spacing for rooms.");
+		}
 	}
 
 	/// Move level-0 probes out of geometry; disable those still inside or far from every surface.
@@ -1848,6 +1857,10 @@ public partial class RCGIManager : Node
 		_gpuReady = true;
 	}
 
+	/// An integer stored exactly in a float slot of the cascade table: its bits, with bit 30 set so the GPU
+	/// sees an ordinary (not denormal) float. rc_common.comp's c_exact() undoes it. Up to 2^30.
+	private static float ExactInt(long v) => BitConverter.Int32BitsToSingle((int)(0x40000000L | v));
+
 	/// 4 vec4 per entry; layout documented in rc_common.comp.
 	private float[] PackEntries()
 	{
@@ -1860,12 +1873,12 @@ public partial class RCGIManager : Node
 			RCGIScene.PutVec4(f, o + 4, new Vector3(e.Counts.X, e.Counts.Y, e.Counts.Z), e.DirRes);
 			f[o + 8] = e.TStart;
 			f[o + 9] = e.TEnd;
-			f[o + 10] = e.RayOffset; // exact in float up to 16.7M rays
+			f[o + 10] = ExactInt(e.RayOffset); // as floats they lost precision past 16.7M rays
 			f[o + 11] = e.ProbeCount;
-			f[o + 12] = e.LinkOffset;
+			f[o + 12] = ExactInt(e.LinkOffset);
 			f[o + 13] = e.Level;
 			f[o + 14] = e.Upper;
-			f[o + 15] = e.PdOffset;
+			f[o + 15] = ExactInt(e.PdOffset);
 		}
 		return f;
 	}

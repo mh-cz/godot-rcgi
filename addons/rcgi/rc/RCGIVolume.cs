@@ -26,6 +26,7 @@ public partial class RCGIVolume : Node3D
 		{
 			_size = new Vector3(Mathf.Max(value.X, 0.1f), Mathf.Max(value.Y, 0.1f), Mathf.Max(value.Z, 0.1f));
 			RefreshEditorView();
+			UpdateConfigurationWarnings();
 		}
 	}
 
@@ -38,6 +39,7 @@ public partial class RCGIVolume : Node3D
 		set
 		{
 			_probeSpacing = Mathf.Max(value, 0.05f);
+			UpdateConfigurationWarnings();
 			RefreshEditorView();
 		}
 	}
@@ -77,7 +79,26 @@ public partial class RCGIVolume : Node3D
 	public override void _Notification(int what)
 	{
 		if (what == NotificationTransformChanged && Engine.IsEditorHint())
+		{
 			RefreshEditorView();
+			UpdateConfigurationWarnings();
+		}
+	}
+
+	/// Editor warnings: scale / rotation (ignored) and probe counts that would need a lot of GPU memory.
+	public override string[] _GetConfigurationWarnings()
+	{
+		var warnings = new System.Collections.Generic.List<string>();
+		Basis b = GlobalBasis;
+		if (!b.Scale.IsEqualApprox(Vector3.One))
+			warnings.Add($"Node scale {b.Scale} is ignored: the region is Size ({_size}) around the node. Set Size instead, or reset the scale.");
+		if (!b.Orthonormalized().IsEqualApprox(Basis.Identity))
+			warnings.Add("Rotation is ignored: regions are axis-aligned boxes.");
+		double probes = (double)(_size.X / _probeSpacing) * (_size.Y / _probeSpacing) * (_size.Z / _probeSpacing);
+		if (probes > 1_000_000)
+			warnings.Add($"~{probes / 1e6:0.#} million level-0 probes (several hundred MB of GPU memory). For open ground " +
+				"use a coarse ProbeSpacing (2-4 m) and keep fine spacing for rooms.");
+		return warnings.ToArray();
 	}
 
 	private void RefreshEditorView()

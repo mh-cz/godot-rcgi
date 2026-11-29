@@ -31,8 +31,8 @@ params;
 // Cascade entry table, 4 vec4 per entry (RCGIManager.BuildEntries):
 //   [0] xyz world position of probe (0,0,0), w spacing
 //   [1] xyz probe counts, w direction resolution (octahedral, per side)
-//   [2] x interval start, y interval end, z first ray index, w probe count
-//   [3] x first entry in the links buffer, y level, z upper entry (-1 = top of its region),
+//   [2] x interval start, y interval end, z first ray index (exact int, c_exact), w probe count
+//   [3] x first entry in the links buffer (c_exact), y level, z upper entry (-1 = top of its region),
 //       w first global level-0 probe (probe_data / atlas index base; level 0 only)
 layout(set = 0, binding = 5, std430) restrict readonly buffer Cascades {
 	vec4 cascade_data[];
@@ -92,8 +92,13 @@ float c_t_end(int c) {
 	return cascade_data[c * 4 + 2].y;
 }
 
+// Offsets are stored as exact integer bits (RCGIManager.ExactInt): floats lose precision past 16.7M.
+int c_exact(float f) {
+	return floatBitsToInt(f) & 0x3FFFFFFF;
+}
+
 int c_ray_offset(int c) {
-	return int(cascade_data[c * 4 + 2].z + 0.5);
+	return c_exact(cascade_data[c * 4 + 2].z);
 }
 
 int c_probe_count(int c) {
@@ -101,7 +106,7 @@ int c_probe_count(int c) {
 }
 
 int c_link_offset(int c) {
-	return int(cascade_data[c * 4 + 3].x + 0.5);
+	return c_exact(cascade_data[c * 4 + 3].x);
 }
 
 int c_level(int c) {
@@ -113,7 +118,7 @@ int c_upper(int c) {
 }
 
 int c_pd_offset(int c) {
-	return int(cascade_data[c * 4 + 3].w + 0.5);
+	return c_exact(cascade_data[c * 4 + 3].w);
 }
 
 ivec3 c_probe_coords(int c, int index) {
