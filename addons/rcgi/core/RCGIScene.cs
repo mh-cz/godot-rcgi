@@ -774,6 +774,9 @@ public partial class RCGIScene : Node
 	private int _reapplyFrame, _syncFrame;
 	private readonly List<(MeshInstance3D Mi, int Surface, ShaderMaterial Sm)> _rsOverrides = [];
 	private static readonly HashSet<RCGIScene> PreviewOwners = [];
+	/// False in a freshly loaded assembly: set by the first editor frame after a C# reload (see ManagePreview).
+	private static bool _assemblyFresh;
+	private const string PreviewMeta = "rcgi_preview_copy"; // marks preview copies; engine-side, survives reloads
 
 	/// Whether the editor preview is on (RCGIPlugin's "GI preview" toggle). Kept on the main loop object, not in a C#
 	/// static, so it survives the assembly reload after a C# build.
@@ -834,6 +837,20 @@ public partial class RCGIScene : Node
 	private void ManagePreview()
 	{
 #if TOOLS
+		if (!_assemblyFresh || (_preview != null && !IsInstanceValid(_preview)))
+		{
+			// First frame after a C# reload. Godot restores this node's fields, but a preview copy can't
+			// survive it (its probe bricks, tracked meshes and overrides aren't restorable): drop every
+			// copy left in the scene and start a new one.
+			_assemblyFresh = true;
+			_preview = null;
+			foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
+				if (n is RCGIScene old && old.HasMeta(PreviewMeta) && IsInstanceValid(old))
+				{
+					old.GetParent()?.RemoveChild(old);
+					old.QueueFree();
+				}
+		}
 		Node root = EditorInterface.Singleton.GetEditedSceneRoot();
 		bool want = EditorPreviewEnabled && root != null && (root == this || root.IsAncestorOf(this));
 		if (!want)
@@ -870,6 +887,7 @@ public partial class RCGIScene : Node
 	private void StartPreview(Node root)
 	{
 		var p = new RCGIScene { Name = "RCGIEditorPreview", _isPreview = true, _previewRoot = root };
+		p.SetMeta(PreviewMeta, true);
 		CopySettings(this, p);
 		// Paths resolved against this node, made absolute for the copy (it sits one level lower).
 		Node level = LevelPath.IsEmpty ? GetParent() : GetNodeOrNull(LevelPath);
@@ -959,6 +977,8 @@ public partial class RCGIScene : Node
 	/// drops nodes that were freed without leaving the tree first.
 	public override void _Process(double delta)
 	{
+		if (Engine.IsEditorHint() && HasMeta(PreviewMeta) && !_assemblyFresh)
+			return; // a preview copy from before a C# reload: its owner removes it (ManagePreview)
 		if (Engine.IsEditorHint() && !_isPreview)
 		{
 			ManagePreview();
