@@ -66,6 +66,11 @@ memory stay fixed however big the world is. When the camera is **Follow Step** f
 quarter of its size) it re-centres, built in the background like the streaming above. Use a coarse
 probe spacing and a low priority; placed room volumes still win where they exist.
 
+Very large worlds (kilometres): float precision drops far from the origin. Move the whole world back
+toward the origin now and then (every node, volumes and camera included) and call
+`RCGIScene.ShiftOrigin(offset)` with the same offset: the GI keeps showing its lighting on the moved
+world and rebuilds at the new coordinates in the background.
+
 Scripts reach the Radiance Cascades manager (stats, debug toggles) through `RCGIScene.Rc`; with Load
 Distance set it is replaced when the loaded volumes change, so read it each time rather than keeping it. Scenes made
 before this version, with an `RCGIManager` node, keep working.

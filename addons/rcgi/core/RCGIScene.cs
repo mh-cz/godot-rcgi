@@ -588,6 +588,50 @@ public partial class RCGIScene : Node
 
 	private RCGIManager _pendingRc;
 	private double _streamTimer;
+	private bool _forceRebuild;
+	private Dictionary<RCGIVolume, Aabb> _shiftedLayout;
+
+	/// Floating origin for very large worlds: call right after moving the whole world by `offset` (every
+	/// level node, volumes, lights and the camera; typically offset = -the player's position once it is
+	/// far from the origin, so coordinates stay small and precise). The GI moves its own static data
+	/// (probe placement's distance field, terrains) the same way, keeps showing the current lighting on
+	/// the moved world (frozen), and rebuilds at the new coordinates in the background; the rebuilt GI
+	/// takes over when ready (as with LoadDistance streaming).
+	public void ShiftOrigin(Vector3 offset)
+	{
+		if (offset == Vector3.Zero || Rc == null || !IsInstanceValid(Rc))
+			return;
+		// A background build laid out probes in the old coordinates: drop it (after its worker is done
+		// reading the data moved below).
+		if (_pendingRc != null && IsInstanceValid(_pendingRc))
+		{
+			_pendingRc.WaitForSetup();
+			_pendingRc.QueueFree();
+		}
+		_pendingRc = null;
+		Rc.WaitForSetup();
+		for (int i = 0; i < _sdfBoxes.Count; i++)
+			_sdfBoxes[i] = _sdfBoxes[i] with { Center = _sdfBoxes[i].Center + offset };
+		for (int i = 0; i < _sdfEmissive.Count; i++)
+			_sdfEmissive[i] = _sdfEmissive[i] with { Center = _sdfEmissive[i].Center + offset };
+		for (int i = 0; i < _sdfEmissiveBounds.Count; i++)
+			_sdfEmissiveBounds[i] = new Aabb(_sdfEmissiveBounds[i].Position + offset, _sdfEmissiveBounds[i].Size);
+		_sdfGrid = null;
+		_emissiveGrid = null;
+		foreach (TerrainSource t in _terrains)
+			t.Terrain.Shift(offset);
+		_terrainHeightsDirty = true;
+		_terrainPackFrame = ulong.MaxValue;
+		Rc.FreezeShifted(offset);
+		if (Rc.Layout != null)
+		{
+			_shiftedLayout = new Dictionary<RCGIVolume, Aabb>();
+			foreach (var (v, box) in Rc.Layout)
+				_shiftedLayout[v] = new Aabb(box.Position + offset, box.Size);
+		}
+		_forceRebuild = true;
+		_streamTimer = 1.0; // now
+	}
 
 	/// The camera volumes are loaded around: the game's, or in the editor preview the main 3D viewport's.
 	private Camera3D StreamCamera()
@@ -690,9 +734,11 @@ public partial class RCGIScene : Node
 		if (_streamTimer < 0.25)
 			return;
 		_streamTimer = 0;
-		Dictionary<RCGIVolume, Aabb> wanted = WantedLayout(Rc.Layout);
-		if (SameLayout(wanted, Rc.Layout))
+		Dictionary<RCGIVolume, Aabb> wanted = WantedLayout(_forceRebuild ? _shiftedLayout : Rc.Layout);
+		if (!_forceRebuild && SameLayout(wanted, Rc.Layout))
 			return;
+		_forceRebuild = false;
+		_shiftedLayout = null;
 		_pendingRc = new RCGIManager { Name = "RCGIManagerNext", Active = false, Layout = wanted };
 		_pendingRc.Attach(this);
 		AddChild(_pendingRc, false, InternalMode.Back);

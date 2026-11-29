@@ -148,6 +148,20 @@ public sealed class RCGITerrain
 			MinY = MaxY = 0f;
 	}
 
+	/// Floating origin (RCGIScene.ShiftOrigin): the terrain moved by offset with the rest of the world.
+	public void Shift(Vector3 offset)
+	{
+		Origin += new Vector2(offset.X, offset.Z);
+		for (int i = 0; i < Heights.Length; i++)
+			if (Heights[i] > Hole)
+				Heights[i] += offset.Y;
+		for (int i = 0; i < TileMax.Length; i++)
+			if (TileMax[i] > Hole)
+				TileMax[i] += offset.Y;
+		MinY += offset.Y;
+		MaxY += offset.Y;
+	}
+
 	public Aabb Bounds => new(new Vector3(Origin.X, MinY, Origin.Y),
 		new Vector3((Nx - 1) * Cell, MaxY - MinY, (Nz - 1) * Cell));
 

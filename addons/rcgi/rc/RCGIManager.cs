@@ -114,6 +114,25 @@ public partial class RCGIManager : Node
 	private int _gpuFrames;
 	private System.Threading.Tasks.Task _setupTask;
 
+	private bool _frozen;
+
+	/// Origin shift (RCGIScene.ShiftOrigin): stops updating and moves what the materials sample by
+	/// `offset`, so the lighting stays on the moved world until a manager built at the new coordinates
+	/// takes over.
+	public void FreezeShifted(Vector3 offset)
+	{
+		_frozen = true;
+		for (int r = 0; r < Math.Min(_regions.Count, MaxRegions); r++)
+			foreach (int row in new[] { 0, 4, 8 }) // min, max, level-0 origin (PackRegionTexture)
+				for (int k = 0; k < 3; k++)
+					_regionTable[r * 16 + row + k] += offset[k];
+		if (Active && _regionTable.Length > 0)
+			_scene.SetMaterialParam("rc_region_table", _regionTable);
+	}
+
+	/// Blocks until a background probe layout finished (it reads the scene's static data).
+	public void WaitForSetup() => _setupTask?.Wait();
+
 	public void Activate()
 	{
 		Active = true;
@@ -2335,7 +2354,7 @@ public partial class RCGIManager : Node
 			else
 				FinishStart();
 		}
-		if (!_enabled || !_gpuReady || !_scene.GiEnabled)
+		if (_frozen || !_enabled || !_gpuReady || !_scene.GiEnabled)
 			return;
 		// Submit GI work at most once per drawn frame. When nothing is drawn (window minimised or hidden),
 		// _Process keeps running but the GPU frame doesn't advance, so the work would pile up on one frame
