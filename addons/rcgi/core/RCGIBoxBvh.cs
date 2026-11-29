@@ -5,15 +5,15 @@ using System.Collections.Generic;
 
 /// Binned-SAH BVH builder over AABBs for core/rcgi_geometry.comp. Used for the top level over boxes + mesh
 /// instances (rebuilt when primitives come or go, refitted when they only move) and for
-/// each mesh surface's triangles (MeshBlas, once at load).
+/// each mesh surface's triangles (RCGIMeshBlas, once at load).
 ///
 /// Nodes are written depth-first: an inner node's first child is the next node and Skip is the node
 /// after its subtree, so the GPU walks it without a stack. Leaves reference a contiguous range of the
 /// item order this returns (bvh_prims for the top level; triangles are stored in that order).
-public static class BoxBvh
+public static class RCGIBoxBvh
 {
 	public const int NodeStride = 32; // bytes: vec3 lo, uint skip, vec3 hi, uint leaf
-	public const int MaxNodes = 2 * GiScene.MaxPrimitives; // top level
+	public const int MaxNodes = 2 * RCGIScene.MaxPrimitives; // top level
 
 	/// Leaves hold at most this many boxes when a split is possible (box tests are cheap next to the
 	/// memory traffic of a node visit, so small leaves are fine but 1 is wasteful).

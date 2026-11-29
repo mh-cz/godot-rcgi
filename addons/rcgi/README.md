@@ -1,0 +1,46 @@
+# Radiance Cascades GI (rcgi)
+
+Real-time global illumination for Redot / Godot 4 (C#, Forward+ or Mobile renderer).
+
+## Layout
+
+| Folder    | Contents |
+|-----------|----------|
+| `core/`   | `RCGIScene` (collects geometry, lights and materials; holds the runtime settings), BVH and triangle tracing (`RCGIBoxBvh`, `RCGIMeshBlas`, `rcgi_geometry.comp`), the GI material shader (`rcgi_surface.*`), `RCGIMeshDebug`, `RCGIEditorDocs` (inspector tooltips), `RCGIPaths` |
+| `rc/`     | Radiance Cascades: `RCGIManager`, `RCGIVolume`, compute shaders, `rc_sample.gdshaderinc` |
+| `editor/` | Editor plugin: `RCGIVolume` outline gizmo with resize handles |
+
+## Setup
+
+1. Copy `addons/rcgi` into the project, build the C# solution, and enable **Radiance Cascades GI** in
+   Project Settings > Plugins (for the volume gizmos).
+2. Add a **RCGIScene** node (Add Node > RCGIScene) next to your level. That's all that's required:
+   - the level is RCGIScene's parent (everything next to and below it), the sun is the first
+     DirectionalLight3D, the sky comes from the first WorldEnvironment (override them under *Scene*);
+   - with no RCGIVolume in the scene, one volume covers the whole level automatically;
+   - Radiance Cascades starts by itself (no manager node, no node order to keep).
+3. Pick a **Quality** (Low / Medium / High / Ultra). Everything else is under *Advanced*; the inspector
+   tooltips explain each setting.
+4. Optional, for denser probes where it matters: press **Generate GI volumes** on RCGIScene. It creates one
+   RCGIVolume per room (each child of the level with geometry) under a `RCGIVolumes` node, sized to the room
+   and spaced for the Quality's probe budget, with smaller rooms (corridors) winning at doorways. Edit or
+   add volumes freely; Ctrl+Z undoes the generation.
+
+Building the level:
+- Meshes need `StandardMaterial3D` / `ORMMaterial3D`; RCGIScene swaps them for the GI material at start.
+  `BoxMesh` instances are traced as exact boxes (cheapest), any other mesh as triangles.
+- Groups: `rcgi` traces a subtree outside the level, `rcgi_ignore` leaves one out (view models, HUD props),
+  `rcgi_dynamic` on a light marks it as moving (flashlights).
+- Omni / spot lights take part unless their bake mode is Disabled; glowing (emissive) materials light
+  the level too.
+- Characters (skinned meshes) receive GI; `CharactersAffectGi` decides whether they also block and
+  bounce it (off = no flicker around them, capsule contact shadows instead).
+
+Scripts reach the Radiance Cascades manager (stats, debug toggles) through `RCGIScene.Rc`. Scenes made
+before this version, with an `RCGIManager` node, keep working.
+
+## Moving the addon
+
+Shaders are loaded from `RCGIPaths.Root` (`res://addons/rcgi`) and the material shaders `#include` that path
+literally. To put the addon elsewhere, change `RCGIPaths.Root` and the `#include` lines in
+`core/rcgi_surface.gdshader` and `core/rcgi_surface.gdshaderinc`.

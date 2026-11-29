@@ -15,7 +15,7 @@ layout(push_constant, std430) uniform Push {
 }
 pc;
 
-// This frame's work list: probe indices per cascade (bricks picked by RcManager.BuildWorkList).
+// This frame's work list: probe indices per cascade (bricks picked by RCGIManager.BuildWorkList).
 // trace, merge and irradiance only process listed probes; push constant y/z = list offset/count.
 layout(set = 0, binding = 13, std430) restrict readonly buffer WorkList {
 	int work_list[];

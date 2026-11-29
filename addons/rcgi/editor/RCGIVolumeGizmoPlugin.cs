@@ -2,30 +2,30 @@
 using Godot;
 using System.Collections.Generic;
 
-/// RcVolume gizmo: invisible click edges along the region's box (click the outline to select the node)
+/// RCGIVolume gizmo: invisible click edges along the region's box (click the outline to select the node)
 /// and six face handles that resize the region while keeping the opposite face in place (undoable).
-/// The visible outline is drawn by RcVolume itself, so it shows even without this plugin.
+/// The visible outline is drawn by RCGIVolume itself, so it shows even without this plugin.
 [Tool]
-public partial class RcVolumeGizmoPlugin : EditorNode3DGizmoPlugin
+public partial class RCGIVolumeGizmoPlugin : EditorNode3DGizmoPlugin
 {
 	private static readonly string[] HandleNames = { "+X", "-X", "+Y", "-Y", "+Z", "-Z" };
 
 	public EditorUndoRedoManager UndoRedo { get; set; }
 
-	public RcVolumeGizmoPlugin()
+	public RCGIVolumeGizmoPlugin()
 	{
 		CreateMaterial("lines", new Color(0.3f, 1f, 0.6f), false, true); // on top: visible through walls
 		CreateHandleMaterial("handles");
 	}
 
-	public override string _GetGizmoName() => "RcVolume";
+	public override string _GetGizmoName() => "RCGIVolume";
 
-	public override bool _HasGizmo(Node3D forNode3D) => forNode3D is RcVolume;
+	public override bool _HasGizmo(Node3D forNode3D) => forNode3D is RCGIVolume;
 
 	public override void _Redraw(EditorNode3DGizmo gizmo)
 	{
 		gizmo.Clear();
-		if (gizmo.GetNode3D() is not RcVolume v)
+		if (gizmo.GetNode3D() is not RCGIVolume v)
 			return;
 
 		// The region is axis-aligned in world space and ignores node rotation/scale; gizmo geometry is in
@@ -69,13 +69,13 @@ public partial class RcVolumeGizmoPlugin : EditorNode3DGizmoPlugin
 
 	public override Variant _GetHandleValue(EditorNode3DGizmo gizmo, int handleId, bool secondary)
 	{
-		var v = (RcVolume)gizmo.GetNode3D();
+		var v = (RCGIVolume)gizmo.GetNode3D();
 		return new Godot.Collections.Array { v.Size, v.GlobalPosition };
 	}
 
 	public override void _SetHandle(EditorNode3DGizmo gizmo, int handleId, bool secondary, Camera3D camera, Vector2 screenPos)
 	{
-		var v = (RcVolume)gizmo.GetNode3D();
+		var v = (RCGIVolume)gizmo.GetNode3D();
 		int axis = handleId / 2;
 		float sign = handleId % 2 == 0 ? 1f : -1f;
 		var dir = Vector3.Zero;
@@ -99,7 +99,7 @@ public partial class RcVolumeGizmoPlugin : EditorNode3DGizmoPlugin
 
 	public override void _CommitHandle(EditorNode3DGizmo gizmo, int handleId, bool secondary, Variant restore, bool cancel)
 	{
-		var v = (RcVolume)gizmo.GetNode3D();
+		var v = (RCGIVolume)gizmo.GetNode3D();
 		Godot.Collections.Array old = restore.AsGodotArray();
 		Vector3 oldSize = old[0].AsVector3(), oldPos = old[1].AsVector3();
 		if (cancel || UndoRedo == null)

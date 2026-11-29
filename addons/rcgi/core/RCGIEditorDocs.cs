@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 
 /// Inspector tooltips from the scripts' own /// comments (Redot doesn't read C# doc comments). Each script
 /// with exported settings defines
-///     public string _get_property_warning(StringName property) => EditorDocs.Describe(this, property);
+///     public string _get_property_warning(StringName property) => RCGIEditorDocs.Describe(this, property);
 /// and the inspector puts the result at the top of that property's tooltip. Its warning formatting is
 /// closed off, so the text reads as a normal description.
 ///
@@ -16,7 +16,7 @@ using System.Text.RegularExpressions;
 ///
 /// Parsing: the /// lines right above an [Export] member describe it; an [Export] member with no comment of
 /// its own, directly below another exported member, shares that one's (e.g. NormalBias / ViewBias).
-public static class EditorDocs
+public static class RCGIEditorDocs
 {
 	private static readonly Dictionary<string, (ulong Modified, Dictionary<string, string> Docs)> _cache = [];
 

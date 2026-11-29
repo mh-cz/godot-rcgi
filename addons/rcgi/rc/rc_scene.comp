@@ -1,5 +1,5 @@
 // Scene shading for the RC trace pass: omni/spot lights, sky, and last frame's level-0 irradiance of
-// every region for multi-bounce. Needs rc_regions and core/rcgi_geometry. Light layout matches GiScene.WriteLight.
+// every region for multi-bounce. Needs rc_regions and core/rcgi_geometry. Light layout matches RCGIScene.WriteLight.
 
 struct Light {
 	vec4 position_range; // xyz position, w range
@@ -12,9 +12,9 @@ layout(set = 0, binding = 8, std430) restrict readonly buffer Lights {
 	Light lights[];
 };
 
-// Sampled with hardware bilinear filtering (RcManager: linear, clamped): one fetch instead of four.
+// Sampled with hardware bilinear filtering (RCGIManager: linear, clamped): one fetch instead of four.
 layout(set = 0, binding = 3) uniform sampler2D irradiance_atlas;
-// Nearest-filtered sampler (RcManager): read with textureGather, see load_visibility_factor.
+// Nearest-filtered sampler (RCGIManager): read with textureGather, see load_visibility_factor.
 layout(set = 0, binding = 4) uniform sampler2D visibility_atlas;
 
 vec3 sky(vec3 d) {

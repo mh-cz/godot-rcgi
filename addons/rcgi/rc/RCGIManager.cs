@@ -7,8 +7,8 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using RDUniforms = Godot.Collections.Array<Godot.RDUniform>;
 
-/// World-space 3D Radiance Cascades over any number of RcVolume regions. Boxes, lights and level
-/// materials come from the GiScene node.
+/// World-space 3D Radiance Cascades over any number of RCGIVolume regions. Boxes, lights and level
+/// materials come from the RCGIScene node.
 ///
 /// Each region has its own cascade stack: level l has cell-centred probes with spacing
 /// region.ProbeSpacing * 2^l and (DirectionResolution * 2^l)^2 directions (octahedral), rays over
@@ -31,7 +31,7 @@ using RDUniforms = Godot.Collections.Array<Godot.RDUniform>;
 ///     start is behind a wall from this ray's end (parallax). Both are cached masks, computed at start
 ///     (spread over frames) and recomputed only near boxes that moved.
 /// Region layout is fixed after _Ready; box transforms, lights and emission are live.
-public partial class RcManager : Node
+public partial class RCGIManager : Node
 {
 	private const int ProbeDataWidth = 1024; // must match RC_PROBE_DATA_WIDTH in rc_sample.gdshaderinc
 	private const int MaxTextureSize = 16384;
@@ -40,7 +40,7 @@ public partial class RcManager : Node
 	private const int BrickSize = 4;
 	private const float TopRayLength = 10000f; // "infinite" interval end of each region's top level
 
-	// All settings live on GiScene (the one node users add; it starts this manager). The probe layout
+	// All settings live on RCGIScene (the one node users add; it starts this manager). The probe layout
 	// is copied once at start: buffers and shaders are built for it.
 	public int Cascades { get; private set; }
 	public int DirectionResolution { get; private set; }
@@ -52,7 +52,7 @@ public partial class RcManager : Node
 	public float FarFromSurface { get; private set; }
 	public float KeepAboveFloor { get; private set; }
 
-	// Runtime settings live on GiScene (Radiance Cascades group); these forward to it.
+	// Runtime settings live on RCGIScene (Radiance Cascades group); these forward to it.
 	public bool UseVisibility { get => Scene?.UseVisibility ?? true; set { if (Scene != null) Scene.UseVisibility = value; } }
 	public bool SmoothVisibility { get => Scene?.SmoothVisibility ?? true; set { if (Scene != null) Scene.SmoothVisibility = value; } }
 	public bool UseMergeLinks { get => Scene?.UseMergeLinks ?? true; set { if (Scene != null) Scene.UseMergeLinks = value; } }
@@ -88,7 +88,7 @@ public partial class RcManager : Node
 
 	private bool _enabled = true;
 	/// Radiance Cascades on/off at runtime (debug HUD). Off = the materials fall back to the engine's
-	/// ambient light. GiScene.GiEnabled is the user-facing switch.
+	/// ambient light. RCGIScene.GiEnabled is the user-facing switch.
 	public bool Enabled
 	{
 		get => _enabled;
@@ -144,7 +144,7 @@ public partial class RcManager : Node
 
 	private sealed class RegionInfo
 	{
-		public RcVolume Node;
+		public RCGIVolume Node;
 		public Vector3 Min, Max;
 		public float Spacing;
 		public float Blend;
@@ -203,7 +203,7 @@ public partial class RcManager : Node
 	private const int ModeBounce = 2; // only bounce changed: cached hit + cached direct + bounce
 	private const int ModeCount = 3;
 
-	private GiScene _scene;
+	private RCGIScene _scene;
 	private readonly List<RegionInfo> _regions = [];
 	private Entry[] _entries = [];
 	private int _tilesPerRow = 1, _rows = 1; // irradiance / visibility atlas layout (active probes only)
@@ -259,11 +259,11 @@ public partial class RcManager : Node
 	private bool _gpuReady;
 
 	/// Also used before _Ready (the HUD may read the forwarded settings first).
-	private GiScene Scene => _scene;
+	private RCGIScene Scene => _scene;
 	private bool _started;
 
-	/// Called by GiScene once it has collected the scene (before or after this node's _Ready).
-	public void Attach(GiScene scene)
+	/// Called by RCGIScene once it has collected the scene (before or after this node's _Ready).
+	public void Attach(RCGIScene scene)
 	{
 		_scene = scene;
 		if (IsInsideTree() && IsNodeReady())
@@ -295,7 +295,7 @@ public partial class RcManager : Node
 		CollectRegions();
 		if (_regions.Count == 0)
 		{
-			GD.PushWarning("RC: no RcVolume nodes in the scene; Radiance Cascades is disabled.");
+			GD.PushWarning("RC: no RCGIVolume nodes in the scene; Radiance Cascades is disabled.");
 			_layoutOk = false;
 			return;
 		}
@@ -331,7 +331,7 @@ public partial class RcManager : Node
 		BuildBricks();
 
 		_probeDataTexture = ImageTexture.CreateFromImage(Image.CreateFromData(
-			ProbeDataWidth, _probeData.Length / 4 / ProbeDataWidth, false, Image.Format.Rgbaf, GiScene.ToBytes(_probeData)));
+			ProbeDataWidth, _probeData.Length / 4 / ProbeDataWidth, false, Image.Format.Rgbaf, RCGIScene.ToBytes(_probeData)));
 		float[] regionTexels = PackRegionTexture();
 		_regionTable = new float[MaxRegions * 16];
 		Array.Copy(regionTexels, _regionTable, Math.Min(regionTexels.Length, _regionTable.Length));
@@ -344,9 +344,9 @@ public partial class RcManager : Node
 
 	private void CollectRegions()
 	{
-		var nodes = new List<RcVolume>();
+		var nodes = new List<RCGIVolume>();
 		foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
-			if (n is RcVolume v && v.IsVisibleInTree())
+			if (n is RCGIVolume v && v.IsVisibleInTree())
 				nodes.Add(v);
 		// Highest priority first; ties: denser region first. Shaders walk regions in this order.
 		nodes.Sort((a, b) =>
@@ -356,18 +356,18 @@ public partial class RcManager : Node
 		});
 		if (nodes.Count == 0)
 		{
-			// No RcVolume: one around the level, probe spacing from GiScene.AutoProbeBudget.
+			// No RCGIVolume: one around the level, probe spacing from RCGIScene.AutoProbeBudget.
 			Aabb bounds = _scene.StaticBounds().Grow(0.25f);
-			float spacing = GiScene.SpacingForBudget(bounds.Size.X * bounds.Size.Y * bounds.Size.Z, _scene.AutoProbeBudget);
-			var auto = new RcVolume { Name = "AutoVolume", Size = bounds.Size, ProbeSpacing = spacing };
+			float spacing = RCGIScene.SpacingForBudget(bounds.Size.X * bounds.Size.Y * bounds.Size.Z, _scene.AutoProbeBudget);
+			var auto = new RCGIVolume { Name = "AutoVolume", Size = bounds.Size, ProbeSpacing = spacing };
 			AddChild(auto);
 			auto.GlobalPosition = bounds.GetCenter();
 			nodes.Add(auto);
-			GD.Print($"RC: no RcVolume in the scene; covering the level automatically ({bounds.Size.X:0.#} x " +
+			GD.Print($"RC: no RCGIVolume in the scene; covering the level automatically ({bounds.Size.X:0.#} x " +
 				$"{bounds.Size.Y:0.#} x {bounds.Size.Z:0.#} m, spacing {spacing:0.##} m). Use the GI node's " +
 				"\"Generate GI volumes\" for one volume per room.");
 		}
-		foreach (RcVolume v in nodes)
+		foreach (RCGIVolume v in nodes)
 			_regions.Add(new RegionInfo { Node = v, Min = v.Min, Max = v.Max, Spacing = v.ProbeSpacing, Blend = v.BlendDistance });
 	}
 
@@ -674,9 +674,9 @@ public partial class RcManager : Node
 		if (_scene == null)
 			return;
 		if (_enabled && _layoutOk)
-			_scene.Mode = GiScene.ModeRc;
-		else if (_scene.Mode == GiScene.ModeRc)
-			_scene.Mode = GiScene.ModeOff;
+			_scene.Mode = RCGIScene.ModeRc;
+		else if (_scene.Mode == RCGIScene.ModeRc)
+			_scene.Mode = RCGIScene.ModeOff;
 	}
 
 	/// 4 texels per region for the materials: [min, blend], [max, 0], [level-0 origin, spacing],
@@ -689,10 +689,10 @@ public partial class RcManager : Node
 			RegionInfo region = _regions[r];
 			Entry e0 = _entries[region.FirstEntry];
 			int o = r * 16;
-			GiScene.PutVec4(f, o + 0, region.Min, region.Blend);
-			GiScene.PutVec4(f, o + 4, region.Max, 0);
-			GiScene.PutVec4(f, o + 8, e0.Origin, e0.Spacing);
-			GiScene.PutVec4(f, o + 12, new Vector3(e0.Counts.X, e0.Counts.Y, e0.Counts.Z), e0.PdOffset);
+			RCGIScene.PutVec4(f, o + 0, region.Min, region.Blend);
+			RCGIScene.PutVec4(f, o + 4, region.Max, 0);
+			RCGIScene.PutVec4(f, o + 8, e0.Origin, e0.Spacing);
+			RCGIScene.PutVec4(f, o + 12, new Vector3(e0.Counts.X, e0.Counts.Y, e0.Counts.Z), e0.PdOffset);
 		}
 		return f;
 	}
@@ -703,8 +703,8 @@ public partial class RcManager : Node
 		var f = new float[Math.Max(_regions.Count, 1) * 8];
 		for (int r = 0; r < _regions.Count; r++)
 		{
-			GiScene.PutVec4(f, r * 8 + 0, _regions[r].Min, _regions[r].Blend);
-			GiScene.PutVec4(f, r * 8 + 4, _regions[r].Max, _regions[r].FirstEntry);
+			RCGIScene.PutVec4(f, r * 8 + 0, _regions[r].Min, _regions[r].Blend);
+			RCGIScene.PutVec4(f, r * 8 + 4, _regions[r].Max, _regions[r].FirstEntry);
 		}
 		return f;
 	}
@@ -727,7 +727,7 @@ public partial class RcManager : Node
 	}
 
 	/// Applies Energy / biases / the visibility toggle to the materials now. Optional: _Process applies
-	/// them whenever they change (GiScene inspector, HUD, code).
+	/// them whenever they change (RCGIScene inspector, HUD, code).
 	public void ApplyTuning()
 	{
 		UpdateMaterialParams();
@@ -868,12 +868,12 @@ public partial class RcManager : Node
 		_slidingByNode.Clear();
 		_slidingNow.Clear();
 		_skinnedByNode.Clear();
-		IReadOnlyList<GiScene.BoxSource> boxes = _scene.Boxes;
-		IReadOnlyList<GiScene.MeshSource> meshes = _scene.Meshes;
+		IReadOnlyList<RCGIScene.BoxSource> boxes = _scene.Boxes;
+		IReadOnlyList<RCGIScene.MeshSource> meshes = _scene.Meshes;
 		bool first = _prevBoxTransform == null;
 		if (first)
 		{
-			int n = GiScene.MaxPrimitives;
+			int n = RCGIScene.MaxPrimitives;
 			_prevBoxTransform = new Transform3D[n];
 			_prevBoxVisible = new bool[n];
 			_prevBoxAlbedo = new Color[n];
@@ -886,7 +886,7 @@ public partial class RcManager : Node
 		{
 			bool isBox = slot < boxes.Count;
 			int m = slot - boxes.Count;
-			int k = isBox ? slot : GiScene.MaxBoxes + m;
+			int k = isBox ? slot : RCGIScene.MaxBoxes + m;
 			MeshInstance3D node = isBox ? boxes[slot].Node : meshes[m].Node;
 			bool alive = isBox ? boxes[slot].Alive && IsInstanceValid(node) : _scene.MeshTraced(m);
 			if (!alive)
@@ -1074,7 +1074,7 @@ public partial class RcManager : Node
 			MarkSwept(changed, -_scene.SunDirection, Mathf.Min(_levelExtent, maxReach), ModeRelight, maxReach, smooth);
 		if (_prevLightSig == null)
 			return;
-		for (int o = 0; o + GiScene.LightFloats <= _prevLightSig.Length; o += GiScene.LightFloats)
+		for (int o = 0; o + RCGIScene.LightFloats <= _prevLightSig.Length; o += RCGIScene.LightFloats)
 		{
 			if (_prevLightSig[o + 15] < 0.5f)
 				continue; // not contributing
@@ -1188,9 +1188,9 @@ public partial class RcManager : Node
 		{
 			for (int i = 0; i < lights.Count; i++)
 			{
-				int o = i * GiScene.LightFloats;
+				int o = i * RCGIScene.LightFloats;
 				bool moved = false, switched = false;
-				for (int k = 0; k < GiScene.LightFloats; k++)
+				for (int k = 0; k < RCGIScene.LightFloats; k++)
 				{
 					if (Mathf.IsEqualApprox(sig[o + k], _prevLightSig[o + k]))
 						continue;
@@ -1290,11 +1290,11 @@ public partial class RcManager : Node
 	/// A light flagged as moving: metadata rcgi_dynamic = true, or in the "rcgi_dynamic" group.
 	private static bool IsDynamicLight(Light3D light)
 	{
-		return IsInstanceValid(light) && (light.IsInGroup(GiScene.DynamicLightGroup)
-			|| (light.HasMeta(GiScene.DynamicLightGroup) && light.GetMeta(GiScene.DynamicLightGroup).AsBool()));
+		return IsInstanceValid(light) && (light.IsInGroup(RCGIScene.DynamicLightGroup)
+			|| (light.HasMeta(RCGIScene.DynamicLightGroup) && light.GetMeta(RCGIScene.DynamicLightGroup).AsBool()));
 	}
 
-	/// The space a packed light (GiScene.WriteLight layout at f[o]) can light: its range cube, or for a
+	/// The space a packed light (RCGIScene.WriteLight layout at f[o]) can light: its range cube, or for a
 	/// spot light the bounding box of its cone (apex, the cap's rim, and the range sphere wherever a
 	/// world axis points into the cone).
 	private static Aabb LightRegion(float[] f, int o)
@@ -1735,23 +1735,23 @@ public partial class RcManager : Node
 		_visPipeline = _rd.ComputePipelineCreate(_visShader);
 
 		_paramsBuffer = _rd.UniformBufferCreate(ParamsFloats * 4);
-		byte[] cascadeBytes = GiScene.ToBytes(PackEntries());
+		byte[] cascadeBytes = RCGIScene.ToBytes(PackEntries());
 		_cascadeBuffer = _rd.StorageBufferCreate((uint)cascadeBytes.Length, cascadeBytes);
-		byte[] regionBytes = GiScene.ToBytes(PackRegionBuffer());
+		byte[] regionBytes = RCGIScene.ToBytes(PackRegionBuffer());
 		_regionBuffer = _rd.StorageBufferCreate((uint)regionBytes.Length, regionBytes);
-		byte[] probeBytes = GiScene.ToBytes(_probeData);
+		byte[] probeBytes = RCGIScene.ToBytes(_probeData);
 		_probeDataBuffer = _rd.StorageBufferCreate((uint)probeBytes.Length, probeBytes);
-		_boxBuffer = _rd.StorageBufferCreate((uint)(GiScene.MaxBoxes * GiScene.BoxStride));
-		_bvhBuffer = _rd.StorageBufferCreate((uint)(BoxBvh.MaxNodes * BoxBvh.NodeStride));
-		_bvhPrimBuffer = _rd.StorageBufferCreate((uint)(GiScene.MaxPrimitives * 4));
-		_instanceBuffer = _rd.StorageBufferCreate((uint)(GiScene.MaxMeshInstances * GiScene.InstanceStride));
+		_boxBuffer = _rd.StorageBufferCreate((uint)(RCGIScene.MaxBoxes * RCGIScene.BoxStride));
+		_bvhBuffer = _rd.StorageBufferCreate((uint)(RCGIBoxBvh.MaxNodes * RCGIBoxBvh.NodeStride));
+		_bvhPrimBuffer = _rd.StorageBufferCreate((uint)(RCGIScene.MaxPrimitives * 4));
+		_instanceBuffer = _rd.StorageBufferCreate((uint)(RCGIScene.MaxMeshInstances * RCGIScene.InstanceStride));
 		// Mesh BVHs + triangles: fixed capacity, filled as mesh surfaces get traced (BlasVersion).
-		_blasBuffer = _rd.StorageBufferCreate((uint)(2 * Math.Max(_scene.TriangleCapacity, 1) * BoxBvh.NodeStride));
-		_triBuffer = _rd.StorageBufferCreate((uint)(Math.Max(_scene.TriangleCapacity, 1) * MeshBlas.TriangleStride));
+		_blasBuffer = _rd.StorageBufferCreate((uint)(2 * Math.Max(_scene.TriangleCapacity, 1) * RCGIBoxBvh.NodeStride));
+		_triBuffer = _rd.StorageBufferCreate((uint)(Math.Max(_scene.TriangleCapacity, 1) * RCGIMeshBlas.TriangleStride));
 		// Per-ray caches for the cheap trace modes (hit box + 1, direct light); filled by the start-up full trace.
 		_hitBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
 		_directBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
-		_lightBuffer = _rd.StorageBufferCreate(GiScene.MaxLights * GiScene.LightFloats * 4);
+		_lightBuffer = _rd.StorageBufferCreate(RCGIScene.MaxLights * RCGIScene.LightFloats * 4);
 		// Raw traced rays and merged results, one uint each per ray (shared-exponent rgb + state, rc_common).
 		_rawBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
 		_mergedBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
@@ -1848,8 +1848,8 @@ public partial class RcManager : Node
 		{
 			Entry e = _entries[i];
 			int o = i * 16;
-			GiScene.PutVec4(f, o + 0, e.Origin, e.Spacing);
-			GiScene.PutVec4(f, o + 4, new Vector3(e.Counts.X, e.Counts.Y, e.Counts.Z), e.DirRes);
+			RCGIScene.PutVec4(f, o + 0, e.Origin, e.Spacing);
+			RCGIScene.PutVec4(f, o + 4, new Vector3(e.Counts.X, e.Counts.Y, e.Counts.Z), e.DirRes);
 			f[o + 8] = e.TStart;
 			f[o + 9] = e.TEnd;
 			f[o + 10] = e.RayOffset; // exact in float up to 16.7M rays
@@ -1868,7 +1868,7 @@ public partial class RcManager : Node
 		src.Append($"#define RC_N0 {DirectionResolution}\n");
 		src.Append($"#define RC_VIS {VisibilityResolution}\n");
 		foreach (string part in parts)
-			src.Append(FileAccess.GetFileAsString(part.Contains('/') ? $"{GiPaths.Root}/{part}.comp" : $"{GiPaths.Rc}/{part}.comp")).Append('\n');
+			src.Append(FileAccess.GetFileAsString(part.Contains('/') ? $"{RCGIPaths.Root}/{part}.comp" : $"{RCGIPaths.Rc}/{part}.comp")).Append('\n');
 
 		var source = new RDShaderSource { Language = RenderingDevice.ShaderLanguage.Glsl, SourceCompute = src.ToString() };
 		RDShaderSpirV spirv = _rd.ShaderCompileSpirVFromSource(source);
@@ -2143,12 +2143,12 @@ public partial class RcManager : Node
 		f[1] = lightCount;
 		f[2] = _entries.Length;
 		f[3] = _tilesPerRow;
-		GiScene.PutVec4(f, 4, _scene.SunDirection, _scene.SunOn ? 1 : 0);
-		GiScene.PutColor(f, 8, _scene.SunColor, 1);
+		RCGIScene.PutVec4(f, 4, _scene.SunDirection, _scene.SunOn ? 1 : 0);
+		RCGIScene.PutColor(f, 8, _scene.SunColor, 1);
 		_scene.GetSky(out Color top, out Color horizon, out Color ground);
-		GiScene.PutColor(f, 12, top, 1);
-		GiScene.PutColor(f, 16, horizon, 1);
-		GiScene.PutColor(f, 20, ground, 1);
+		RCGIScene.PutColor(f, 12, top, 1);
+		RCGIScene.PutColor(f, 16, horizon, 1);
+		RCGIScene.PutColor(f, 20, ground, 1);
 		f[24] = NormalBias;
 		f[25] = ViewBias;
 		f[26] = BounceEnergy;
@@ -2162,7 +2162,7 @@ public partial class RcManager : Node
 		f[34] = BounceFromBaseRegion ? 1 : 0;
 		f[35] = CharacterClearance;
 		f[36] = _scene.PrimitiveCount;
-		return GiScene.ToBytes(f);
+		return RCGIScene.ToBytes(f);
 	}
 
 	// ---------------------------------------------------------------- teardown

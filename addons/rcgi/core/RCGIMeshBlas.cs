@@ -6,7 +6,7 @@ using System.Threading.Tasks;
 
 /// Bottom-level BVH of one mesh surface for core/rcgi_geometry.comp: built once at load in the mesh's local
 /// space and shared by every MeshInstance3D that uses that surface.
-public sealed class MeshBlas
+public sealed class RCGIMeshBlas
 {
 	public const int TriangleStride = 48; // bytes: vec4 v0, vec4 e1, vec4 e2
 	/// Hit ids keep 21 bits for the triangle (rcgi_geometry.comp).
@@ -14,11 +14,11 @@ public sealed class MeshBlas
 	/// AABB padding (m) so float error in the slab test never culls a grazing hit on a flat triangle.
 	private const float Pad = 1e-4f;
 
-	public int NodeBase; // first node in the shared node buffer (moves when GiScene compacts the buffers)
+	public int NodeBase; // first node in the shared node buffer (moves when RCGIScene compacts the buffers)
 	public int TriBase; // first triangle in the shared triangle buffer (likewise)
 	public int NodeCount;
 	public int TriCount;
-	/// Live traced pieces using this BVH (GiScene); at 0 its space can be reclaimed.
+	/// Live traced pieces using this BVH (RCGIScene); at 0 its space can be reclaimed.
 	public int Users;
 	public Vector3 Lo, Hi; // mesh-space bounds
 
@@ -31,7 +31,7 @@ public sealed class MeshBlas
 
 	/// Appends the surface's BVH nodes and triangles (leaf order) to the shared buffers. Returns null
 	/// (with a reason) when the surface can't be traced.
-	public static MeshBlas Build(Mesh mesh, int surface, List<byte> nodeBuffer, List<byte> triBuffer, out string error)
+	public static RCGIMeshBlas Build(Mesh mesh, int surface, List<byte> nodeBuffer, List<byte> triBuffer, out string error)
 	{
 		if (!ReadSurface(mesh, surface, out Godot.Collections.Array _, out List<Tri> tris, out error))
 			return null;
@@ -47,10 +47,10 @@ public sealed class MeshBlas
 	/// weight on its vertices, `mapPieces` groups binds into pieces (e.g. small bones into their parent),
 	/// and each piece's triangles get their own BVH in the piece's space, so an instance placed at the
 	/// piece bone's pose follows the animation. Returns piece -> BVH.
-	public static Dictionary<int, MeshBlas> BuildSkinned(Mesh mesh, int surface, PieceMapper mapPieces,
+	public static Dictionary<int, RCGIMeshBlas> BuildSkinned(Mesh mesh, int surface, PieceMapper mapPieces,
 		List<byte> nodeBuffer, List<byte> triBuffer, out string error)
 	{
-		var result = new Dictionary<int, MeshBlas>();
+		var result = new Dictionary<int, RCGIMeshBlas>();
 		if (!ReadSurface(mesh, surface, out Godot.Collections.Array arrays, out List<Tri> tris, out error))
 			return result;
 		Variant bonesVar = arrays[(int)Mesh.ArrayType.Bones], weightsVar = arrays[(int)Mesh.ArrayType.Weights];
@@ -209,7 +209,7 @@ public sealed class MeshBlas
 		public string Error;
 	}
 
-	private static MeshBlas FromTriangles(List<Tri> tris, List<byte> nodeBuffer, List<byte> triBuffer, out string error)
+	private static RCGIMeshBlas FromTriangles(List<Tri> tris, List<byte> nodeBuffer, List<byte> triBuffer, out string error)
 	{
 		Prepared p = Prepare(tris);
 		error = p.Error;
@@ -234,7 +234,7 @@ public sealed class MeshBlas
 			mhi = mhi.Max(hi[t]);
 		}
 		var order = new int[count];
-		byte[] nodes = BoxBvh.Build(lo, hi, order);
+		byte[] nodes = RCGIBoxBvh.Build(lo, hi, order);
 		var tri = new byte[count * TriangleStride];
 		Span<byte> all = tri;
 		for (int k = 0; k < count; k++)
@@ -248,13 +248,13 @@ public sealed class MeshBlas
 		return new Prepared { Nodes = nodes, Tris = tri, Count = count, Lo = mlo, Hi = mhi };
 	}
 
-	private static MeshBlas Append(Prepared p, List<byte> nodeBuffer, List<byte> triBuffer)
+	private static RCGIMeshBlas Append(Prepared p, List<byte> nodeBuffer, List<byte> triBuffer)
 	{
-		var blas = new MeshBlas
+		var blas = new RCGIMeshBlas
 		{
-			NodeBase = nodeBuffer.Count / BoxBvh.NodeStride,
+			NodeBase = nodeBuffer.Count / RCGIBoxBvh.NodeStride,
 			TriBase = triBuffer.Count / TriangleStride,
-			NodeCount = p.Nodes.Length / BoxBvh.NodeStride,
+			NodeCount = p.Nodes.Length / RCGIBoxBvh.NodeStride,
 			TriCount = p.Count,
 			Lo = p.Lo,
 			Hi = p.Hi,

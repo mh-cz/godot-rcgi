@@ -3,8 +3,8 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 
-/// The GI node: add one next to the level (Add Node > GiScene). It collects the traced scene and starts
-/// Radiance Cascades (RcManager) itself; its settings drive both.
+/// The GI node: add one next to the level (Add Node > RCGIScene). It collects the traced scene and starts
+/// Radiance Cascades (RCGIManager) itself; its settings drive both.
 ///
 /// Tracks every MeshInstance3D under LevelPath, or under a node in the "rcgi" group, with StandardMaterial3D
 /// or ORMMaterial3D materials - at start and whenever one enters or leaves the tree (spawned characters,
@@ -14,14 +14,14 @@ using System.Collections.Generic;
 /// are split into rigid per-bone pieces that follow the skeleton's pose. Boxes and mesh pieces live in
 /// stable slots (RC caches hit ids per ray), freed slots are reused. Transforms are re-read every frame,
 /// so moving boxes and meshes work. It also collects every OmniLight3D/SpotLight3D in the scene.
-/// RcManager switches the materials to its GI (Mode) once its probe layout is ready.
+/// RCGIManager switches the materials to its GI (Mode) once its probe layout is ready.
 [Tool]
-[GlobalClass] // Add Node > GiScene
-public partial class GiScene : Node
+[GlobalClass] // Add Node > RCGIScene
+public partial class RCGIScene : Node
 {
 #if TOOLS
-	/// Inspector tooltips from the /// comments above each setting (see EditorDocs).
-	public string _get_property_warning(StringName property) => EditorDocs.Describe(this, property);
+	/// Inspector tooltips from the /// comments above each setting (see RCGIEditorDocs).
+	public string _get_property_warning(StringName property) => RCGIEditorDocs.Describe(this, property);
 #endif
 
 	public const int MaxBoxes = 512;
@@ -69,10 +69,10 @@ public partial class GiScene : Node
 				ApplyQuality(value);
 		}
 	}
-	/// Editor: one RcVolume per room - each child of the level node that has geometry (descending through
+	/// Editor: one RCGIVolume per room - each child of the level node that has geometry (descending through
 	/// single-child wrappers) gets a volume fitted to its meshes, probe spacing from Quality, smaller rooms
-	/// (corridors, ducts) taking priority where they overlap. They go under a "GIVolumes" node, replacing
-	/// the previous ones; adjust them freely afterwards. Without any RcVolume the whole level is covered
+	/// (corridors, ducts) taking priority where they overlap. They go under a "RCGIVolumes" node, replacing
+	/// the previous ones; adjust them freely afterwards. Without any RCGIVolume the whole level is covered
 	/// by one automatic volume when the game starts.
 	[ExportToolButton("Generate GI volumes")]
 	public Callable GenerateVolumesButton => Callable.From(GenerateVolumes);
@@ -142,7 +142,7 @@ public partial class GiScene : Node
 	[ExportGroup("Advanced")]
 	// Everything here can change while the game runs, except "Probe layout" (read when the scene starts).
 	[ExportSubgroup("Probe layout (startup)")]
-	/// Level-0 probes the automatic volume (no RcVolume in the scene) and "Generate GI volumes" aim for;
+	/// Level-0 probes the automatic volume (no RCGIVolume in the scene) and "Generate GI volumes" aim for;
 	/// probe spacing follows from the volume (never below 0.25 m). Set by Quality.
 	[Export(PropertyHint.Range, "5000,500000,5000,or_greater")] public int AutoProbeBudget = 60000;
 	/// Cascade levels per region.
@@ -307,7 +307,7 @@ public partial class GiScene : Node
 	public enum QualityLevel { Low, Medium, High, Ultra, Custom }
 
 	/// The Radiance Cascades manager this node drives (created at start unless the scene has one).
-	public RcManager Rc { get; private set; }
+	public RCGIManager Rc { get; private set; }
 
 
 	public struct BoxSource
@@ -328,7 +328,7 @@ public partial class GiScene : Node
 		public bool Alive; // false: free slot (removed node), parked where nothing can hit it
 		public MeshInstance3D Node;
 		public int Surface;
-		public MeshBlas Blas;
+		public RCGIMeshBlas Blas;
 		public Skeleton3D Skeleton; // skinned: the BVH is in bone space and follows Bone's pose
 		public int Bone;
 		/// Open geometry: hitting a triangle from behind is a normal hit, not "inside the mesh". Set for
@@ -358,8 +358,8 @@ public partial class GiScene : Node
 	private bool _initialCollect;
 	private Node _level;
 	private readonly List<byte> _blasNodeList = [], _triangleList = [];
-	private readonly Dictionary<(Mesh, int), MeshBlas> _blasCache = [];
-	private readonly Dictionary<(Mesh, int, Skin), Dictionary<int, MeshBlas>> _skinnedCache = [];
+	private readonly Dictionary<(Mesh, int), RCGIMeshBlas> _blasCache = [];
+	private readonly Dictionary<(Mesh, int, Skin), Dictionary<int, RCGIMeshBlas>> _skinnedCache = [];
 	/// Cache keys whose BVH didn't fit TriangleCapacity: not retried until some BVH loses its last user.
 	private readonly HashSet<object> _noRoom = [];
 	private readonly Dictionary<BaseMaterial3D, ShaderMaterial> _converted = [];
@@ -456,7 +456,7 @@ public partial class GiScene : Node
 			if (n is OmniLight3D or SpotLight3D)
 				_localLights.Add((Light3D)n);
 		SetMaterialParam("rcgi_mode", EffectiveMode);
-		GD.Print($"GI scene: {_boxes.Count} boxes, {_meshes.Count} mesh pieces ({_triangleList.Count / MeshBlas.TriangleStride} of {TriangleCapacity} triangles), " +
+		GD.Print($"GI scene: {_boxes.Count} boxes, {_meshes.Count} mesh pieces ({_triangleList.Count / RCGIMeshBlas.TriangleStride} of {TriangleCapacity} triangles), " +
 			$"{_untracedTransparent} transparent surfaces lit but not traced, " +
 			$"{_localLights.Count} omni/spot lights, {_levelMaterials.Count} materials");
 		if (_skinnedBones > 0)
@@ -466,18 +466,18 @@ public partial class GiScene : Node
 		AttachRc();
 	}
 
-	/// Starts Radiance Cascades: an RcManager already in the scene (older scenes) or a new one under this
+	/// Starts Radiance Cascades: an RCGIManager already in the scene (older scenes) or a new one under this
 	/// node. Started from here, so the order of nodes in the tree doesn't matter.
 	private void AttachRc()
 	{
 		foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
-			if (n is RcManager existing)
+			if (n is RCGIManager existing)
 			{
 				Rc = existing;
 				existing.Attach(this);
 				return;
 			}
-		Rc = new RcManager { Name = "RC" };
+		Rc = new RCGIManager { Name = "RCGIManager" };
 		Rc.Attach(this); // before AddChild: its _Ready starts it
 		AddChild(Rc);
 	}
@@ -500,12 +500,12 @@ public partial class GiScene : Node
 			return;
 
 		Node parent = GetParent() ?? sceneRoot;
-		Node container = parent.GetNodeOrNull("GIVolumes");
+		Node container = parent.GetNodeOrNull("RCGIVolumes");
 		EditorUndoRedoManager ur = EditorInterface.Singleton.GetEditorUndoRedo();
 		ur.CreateAction("Generate GI volumes");
 		if (container == null)
 		{
-			container = new Node { Name = "GIVolumes" };
+			container = new Node { Name = "RCGIVolumes" };
 			ur.AddDoMethod(parent, Node.MethodName.AddChild, container, true);
 			ur.AddDoProperty(container, Node.PropertyName.Owner, sceneRoot);
 			ur.AddDoReference(container);
@@ -524,7 +524,7 @@ public partial class GiScene : Node
 		for (int i = 0; i < bySize.Count; i++)
 		{
 			var (name, box) = bySize[i];
-			var v = new RcVolume
+			var v = new RCGIVolume
 			{
 				Name = name,
 				Position = box.GetCenter(),
@@ -538,7 +538,7 @@ public partial class GiScene : Node
 			ur.AddUndoMethod(container, Node.MethodName.RemoveChild, v);
 		}
 		ur.CommitAction();
-		GD.Print($"GI: {bySize.Count} volumes under {parent.Name}/GIVolumes, probe spacing {spacing:0.##} m " +
+		GD.Print($"GI: {bySize.Count} volumes under {parent.Name}/RCGIVolumes, probe spacing {spacing:0.##} m " +
 			$"(~{total / (spacing * spacing * spacing):0} level-0 probes for AutoProbeBudget {AutoProbeBudget}).");
 #endif
 	}
@@ -574,7 +574,7 @@ public partial class GiScene : Node
 			spacing = total = 0f;
 			return null;
 		}
-		if (found.Count > RcManager.MaxRegions || found.Exists(f => f.Box.Size.X * f.Box.Size.Y * f.Box.Size.Z < 0.01f))
+		if (found.Count > RCGIManager.MaxRegions || found.Exists(f => f.Box.Size.X * f.Box.Size.Y * f.Box.Size.Z < 0.01f))
 		{
 			// Too many pieces to be rooms (or flat ones): one volume around everything instead.
 			Aabb all = found[0].Box;
@@ -603,7 +603,7 @@ public partial class GiScene : Node
 	/// "rcgi_ignore" subtrees left out); null if there are none.
 	private Aabb? VolumeBounds(Node node)
 	{
-		if (node == this || node.IsInGroup(IgnoreGroup) || node is Skeleton3D || node.Name == "GIVolumes")
+		if (node == this || node.IsInGroup(IgnoreGroup) || node is Skeleton3D || node.Name == "RCGIVolumes")
 			return null;
 		Aabb? b = null;
 		if (node is MeshInstance3D mi && mi.Mesh != null)
@@ -635,7 +635,7 @@ public partial class GiScene : Node
 		{
 			if (!_boxes[i].Alive || !IsInstanceValid(_boxes[i].Node))
 				continue;
-			BoxBvh.BoxBounds(_boxXf[i] * new Transform3D(Basis.FromScale(_boxes[i].Size), Vector3.Zero), out Vector3 lo, out Vector3 hi);
+			RCGIBoxBvh.BoxBounds(_boxXf[i] * new Transform3D(Basis.FromScale(_boxes[i].Size), Vector3.Zero), out Vector3 lo, out Vector3 hi);
 			var box = new Aabb(lo, hi - lo);
 			b = b?.Merge(box) ?? box;
 		}
@@ -712,7 +712,7 @@ public partial class GiScene : Node
 		}
 	}
 
-	/// Runs before the GI managers (GiScene comes first in the tree): registers last frame's arrivals and
+	/// Runs before the GI managers (RCGIScene comes first in the tree): registers last frame's arrivals and
 	/// drops nodes that were freed without leaving the tree first.
 	public override void _Process(double delta)
 	{
@@ -945,13 +945,13 @@ public partial class GiScene : Node
 				AddSkinnedSurface(mi, surface, src, sm);
 				continue;
 			}
-			if (!_blasCache.TryGetValue((mi.Mesh, surface), out MeshBlas blas) && !_noRoom.Contains((mi.Mesh, surface)))
+			if (!_blasCache.TryGetValue((mi.Mesh, surface), out RCGIMeshBlas blas) && !_noRoom.Contains((mi.Mesh, surface)))
 			{
 				long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
 				blas = BuildWithinCapacity(() =>
 				{
-					MeshBlas b = MeshBlas.Build(mi.Mesh, surface, _blasNodeList, _triangleList, out string error);
-					return (b == null ? null : new List<MeshBlas> { b }, error);
+					RCGIMeshBlas b = RCGIMeshBlas.Build(mi.Mesh, surface, _blasNodeList, _triangleList, out string error);
+					return (b == null ? null : new List<RCGIMeshBlas> { b }, error);
 				}, $"{mi.Name} surface {surface}", out bool noRoom)?[0];
 				_blasMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 				if (noRoom)
@@ -1020,13 +1020,13 @@ public partial class GiScene : Node
 	/// Runs a BVH build that appends to the shared node / triangle lists; rolls it back if the result
 	/// doesn't fit TriangleCapacity, then reclaims the BVHs nothing uses any more and tries once more.
 	/// Publishes the new data (BlasVersion) on success. noRoom: failed for lack of space only.
-	private List<MeshBlas> BuildWithinCapacity(Func<(List<MeshBlas>, string)> build, string what, out bool noRoom)
+	private List<RCGIMeshBlas> BuildWithinCapacity(Func<(List<RCGIMeshBlas>, string)> build, string what, out bool noRoom)
 	{
 		noRoom = false;
 		for (int attempt = 0; ; attempt++)
 		{
 			int nodes0 = _blasNodeList.Count, tris0 = _triangleList.Count;
-			(List<MeshBlas> result, string error) = build();
+			(List<RCGIMeshBlas> result, string error) = build();
 			if (result == null || result.Count == 0)
 			{
 				_blasNodeList.RemoveRange(nodes0, _blasNodeList.Count - nodes0); // partial skinned builds
@@ -1034,8 +1034,8 @@ public partial class GiScene : Node
 				GD.PushWarning($"GI: {what} is lit but not traced ({error}).");
 				return null;
 			}
-			int tris = _triangleList.Count / MeshBlas.TriangleStride;
-			int nodes = _blasNodeList.Count / BoxBvh.NodeStride;
+			int tris = _triangleList.Count / RCGIMeshBlas.TriangleStride;
+			int nodes = _blasNodeList.Count / RCGIBoxBvh.NodeStride;
 			if (tris <= TriangleCapacity && nodes <= 2 * TriangleCapacity)
 			{
 				PublishBlas();
@@ -1046,8 +1046,8 @@ public partial class GiScene : Node
 			if (attempt > 0 || !ReclaimUnused())
 			{
 				noRoom = true;
-				GD.PushWarning($"GI: {what} ({tris - tris0 / MeshBlas.TriangleStride} triangles) doesn't fit TriangleCapacity " +
-					$"({TriangleCapacity}, {tris0 / MeshBlas.TriangleStride} in use); it is lit but not traced.");
+				GD.PushWarning($"GI: {what} ({tris - tris0 / RCGIMeshBlas.TriangleStride} triangles) doesn't fit TriangleCapacity " +
+					$"({TriangleCapacity}, {tris0 / RCGIMeshBlas.TriangleStride} in use); it is lit but not traced.");
 				return null;
 			}
 		}
@@ -1069,43 +1069,43 @@ public partial class GiScene : Node
 			}
 		foreach (var key in new List<(Mesh, int, Skin)>(_skinnedCache.Keys))
 		{
-			Dictionary<int, MeshBlas> pieces = _skinnedCache[key];
+			Dictionary<int, RCGIMeshBlas> pieces = _skinnedCache[key];
 			if (pieces.Count == 0)
 				continue;
 			bool used = false;
-			foreach (MeshBlas p in pieces.Values)
+			foreach (RCGIMeshBlas p in pieces.Values)
 				used |= p.Users > 0;
 			if (used)
 				continue;
-			foreach (MeshBlas p in pieces.Values)
+			foreach (RCGIMeshBlas p in pieces.Values)
 				freedTris += p.TriCount;
 			_skinnedCache.Remove(key);
 		}
 		if (freedTris == 0)
 			return false;
 
-		var live = new List<MeshBlas>();
-		foreach (MeshBlas b in _blasCache.Values)
+		var live = new List<RCGIMeshBlas>();
+		foreach (RCGIMeshBlas b in _blasCache.Values)
 			if (b != null)
 				live.Add(b);
-		foreach (Dictionary<int, MeshBlas> pieces in _skinnedCache.Values)
+		foreach (Dictionary<int, RCGIMeshBlas> pieces in _skinnedCache.Values)
 			live.AddRange(pieces.Values);
 		live.Sort((a, b) => a.TriBase.CompareTo(b.TriBase));
 		byte[] nodes = _blasNodeList.ToArray(), tris = _triangleList.ToArray();
 		_blasNodeList.Clear();
 		_triangleList.Clear();
-		foreach (MeshBlas b in live)
+		foreach (RCGIMeshBlas b in live)
 		{
-			int nodeBase = _blasNodeList.Count / BoxBvh.NodeStride, triBase = _triangleList.Count / MeshBlas.TriangleStride;
-			_blasNodeList.AddRange(new ArraySegment<byte>(nodes, b.NodeBase * BoxBvh.NodeStride, b.NodeCount * BoxBvh.NodeStride));
-			_triangleList.AddRange(new ArraySegment<byte>(tris, b.TriBase * MeshBlas.TriangleStride, b.TriCount * MeshBlas.TriangleStride));
+			int nodeBase = _blasNodeList.Count / RCGIBoxBvh.NodeStride, triBase = _triangleList.Count / RCGIMeshBlas.TriangleStride;
+			_blasNodeList.AddRange(new ArraySegment<byte>(nodes, b.NodeBase * RCGIBoxBvh.NodeStride, b.NodeCount * RCGIBoxBvh.NodeStride));
+			_triangleList.AddRange(new ArraySegment<byte>(tris, b.TriBase * RCGIMeshBlas.TriangleStride, b.TriCount * RCGIMeshBlas.TriangleStride));
 			b.NodeBase = nodeBase;
 			b.TriBase = triBase;
 		}
 		_structureChanged = true;
 		_snapFrame = ulong.MaxValue;
 		PublishBlas();
-		GD.Print($"GI: reclaimed {freedTris} triangles of unused mesh BVHs; {_triangleList.Count / MeshBlas.TriangleStride} of {TriangleCapacity} in use.");
+		GD.Print($"GI: reclaimed {freedTris} triangles of unused mesh BVHs; {_triangleList.Count / RCGIMeshBlas.TriangleStride} of {TriangleCapacity} in use.");
 		return true;
 	}
 
@@ -1210,7 +1210,7 @@ public partial class GiScene : Node
 		return mesh is ArrayMesh am && (am.SurfaceGetFormat(surface) & Mesh.ArrayFormat.FormatBones) != 0;
 	}
 
-	/// A skinned surface: one traced piece per skin bind (rigid approximation, see MeshBlas.BuildSkinned),
+	/// A skinned surface: one traced piece per skin bind (rigid approximation, see RCGIMeshBlas.BuildSkinned),
 	/// each following its bone. Without a skeleton it is lit but not traced.
 	private void AddSkinnedSurface(MeshInstance3D mi, int surface, BaseMaterial3D src, ShaderMaterial sm)
 	{
@@ -1241,7 +1241,7 @@ public partial class GiScene : Node
 			}
 		}
 
-		if (!_skinnedCache.TryGetValue((mi.Mesh, surface, skin), out Dictionary<int, MeshBlas> pieces))
+		if (!_skinnedCache.TryGetValue((mi.Mesh, surface, skin), out Dictionary<int, RCGIMeshBlas> pieces))
 		{
 			if (_noRoom.Contains((mi.Mesh, surface, skin)))
 				return;
@@ -1249,13 +1249,13 @@ public partial class GiScene : Node
 			// Piece sizes are measured at the rest pose through the skinning chain, so where the node
 			// stands doesn't matter; its scale does (and is shared by later instances of this mesh).
 			Transform3D meshToWorld = mi.GlobalTransform;
-			Dictionary<int, MeshBlas> built = null;
-			List<MeshBlas> fitted = BuildWithinCapacity(() =>
+			Dictionary<int, RCGIMeshBlas> built = null;
+			List<RCGIMeshBlas> fitted = BuildWithinCapacity(() =>
 			{
-				built = MeshBlas.BuildSkinned(mi.Mesh, surface,
+				built = RCGIMeshBlas.BuildSkinned(mi.Mesh, surface,
 					bounds => PlanBonePieces(skeleton, bindPoses, bindBones, meshToWorld, bounds),
 					_blasNodeList, _triangleList, out string error);
-				return (built.Count > 0 ? new List<MeshBlas>(built.Values) : null, error);
+				return (built.Count > 0 ? new List<RCGIMeshBlas>(built.Values) : null, error);
 			}, $"{mi.Name} surface {surface}", out bool noRoom);
 			pieces = fitted != null ? built : [];
 			_blasMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
@@ -1311,7 +1311,7 @@ public partial class GiScene : Node
 			return shader;
 		if (key == "")
 		{
-			shader = GD.Load<Shader>(GiPaths.Core + "/rcgi_surface.gdshader");
+			shader = GD.Load<Shader>(RCGIPaths.Core + "/rcgi_surface.gdshader");
 		}
 		else
 		{
@@ -1331,7 +1331,7 @@ public partial class GiScene : Node
 				code.Append("#define GI_ALPHA_BLEND\n");
 			if (normalMap)
 				code.Append("#define GI_NORMAL_MAP\n");
-			code.Append($"#include \"{GiPaths.Core}/rcgi_surface.gdshaderinc\"\n");
+			code.Append($"#include \"{RCGIPaths.Core}/rcgi_surface.gdshaderinc\"\n");
 			shader = new Shader { Code = code.ToString() };
 		}
 		_surfaceShaders[key] = shader;
@@ -1584,7 +1584,7 @@ public partial class GiScene : Node
 	/// Mesh instance buffer (binding 19), in Meshes order: InstanceStride bytes each, laid out like a box
 	/// (world_to_local in mesh space) plus the surface's BVH node / triangle offsets.
 	public byte[] InstanceData { get { RefreshGeometry(); return _instanceData; } }
-	/// Top-level BVH node buffer (binding 15, BoxBvh.NodeStride bytes per node).
+	/// Top-level BVH node buffer (binding 15, RCGIBoxBvh.NodeStride bytes per node).
 	public byte[] BvhNodes { get { RefreshGeometry(); return _bvhNodes; } }
 	/// Top-level leaf primitive list (binding 16): uint primitive index per entry (boxes, then meshes).
 	public byte[] BvhPrims { get { RefreshGeometry(); return _bvhPrims; } }
@@ -1797,7 +1797,7 @@ public partial class GiScene : Node
 	/// World AABB of mesh instance i placed at `xf` (from MeshTransform).
 	public Aabb MeshBounds(int i, Transform3D xf)
 	{
-		MeshBlas b = _meshes[i].Blas;
+		RCGIMeshBlas b = _meshes[i].Blas;
 		return xf * new Aabb(b.Lo, b.Hi - b.Lo);
 	}
 
@@ -1931,7 +1931,7 @@ public partial class GiScene : Node
 			aliveCount++;
 			if (i < boxes)
 			{
-				BoxBvh.BoxBounds(_primXf[i], out _primLo[i], out _primHi[i]);
+				RCGIBoxBvh.BoxBounds(_primXf[i], out _primLo[i], out _primHi[i]);
 			}
 			else
 			{
@@ -1942,7 +1942,7 @@ public partial class GiScene : Node
 		}
 		if (!structural && !aliveChanged && _bvhBuilt && _bvhRefits < BvhRefitsBeforeRebuild)
 		{
-			_bvhNodes = BoxBvh.Refit(_bvhNodes, _bvhPrims, _primLo, _primHi);
+			_bvhNodes = RCGIBoxBvh.Refit(_bvhNodes, _bvhPrims, _primLo, _primHi);
 			_bvhRefits++;
 			return;
 		}
@@ -1966,7 +1966,7 @@ public partial class GiScene : Node
 			primOf[k++] = i;
 		}
 		var order = new int[aliveCount];
-		_bvhNodes = BoxBvh.Build(lo, hi, order);
+		_bvhNodes = RCGIBoxBvh.Build(lo, hi, order);
 		_bvhPrims = new byte[order.Length * 4];
 		for (int k = 0; k < order.Length; k++)
 			BinaryPrimitives.WriteInt32LittleEndian(_bvhPrims.AsSpan(k * 4), primOf[order[k]]);
@@ -1995,7 +1995,7 @@ public partial class GiScene : Node
 	/// One node that no ray enters (inverted bounds), skip = 1 = node count: traversal ends at once.
 	private static byte[] EmptyBvh()
 	{
-		var b = new byte[BoxBvh.NodeStride];
+		var b = new byte[RCGIBoxBvh.NodeStride];
 		for (int k = 0; k < 3; k++)
 		{
 			BinaryPrimitives.WriteSingleLittleEndian(b.AsSpan(k * 4), 1e30f);

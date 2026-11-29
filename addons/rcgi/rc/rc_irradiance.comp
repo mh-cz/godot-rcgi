@@ -2,7 +2,7 @@
 // weighted average over its directions, = irradiance / PI as Godot's ambient expects).
 // Alpha = probe valid (active, and not inside geometry that moved onto it).
 
-// IRR_PROBES probes per workgroup (RcManager.IrrProbesPerGroup), one thread per output texel: with
+// IRR_PROBES probes per workgroup (RCGIManager.IrrProbesPerGroup), one thread per output texel: with
 // RC_N0 = 4 a probe alone would make a 16-thread group, leaving most of a GPU wave idle. Each thread
 // loads one ray into shared memory, then sums its probe's rays from there.
 #define IRR_PROBES 4
@@ -14,7 +14,7 @@ layout(push_constant, std430) uniform Push {
 }
 pc;
 
-// This frame's work list: probe indices per cascade (bricks picked by RcManager.BuildWorkList).
+// This frame's work list: probe indices per cascade (bricks picked by RCGIManager.BuildWorkList).
 // trace, merge and irradiance only process listed probes; push constant y/z = list offset/count.
 layout(set = 0, binding = 13, std430) restrict readonly buffer WorkList {
 	int work_list[];
@@ -41,7 +41,7 @@ void main() {
 	int entry = int(flat_group()) * IRR_PROBES + slot;
 	int c = pc.job.x;
 	// Merge-list entry: probe index in the low 24 bits, this update's hysteresis x 255 in the top 8
-	// (RcManager: the global Hysteresis, or CharacterHysteresis where only characters changed things).
+	// (RCGIManager: the global Hysteresis, or CharacterHysteresis where only characters changed things).
 	int item = entry < pc.job.z ? work_list[pc.job.y + entry] : 0;
 	int probe = item & 0xFFFFFF;
 	bool live = entry < pc.job.z && probe_active(c, probe); // disabled probes have no atlas tile

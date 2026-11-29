@@ -5,13 +5,13 @@ using Godot;
 ///
 /// Regions may overlap: higher Priority wins (ties go to the denser region), fading into the next region
 /// over BlendDistance at its faces. Extend a region through the walls that bound it by at least
-/// BlendDistance so the fade happens inside the walls. Read once by RcManager when the scene starts.
+/// BlendDistance so the fade happens inside the walls. Read once by RCGIManager when the scene starts.
 ///
-/// Editor: the region draws its own outline (always visible). The "RC Tools" plugin (addons/gi, enable "GI" in Project Settings > Plugins)
+/// Editor: the region draws its own outline (always visible). The "Radiance Cascades GI" plugin (addons/rcgi, enabled in Project Settings > Plugins)
 /// adds click-to-select on the outline and face handles to resize it.
 [Tool]
 [GlobalClass]
-public partial class RcVolume : Node3D
+public partial class RCGIVolume : Node3D
 {
 	private Vector3 _size = new(10, 4, 10);
 	private float _probeSpacing = 1f;

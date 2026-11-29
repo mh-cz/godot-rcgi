@@ -1,9 +1,9 @@
 // Level material body: a minimal StandardMaterial3D replacement whose ambient light comes from the
-// Radiance Cascades (GiScene.Mode): 0 = engine ambient, 1 = Radiance Cascades.
+// Radiance Cascades (RCGIScene.Mode): 0 = engine ambient, 1 = Radiance Cascades.
 // IRRADIANCE/RADIANCE override the engine's ambient + reflection. Godot applies SDFGI and VoxelGI
 // after this, so keep them off in scenes that use RC.
 //
-// Included by rcgi_surface.gdshader (opaque, back faces culled) and by the variants GiScene builds per
+// Included by rcgi_surface.gdshader (opaque, back faces culled) and by the variants RCGIScene builds per
 // source material (shader_type + render_mode, then these defines before the include):
 //   GI_DOUBLE_SIDED  render_mode cull_disabled: back faces lit with the flipped normal
 //   GI_ALPHA_SCISSOR alpha-tested (alpha scissor / hash materials)
@@ -24,7 +24,7 @@ uniform float normal_scale = 1.0;
 #endif
 uniform int rcgi_mode = 0;
 uniform int rcgi_debug = 0;
-// Character occlusion (GiScene.UpdateCapsules, CharactersAffectGi off): 2 texels per capsule,
+// Character occlusion (RCGIScene.UpdateCapsules, CharactersAffectGi off): 2 texels per capsule,
 // (end a, radius) and (end b, 0); skipped outside the bounding sphere (xyz centre, w radius).
 uniform sampler2D rcgi_capsules : filter_nearest, repeat_disable;
 uniform int rcgi_capsule_count = 0;
@@ -32,7 +32,7 @@ uniform vec4 rcgi_capsule_bounds = vec4(0.0);
 uniform float rcgi_capsule_strength = 1.0;
 uniform bool rcgi_capsule_receive = true; // false on characters' own materials // 1 = show only the GI (indirect) light; 2 = RC region map (colour = region share)
 
-#include "res://addons/gi/rc/rc_sample.gdshaderinc"
+#include "res://addons/rcgi/rc/rc_sample.gdshaderinc"
 
 // Ambient occlusion of the capsules at P (normal N): per capsule the cosine-weighted solid angle of a
 // sphere at its closest axis point, (r / l)^2 * max(cos, 0), at most 0.6 per capsule.

@@ -1,4 +1,4 @@
-// Region table (RcManager.PackRegions), 2 vec4 per region, sorted by priority (highest first):
+// Region table (RCGIManager.PackRegions), 2 vec4 per region, sorted by priority (highest first):
 //   [0] xyz region min, w blend distance (m)
 //   [1] xyz region max, w level-0 cascade entry of the region
 

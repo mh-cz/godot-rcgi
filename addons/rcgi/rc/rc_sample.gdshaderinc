@@ -1,4 +1,4 @@
-// Radiance Cascades sampling for spatial shaders. Uniforms are set by RcManager.cs.
+// Radiance Cascades sampling for spatial shaders. Uniforms are set by RCGIManager.cs.
 // Same algorithm as sample_region()/sample_rc() in rc_scene.comp - keep them in sync.
 
 group_uniforms rc;
@@ -9,7 +9,7 @@ uniform sampler2D rc_visibility : filter_nearest, repeat_disable;
 // Per global level-0 probe (1 texel, RC_PROBE_DATA_WIDTH wide): xyz relocation offset,
 // w = atlas slot + 1 (0 = disabled). Only active probes have tiles in rc_irradiance / rc_visibility.
 uniform sampler2D rc_probe_data : filter_nearest, repeat_disable;
-// Region table, 4 vec4 per region, sorted by priority (RcManager.PackRegionTexture; RcManager.MaxRegions):
+// Region table, 4 vec4 per region, sorted by priority (RCGIManager.PackRegionTexture; RCGIManager.MaxRegions):
 //   [0] xyz min, w blend distance   [1] xyz max   [2] xyz level-0 origin, w spacing
 //   [3] xyz level-0 probe counts, w first global level-0 probe
 // A uniform array, not a texture: every pixel tests every region, and uniform reads are nearly free.
@@ -21,10 +21,10 @@ uniform int rc_tile = 4; // directions per side of a level-0 probe = atlas tile 
 uniform float rc_normal_bias = 0.25; // fraction of the region's level-0 spacing
 uniform float rc_view_bias = 0.25; // fraction of the region's level-0 spacing
 uniform bool rc_use_visibility = true; // debug: switch the per-probe visibility test off
-uniform bool rc_smooth_visibility = true; // GiScene.SmoothVisibility: 2x2 filtered test, else nearest texel
+uniform bool rc_smooth_visibility = true; // RCGIScene.SmoothVisibility: 2x2 filtered test, else nearest texel
 group_uniforms;
 
-const int RC_PROBE_DATA_WIDTH = 1024; // must match RcManager.ProbeDataWidth
+const int RC_PROBE_DATA_WIDTH = 1024; // must match RCGIManager.ProbeDataWidth
 
 vec2 rc_sign_nz(vec2 v) {
 	return vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
@@ -39,7 +39,7 @@ vec2 rc_oct_encode(vec3 dir) {
 	return p;
 }
 
-// Atlas tile of a slot: 2D Morton (Z-order) layout, so consecutive slots - which RcManager hands out in
+// Atlas tile of a slot: 2D Morton (Z-order) layout, so consecutive slots - which RCGIManager hands out in
 // 3D Morton order of the probes - fill compact squares of tiles. A lookup's 8 neighbouring probes then
 // read from one small patch of the atlas instead of several rows apart (texture-cache bound).
 int rc_morton_compact(int v) {

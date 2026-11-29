@@ -6,7 +6,7 @@
 //
 // A ray's radiance = direct (emission + sun + lamps) + bounce (last frame's RC irradiance at the hit).
 // They change at different rates, so each ray caches its hit box and its direct light, and the
-// update mode (push constant w, chosen per brick by RcManager) redoes only what changed:
+// update mode (push constant w, chosen per brick by RCGIManager) redoes only what changed:
 //   MODE_FULL    geometry nearby moved: BVH traversal, direct light, bounce
 //   MODE_RELIGHT lights / emission changed: cached hit (one box / triangle test), direct light, bounce
 //   MODE_BOUNCE  only bounce light changed: cached hit, cached direct light, bounce
@@ -18,7 +18,7 @@ layout(push_constant, std430) uniform Push {
 }
 pc;
 
-// This frame's work list: probe indices per cascade (bricks picked by RcManager.BuildWorkList).
+// This frame's work list: probe indices per cascade (bricks picked by RCGIManager.BuildWorkList).
 // trace, merge and irradiance only process listed probes; push constant y/z = list offset/count.
 layout(set = 0, binding = 13, std430) restrict readonly buffer WorkList {
 	int work_list[];

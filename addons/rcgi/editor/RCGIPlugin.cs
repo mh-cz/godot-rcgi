@@ -1,15 +1,15 @@
 #if TOOLS
 using Godot;
 
-/// Registers the RcVolume gizmo (Project Settings > Plugins > "RC Tools").
+/// Registers the RCGIVolume gizmo (Project Settings > Plugins > "RC Tools").
 [Tool]
-public partial class RcToolsPlugin : EditorPlugin
+public partial class RCGIPlugin : EditorPlugin
 {
-	private RcVolumeGizmoPlugin _gizmo;
+	private RCGIVolumeGizmoPlugin _gizmo;
 
 	public override void _EnterTree()
 	{
-		_gizmo = new RcVolumeGizmoPlugin { UndoRedo = GetUndoRedo() };
+		_gizmo = new RCGIVolumeGizmoPlugin { UndoRedo = GetUndoRedo() };
 		AddNode3DGizmoPlugin(_gizmo);
 		// Nodes already in the open scene only get gizmos from a newly added plugin when they ask for
 		// one, so ask on their behalf (deferred: the edited scene may not be set up yet).
@@ -39,21 +39,21 @@ public partial class RcToolsPlugin : EditorPlugin
 		int count = 0;
 		if (root != null)
 		{
-			if (root is RcVolume r)
+			if (root is RCGIVolume r)
 			{
 				r.UpdateGizmos();
 				count++;
 			}
 			foreach (Node n in root.FindChildren("*", "", true, false))
 			{
-				if (n is RcVolume v)
+				if (n is RCGIVolume v)
 				{
 					v.UpdateGizmos();
 					count++;
 				}
 			}
 		}
-		GD.Print($"RC Tools: gizmo active, {count} RcVolume region(s) in the open scene.");
+		GD.Print($"RC Tools: gizmo active, {count} RCGIVolume region(s) in the open scene.");
 	}
 }
 #endif

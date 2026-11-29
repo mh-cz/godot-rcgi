@@ -1,8 +1,8 @@
-// Shared by all Radiance Cascades compute passes. RcManager.cs prepends "#version 450",
+// Shared by all Radiance Cascades compute passes. RCGIManager.cs prepends "#version 450",
 // "#define RC_N0 <level-0 direction resolution>" and "#define RC_VIS <visibility map resolution>",
 // then concatenates rc_common [+ rc_regions] [+ core/rcgi_geometry [+ rc_scene]] + <pass>.
 //
-// Every RC region (RcVolume) has its own cascade stack. Each (region, level) pair is one "cascade entry"
+// Every RC region (RCGIVolume) has its own cascade stack. Each (region, level) pair is one "cascade entry"
 // c in the cascade table; passes take an entry index. Level l: probes on a cell-centred grid with
 // spacing s0 * 2^l, each tracing (n0 * 2^l)^2 directions (octahedral texel centres) over the distance
 // interval [t_start, t_end]. A direction texel (u,v) has the four children (2u..2u+1, 2v..2v+1) in the
@@ -28,7 +28,7 @@ layout(set = 0, binding = 0, std140) uniform Params {
 }
 params;
 
-// Cascade entry table, 4 vec4 per entry (RcManager.BuildEntries):
+// Cascade entry table, 4 vec4 per entry (RCGIManager.BuildEntries):
 //   [0] xyz world position of probe (0,0,0), w spacing
 //   [1] xyz probe counts, w direction resolution (octahedral, per side)
 //   [2] x interval start, y interval end, z first ray index, w probe count
@@ -38,7 +38,7 @@ layout(set = 0, binding = 5, std430) restrict readonly buffer Cascades {
 	vec4 cascade_data[];
 };
 
-// Level-0 probe data, all regions (RcManager.PlaceProbes), indexed by global level-0 probe:
+// Level-0 probe data, all regions (RCGIManager.PlaceProbes), indexed by global level-0 probe:
 // xyz relocation offset (moved out of walls), w = atlas slot + 1 for active probes, 0 = disabled.
 layout(set = 0, binding = 6, std430) restrict readonly buffer ProbeData {
 	vec4 probe_data[];
@@ -235,7 +235,7 @@ vec3 dir_from_texel(ivec2 t, int res) {
 	return oct_decode((vec2(t) + 0.5) / float(res) * 2.0 - 1.0);
 }
 
-// Atlas tile of a slot: 2D Morton (Z-order) layout, so consecutive slots - which RcManager hands out in
+// Atlas tile of a slot: 2D Morton (Z-order) layout, so consecutive slots - which RCGIManager hands out in
 // 3D Morton order of the probes - fill compact squares of tiles. A lookup's 8 neighbouring probes then
 // read from one small patch of the atlas instead of several rows apart (texture-cache bound).
 int rc_morton_compact(int v) {

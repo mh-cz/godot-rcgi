@@ -1,6 +1,6 @@
 // Traced scene geometry (boxes + triangle meshes) and ray queries for the RC passes (rc/*.comp).
 // Needs box_count() and geometry_count() (boxes + mesh instances) from the including
-// method's common file. Layouts match GiScene.RefreshGeometry / BoxBvh.
+// method's common file. Layouts match RCGIScene.RefreshGeometry / RCGIBoxBvh.
 //
 // Two-level BVH:
 //   - top level (bvh + bvh_prims): over all primitives, rebuilt on the CPU when something moves.
@@ -16,7 +16,7 @@
 //   box b:                          b                                   (b < 2^31)
 //   triangle t of mesh instance i:  0x80000000 | (i << 21) | t          (i < 1024, t < 2^21)
 //   nothing:                        GEO_NONE
-// Triangles are oriented outward (GiScene, from the vertex normals), so hitting one from behind means
+// Triangles are oriented outward (RCGIScene, from the vertex normals), so hitting one from behind means
 // the ray started inside a (closed) mesh: treated like starting inside a box. Instances flagged
 // two-sided (open meshes like clothing) skip that: a hit from behind is an ordinary surface hit,
 // shaded with the normal facing the ray (hit_normal_facing). Dynamic instances (characters) ignore hits
