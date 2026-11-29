@@ -223,7 +223,7 @@ public partial class RCGIScene : Node
 	[ExportSubgroup("Look")]
 	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
 	/// Keep them below half the thinnest wall's thickness.
-	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.25f;
+	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.13f;
 	[Export(PropertyHint.Range, "0,0.5,0.01")] public float ViewBias = 0.25f;
 	/// Bounce light at ray hits comes from the base (lowest-priority) region containing the hit, so the
 	/// multi-bounce loop is the same everywhere and overlapping fine regions don't come out brighter.
