@@ -31,6 +31,8 @@ Editing volumes in the 3D view (plugin enabled):
   volumes are in the way of clicking level geometry; outlines and dots still work);
 - a selected volume shows tinted faces and six dots: drag a dot to move that face, the opposite face
   stays; hold **Ctrl** to snap the face to 0.25 m. Ctrl+Z undoes.
+- **Show Probes** on a volume draws a dot at every level-0 probe position (its probe density); very
+  large volumes show every n-th probe.
 
 GI in the editor: the **GI preview** toggle in the 3D toolbar runs the GI in the editor viewport, live -
 move lights, boxes or doors and the light follows; changing volumes or probe-layout settings rebuilds it

@@ -61,6 +61,24 @@ public partial class RCGIVolume : Node3D
 	/// its bounding walls by at least this much so the fade happens inside the walls.
 	[Export(PropertyHint.Range, "0.05,4,0.05,or_greater")] public float BlendDistance = 0.5f;
 
+	private bool _showProbes;
+	/// Editor: a dot at every level-0 probe position (the finest probes; each coarser level has half as
+	/// many per axis), to see the probe density. Very large volumes show every n-th probe (at most 100k
+	/// dots). Not drawn in the game.
+	[Export]
+	public bool ShowProbes
+	{
+		get => _showProbes;
+		set
+		{
+			_showProbes = value;
+			RefreshEditorView();
+		}
+	}
+
+	private MultiMeshInstance3D _dots;
+	private const int MaxDots = 100_000;
+
 	public Vector3 Min => GlobalPosition - _size * 0.5f;
 	public Vector3 Max => GlobalPosition + _size * 0.5f;
 
@@ -107,10 +125,67 @@ public partial class RCGIVolume : Node3D
 			return;
 		UpdateGizmos(); // selection edges + resize handles from the RC Tools plugin
 		DrawOutline();
+		DrawProbes();
 	}
 
 	/// Wireframe of the region (axis-aligned, like the probe grid), coloured by priority, with the
 	/// level-0 probe spacing as tick marks along two bottom edges. Drawn through walls.
+	/// The level-0 probe grid as RCGIManager builds it: per axis max(2, ceil(size / spacing)) probes,
+	/// the first half a spacing in from the minimum corner.
+	private void DrawProbes()
+	{
+		if (!_showProbes)
+		{
+			_dots?.QueueFree();
+			_dots = null;
+			return;
+		}
+		if (_dots == null || !IsInstanceValid(_dots))
+		{
+			var material = new StandardMaterial3D
+			{
+				ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+				UsePointSize = true,
+				PointSize = 3f,
+				AlbedoColor = new Color(0.35f, 1f, 0.55f),
+			};
+			_dots = new MultiMeshInstance3D
+			{
+				TopLevel = true, // world positions, whatever the node's own transform
+				CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+				Multimesh = new MultiMesh
+				{
+					TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+					Mesh = new PointMesh { Material = material },
+				},
+			};
+			AddChild(_dots, false, InternalMode.Back); // no owner: never saved
+		}
+		float s = _probeSpacing;
+		var counts = new Vector3I(Mathf.Max(2, Mathf.CeilToInt(_size.X / s)), Mathf.Max(2, Mathf.CeilToInt(_size.Y / s)),
+			Mathf.Max(2, Mathf.CeilToInt(_size.Z / s)));
+		long total = (long)counts.X * counts.Y * counts.Z;
+		int stride = total <= MaxDots ? 1 : Mathf.CeilToInt(Mathf.Pow(total / (float)MaxDots, 1f / 3f));
+		var shown = new Vector3I((counts.X + stride - 1) / stride, (counts.Y + stride - 1) / stride, (counts.Z + stride - 1) / stride);
+		int n = shown.X * shown.Y * shown.Z;
+		var buffer = new float[n * 12]; // per instance: 3x4 row-major transform (identity basis + position)
+		Vector3 origin = Min + Vector3.One * (0.5f * s);
+		int k = 0;
+		for (int z = 0; z < counts.Z; z += stride)
+		for (int y = 0; y < counts.Y; y += stride)
+		for (int x = 0; x < counts.X; x += stride)
+		{
+			Vector3 p = origin + new Vector3(x, y, z) * s;
+			int o = k++ * 12;
+			buffer[o] = 1f; buffer[o + 3] = p.X;
+			buffer[o + 5] = 1f; buffer[o + 7] = p.Y;
+			buffer[o + 10] = 1f; buffer[o + 11] = p.Z;
+		}
+		_dots.GlobalTransform = Transform3D.Identity;
+		_dots.Multimesh.InstanceCount = n;
+		_dots.Multimesh.Buffer = buffer; // one call for all dots (per-instance calls are slow when dragging)
+	}
+
 	private void DrawOutline()
 	{
 		if (_outline == null)
