@@ -254,7 +254,9 @@ public partial class RcManager : Node
 	private readonly Texture2Drd _irradianceTexture = new();
 	private readonly Texture2Drd _visibilityTexture = new();
 	private ImageTexture _probeDataTexture;
-	private ImageTexture _regionTexture;
+	private float[] _regionTable = []; // vec4 array uniform, sent as a PackedFloat32Array (a PackedColorArray gets colour-converted)
+	/// Regions the material shader can read (rc_region_table: 4 vec4 each, a uniform array).
+	public const int MaxRegions = 16;
 
 	// Render-thread resources (freed in dependency order in _ExitTree)
 	private RenderingDevice _rd;
@@ -283,6 +285,11 @@ public partial class RcManager : Node
 			GD.PushWarning("RC: no RcVolume nodes in the scene; Radiance Cascades is disabled.");
 			_layoutOk = false;
 			return;
+		}
+		if (_regions.Count > MaxRegions)
+		{
+			GD.PushError($"RC: {_regions.Count} RcVolumes, at most {MaxRegions} are supported; the lowest-priority ones are ignored.");
+			_regions.RemoveRange(MaxRegions, _regions.Count - MaxRegions);
 		}
 		BuildEntries();
 
@@ -313,8 +320,8 @@ public partial class RcManager : Node
 		_probeDataTexture = ImageTexture.CreateFromImage(Image.CreateFromData(
 			ProbeDataWidth, _probeData.Length / 4 / ProbeDataWidth, false, Image.Format.Rgbaf, GiScene.ToBytes(_probeData)));
 		float[] regionTexels = PackRegionTexture();
-		_regionTexture = ImageTexture.CreateFromImage(Image.CreateFromData(
-			regionTexels.Length / 4, 1, false, Image.Format.Rgbaf, GiScene.ToBytes(regionTexels)));
+		_regionTable = new float[MaxRegions * 16];
+		Array.Copy(regionTexels, _regionTable, Math.Min(regionTexels.Length, _regionTable.Length));
 
 		UpdateMaterialParams();
 		ApplyMode();
@@ -473,23 +480,55 @@ public partial class RcManager : Node
 			});
 		}
 
-		// Active probes get consecutive atlas slots across all regions; w = slot + 1 (0 = disabled).
+		// Active probes get consecutive atlas slots, region by region in 3D Morton order of their grid
+		// position; w = slot + 1 (0 = disabled). The shaders place slots on the atlas in 2D Morton order
+		// (rc_slot_tile), so neighbouring probes' tiles sit close together: shading reads the 8 probes
+		// around a point, and with the plain row-by-row order their tiles were rows apart.
 		int slot = 0;
-		for (int gp = 0; gp < ProbeCount0; gp++)
-			if (_probeData[gp * 4 + 3] > 0.5f)
+		foreach (RegionInfo region in _regions)
+		{
+			Entry e0 = _entries[region.FirstEntry];
+			var order = new List<(ulong Key, int Gp)>();
+			for (int i = 0; i < e0.ProbeCount; i++)
+			{
+				int gp = e0.PdOffset + i;
+				if (_probeData[gp * 4 + 3] > 0.5f)
+					order.Add((Morton3(i % e0.Counts.X, (i / e0.Counts.X) % e0.Counts.Y, i / (e0.Counts.X * e0.Counts.Y)), gp));
+			}
+			order.Sort((a, b) => a.Key.CompareTo(b.Key));
+			foreach (var (_, gp) in order)
 				_probeData[gp * 4 + 3] = ++slot;
+		}
 		ActiveProbes0 = slot;
 		MovedProbes0 = moved;
 	}
 
 	/// Roughly square atlas holding one tile per ACTIVE level-0 probe.
+	private static ulong Spread3(int v)
+	{
+		ulong x = (ulong)v & 0x1FFFFF;
+		x = (x | (x << 32)) & 0x1F00000000FFFF;
+		x = (x | (x << 16)) & 0x1F0000FF0000FF;
+		x = (x | (x << 8)) & 0x100F00F00F00F00F;
+		x = (x | (x << 4)) & 0x10C30C30C30C30C3;
+		x = (x | (x << 2)) & 0x1249249249249249;
+		return x;
+	}
+
+	private static ulong Morton3(int x, int y, int z) => Spread3(x) | (Spread3(y) << 1) | (Spread3(z) << 2);
+
 	private void ComputeAtlasLayout()
 	{
 		int tile = Mathf.Max(VisibilityResolution, DirectionResolution);
 		int n = Mathf.Max(ActiveProbes0, 1);
-		_tilesPerRow = Mathf.Clamp(Mathf.CeilToInt(Mathf.Sqrt(n)), 1, MaxTextureSize / tile);
-		_rows = (n + _tilesPerRow - 1) / _tilesPerRow;
-		if (_rows * tile > MaxTextureSize)
+		// 2D Morton layout (rc_slot_tile): slots below 2^(2k) fill a 2^k x 2^k square, below 2^(2k-1) its
+		// upper half (x bits are the even ones).
+		int bits = 0;
+		while ((1L << bits) < n)
+			bits++;
+		_tilesPerRow = 1 << ((bits + 1) / 2);
+		_rows = 1 << (bits / 2);
+		if (_tilesPerRow * tile > MaxTextureSize || _rows * tile > MaxTextureSize)
 		{
 			_layoutOk = false;
 			GD.PushError($"RC: {ActiveProbes0} active level-0 probes don't fit in a {MaxTextureSize}px atlas at " +
@@ -539,6 +578,14 @@ public partial class RcManager : Node
 			}
 		}
 		LinkBricks();
+		// Every level-0 brick's bounce wake list now, in parallel: built on first use they cost a few ms
+		// on the first frame something changed (a door opening).
+		ulong tw = Time.GetTicksMsec();
+		float wakeReach = Mathf.Max(BounceWakeDistance, 0f);
+		Brick[] level0 = _bricks.Where(b => _entries[b.Entry].Level == 0).ToArray();
+		Parallel.ForEach(level0, b => b.Wakes = BuildWakeList(b, wakeReach));
+		_wakeListDistance = wakeReach;
+		GD.Print($"RC: bounce wake lists for {level0.Length} bricks in {Time.GetTicksMsec() - tw} ms");
 		if (_regions.Count > 0)
 		{
 			var all = new Aabb(_regions[0].Min, _regions[0].Max - _regions[0].Min);
@@ -642,12 +689,11 @@ public partial class RcManager : Node
 		_scene.SetMaterialParam("rc_irradiance", _irradianceTexture);
 		_scene.SetMaterialParam("rc_visibility", _visibilityTexture);
 		_scene.SetMaterialParam("rc_probe_data", _probeDataTexture);
-		_scene.SetMaterialParam("rc_regions", _regionTexture);
+		_scene.SetMaterialParam("rc_region_table", _regionTable);
 		_scene.SetMaterialParam("rc_region_count", _regions.Count);
 		_scene.SetMaterialParam("rc_vis_res", VisibilityResolution);
 		_scene.SetMaterialParam("rc_vis_range", VisibilityRange);
 		_scene.SetMaterialParam("rc_tile", DirectionResolution);
-		_scene.SetMaterialParam("rc_tiles_per_row", _tilesPerRow);
 		_scene.SetMaterialParam("rc_normal_bias", NormalBias);
 		_scene.SetMaterialParam("rc_view_bias", ViewBias);
 		_scene.SetMaterialParam("rc_use_visibility", UseVisibility);
@@ -769,6 +815,7 @@ public partial class RcManager : Node
 				Brick owner = _brickOfProbe[e][probe];
 				if (owner != null)
 					owner.MergeGen = Math.Max(owner.MergeGen, 1);
+					_mergePending = true;
 				list.Add(probe);
 				budget -= dirs;
 			}
@@ -790,6 +837,8 @@ public partial class RcManager : Node
 	{
 		_movedByNode.Clear();
 		_recolouredByNode.Clear();
+		_slidingByNode.Clear();
+		_slidingNow.Clear();
 		_skinnedByNode.Clear();
 		IReadOnlyList<GiScene.BoxSource> boxes = _scene.Boxes;
 		IReadOnlyList<GiScene.MeshSource> meshes = _scene.Meshes;
@@ -839,8 +888,20 @@ public partial class RcManager : Node
 			{
 				if (!_prevAlive[k] || _prevNode[k] != node)
 					AddToRegion(_movedByNode, key, bounds); // added (or the slot was reused)
-				else if ((xf != _prevBoxTransform[k] && !xf.IsEqualApprox(_prevBoxTransform[k])) || visible != _prevBoxVisible[k])
-					AddToRegion(_movedByNode, key, _prevBounds[k].Merge(bounds));
+				else if (visible != _prevBoxVisible[k])
+					AddToRegion(_movedByNode, key, _prevBounds[k].Merge(bounds)); // shown / hidden: at once
+				else if (xf != _prevBoxTransform[k] && !xf.IsEqualApprox(_prevBoxTransform[k]))
+				{
+					if (!isBox && meshes[m].Skeleton != null)
+					{
+						AddToRegion(_movedByNode, key, _prevBounds[k].Merge(bounds)); // characters: paced already
+					}
+					else
+					{
+						AddToRegion(_slidingByNode, key, _prevBounds[k].Merge(bounds)); // see UpdateMoving
+						AddToRegion(_slidingNow, key, bounds);
+					}
+				}
 				else if ((albedo != _prevBoxAlbedo[k] && !albedo.IsEqualApprox(_prevBoxAlbedo[k]))
 					|| (emission != _prevBoxEmission[k] && !emission.IsEqualApprox(_prevBoxEmission[k])))
 					AddToRegion(_recolouredByNode, key, bounds); // same geometry, new colour: new direct light
@@ -853,6 +914,7 @@ public partial class RcManager : Node
 			_prevBoxAlbedo[k] = albedo;
 			_prevBoxEmission[k] = emission;
 		}
+		UpdateMoving();
 		foreach (var (node, changed) in _movedByNode)
 		{
 			// Characters don't affect merge masks / visibility maps (the GPU passes skip them too).
@@ -869,6 +931,90 @@ public partial class RcManager : Node
 		}
 		foreach (Aabb changed in _recolouredByNode.Values)
 			MarkChanged(changed, ModeRelight, ChangeReach(changed));
+	}
+
+	/// Something that keeps moving (a sliding door, a lift): its area changes every frame, but redoing the
+	/// change work every frame cost more than the rest of RC together (a door: ~1 ms GPU of merge-mask and
+	/// visibility-map updates, 500k re-merges). The swept area is collected instead and handed on once the
+	/// object has moved GiStep since the last time (bricks re-trace: the GI follows within a few cm) and
+	/// MaskStep for the merge masks / visibility maps (the expensive part, only leak guards), plus at once
+	/// when it starts and when it stops.
+	private sealed class Moving
+	{
+		public Aabb Gi, Masks; // swept since the last hand-over
+		public bool GiPending, MasksPending;
+		public Aabb GiAt, MasksAt; // its bounds at the last hand-over
+		public bool Seen;
+	}
+
+	private const float GiStep = 0.05f, MaskStep = 0.25f; // m
+	private readonly Dictionary<Node, Moving> _moving = [];
+	private readonly Dictionary<Node, Aabb> _slidingByNode = [], _slidingNow = [];
+	private readonly List<Node> _stopped = [];
+
+	private void UpdateMoving()
+	{
+		foreach (var (node, swept) in _slidingByNode)
+		{
+			Aabb now = _slidingNow[node];
+			bool started = !_moving.TryGetValue(node, out Moving mv);
+			if (started)
+				_moving[node] = mv = new Moving();
+			mv.Seen = true;
+			mv.Gi = mv.GiPending ? mv.Gi.Merge(swept) : swept;
+			mv.Masks = mv.MasksPending ? mv.Masks.Merge(swept) : swept;
+			mv.GiPending = mv.MasksPending = true;
+			if (started || Shift(mv.GiAt, now) >= GiStep)
+			{
+				FlushGi(mv);
+				mv.GiAt = now;
+			}
+			if (started || Shift(mv.MasksAt, now) >= MaskStep)
+			{
+				FlushMasks(mv);
+				mv.MasksAt = now;
+			}
+		}
+		_stopped.Clear();
+		foreach (var (node, mv) in _moving)
+		{
+			if (mv.Seen)
+			{
+				mv.Seen = false;
+				continue;
+			}
+			FlushGi(mv); // stopped: catch up with where it ended
+			FlushMasks(mv);
+			_stopped.Add(node);
+		}
+		foreach (Node node in _stopped)
+			_moving.Remove(node);
+	}
+
+	private void FlushGi(Moving mv)
+	{
+		if (!mv.GiPending)
+			return;
+		mv.GiPending = false;
+		float reach = ChangeReach(mv.Gi);
+		MarkChanged(mv.Gi, ModeFull, reach);
+		MarkShadowsChanged(mv.Gi, reach);
+	}
+
+	private void FlushMasks(Moving mv)
+	{
+		if (!mv.MasksPending)
+			return;
+		mv.MasksPending = false;
+		EnqueueVisibilityRegion(mv.Masks);
+		EnqueueMaskRegion(mv.Masks);
+	}
+
+	/// How far a box moved: the largest change of any face.
+	private static float Shift(Aabb a, Aabb b)
+	{
+		Vector3 d0 = (a.Position - b.Position).Abs(), d1 = (a.End - b.End).Abs();
+		return Mathf.Max(Mathf.Max(Mathf.Max(d0.X, d0.Y), d0.Z), Mathf.Max(Mathf.Max(d1.X, d1.Y), d1.Z));
 	}
 
 	private bool[] _prevAlive;
@@ -1207,7 +1353,10 @@ public partial class RcManager : Node
 		}
 		b.H = smoothing ? Mathf.Max(Hysteresis, b.SmoothH) : Hysteresis;
 		if (smoothing && b.SmoothUntil > _frame)
+		{
 			b.MergeGen = Math.Max(b.MergeGen, 1); // converge: re-merge (no trace) next frame
+			_mergePending = true;
+		}
 	}
 
 	private static float AabbDistance(Aabb a, Aabb b)
@@ -1244,19 +1393,14 @@ public partial class RcManager : Node
 		// Surfaces within about a spacing of a probe sample it.
 		Aabb area = source.Bounds.Grow(_entries[source.Entry].Spacing);
 		var list = new List<Brick>();
-		int stamp = ++_stamp;
+		var seen = new HashSet<Brick>(); // not Brick.Stamp: this runs on several threads at load
 		ForHashCells(area.Grow(reach), cell =>
 		{
 			if (!_brickHash.TryGetValue(cell, out List<Brick> cellBricks))
 				return;
 			foreach (Brick b in cellBricks)
-			{
-				if (b.Stamp == stamp)
-					continue;
-				b.Stamp = stamp;
-				if (AabbDistance(b.Bounds, area) <= Mathf.Min(_entries[b.Entry].TEnd, reach))
+				if (seen.Add(b) && AabbDistance(b.Bounds, area) <= Mathf.Min(_entries[b.Entry].TEnd, reach))
 					list.Add(b);
-			}
 		});
 		return list.ToArray();
 	}
@@ -1270,7 +1414,10 @@ public partial class RcManager : Node
 		if (_entries[b.Entry].Level > 0)
 		{
 			foreach (Brick lower in b.Below)
+			{
 				lower.MergeGen = Math.Max(lower.MergeGen, Math.Max(gen, 1));
+				_mergePending = true;
+			}
 		}
 		else if (traced && gen > 1)
 		{
@@ -1401,9 +1548,17 @@ public partial class RcManager : Node
 		RaysPerFrame = modeRays[0] + modeRays[1] + modeRays[2];
 		BricksWaiting = waiting;
 
-		if (sleep)
+		if (sleep && candidates.Count == 0 && !_mergePending)
 		{
+			RaysMergedPerFrame = 0; // nothing traced, nothing flagged: skip the walk over every brick
+			MergesWaiting = 0;
+		}
+		else if (sleep)
+		{
+			_mergePending = false; // set again by whatever flags a re-merge from here on
 			ScheduleMerges(merged);
+			if (MergesWaiting > 0)
+				_mergePending = true;
 		}
 		else
 		{
@@ -1467,6 +1622,7 @@ public partial class RcManager : Node
 	}
 
 	private readonly List<(float Score, Brick B)> _candidates = [];
+	private bool _mergePending = true; // some brick may have MergeGen > 0
 	private int[] _levelInterval = [];
 	private Vector3 _cam;
 	private List<Brick>[] _tracedBricks = [], _mergedBricks = [];

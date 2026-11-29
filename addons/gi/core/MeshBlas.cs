@@ -2,6 +2,7 @@ using Godot;
 using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 
 /// Bottom-level BVH of one mesh surface for core/gi_geometry.comp: built once at load in the mesh's local
 /// space and shared by every MeshInstance3D that uses that surface.
@@ -69,24 +70,40 @@ public sealed class MeshBlas
 		}
 
 		var byBind = new Dictionary<int, List<Tri>>();
-		var score = new Dictionary<int, float>();
+		// Per triangle: total weight per bind over its 3 vertices (at most 3 * per distinct binds; small
+		// arrays instead of a dictionary - this runs for every triangle of the character at load).
+		var scoreBind = new int[3 * per];
+		var scoreWeight = new float[3 * per];
 		foreach (Tri t in tris)
 		{
-			score.Clear();
-			foreach (int v in new[] { t.I0, t.I1, t.I2 })
+			int n = 0;
+			for (int vi = 0; vi < 3; vi++)
+			{
+				int v = vi == 0 ? t.I0 : vi == 1 ? t.I1 : t.I2;
 				for (int k = 0; k < per; k++)
 				{
 					float w = weights[v * per + k];
-					if (w > 0f)
-						score[bones[v * per + k]] = score.GetValueOrDefault(bones[v * per + k]) + w;
+					if (!(w > 0f))
+						continue;
+					int b = bones[v * per + k];
+					int j = 0;
+					while (j < n && scoreBind[j] != b)
+						j++;
+					if (j == n)
+					{
+						scoreBind[n] = b;
+						scoreWeight[n++] = 0f;
+					}
+					scoreWeight[j] += w;
 				}
+			}
 			int bind = -1;
 			float best = 0f;
-			foreach (var (b, w) in score)
-				if (w > best || (w == best && b < bind))
+			for (int j = 0; j < n; j++)
+				if (scoreWeight[j] > best || (scoreWeight[j] == best && scoreBind[j] < bind))
 				{
-					best = w;
-					bind = b;
+					best = scoreWeight[j];
+					bind = scoreBind[j];
 				}
 			if (bind < 0)
 				continue; // unweighted triangle
@@ -120,13 +137,19 @@ public sealed class MeshBlas
 				pieceTris.Add(mirrored ? new Tri { A = a, B = c, C = b } : new Tri { A = a, B = b, C = c });
 			}
 		}
-		foreach (var (piece, list) in byPiece)
+		// Each piece's BVH is independent: build them in parallel, then append in order (the buffers come
+		// out exactly as with a sequential build).
+		var pieces = new List<KeyValuePair<int, List<Tri>>>(byPiece);
+		var prepared = new Prepared[pieces.Count];
+		Parallel.For(0, pieces.Count, i => prepared[i] = Prepare(pieces[i].Value));
+		for (int i = 0; i < pieces.Count; i++)
 		{
-			MeshBlas blas = FromTriangles(list, nodeBuffer, triBuffer, out string e);
-			if (blas != null)
-				result[piece] = blas;
-			else
-				error = e;
+			if (prepared[i].Error != null)
+			{
+				error = prepared[i].Error;
+				continue;
+			}
+			result[pieces[i].Key] = Append(prepared[i], nodeBuffer, triBuffer);
 		}
 		if (result.Count == 0 && error == null)
 			error = "no weighted triangles";
@@ -177,32 +200,34 @@ public sealed class MeshBlas
 		return true;
 	}
 
+	/// One surface's BVH and triangle data, built without touching the shared buffers (thread-safe).
+	private sealed class Prepared
+	{
+		public byte[] Nodes, Tris;
+		public int Count;
+		public Vector3 Lo, Hi;
+		public string Error;
+	}
+
 	private static MeshBlas FromTriangles(List<Tri> tris, List<byte> nodeBuffer, List<byte> triBuffer, out string error)
 	{
-		error = null;
-		int count = tris.Count;
-		var v0 = new List<Vector3>(count);
-		var e1 = new List<Vector3>(count);
-		var e2 = new List<Vector3>(count);
-		foreach (Tri t in tris)
-		{
-			v0.Add(t.A);
-			e1.Add(t.B - t.A);
-			e2.Add(t.C - t.A);
-		}
-		if (count > MaxTriangles)
-		{
-			error = $"{count} triangles (max {MaxTriangles})";
-			return null;
-		}
+		Prepared p = Prepare(tris);
+		error = p.Error;
+		return p.Error == null ? Append(p, nodeBuffer, triBuffer) : null;
+	}
 
+	private static Prepared Prepare(List<Tri> tris)
+	{
+		int count = tris.Count;
+		if (count > MaxTriangles)
+			return new Prepared { Error = $"{count} triangles (max {MaxTriangles})" };
 		var lo = new Vector3[count];
 		var hi = new Vector3[count];
 		var pad = new Vector3(Pad, Pad, Pad);
-		Vector3 mlo = v0[0], mhi = v0[0];
+		Vector3 mlo = tris[0].A, mhi = tris[0].A;
 		for (int t = 0; t < count; t++)
 		{
-			Vector3 a = v0[t], b = a + e1[t], c = a + e2[t];
+			Vector3 a = tris[t].A, b = a + (tris[t].B - a), c = a + (tris[t].C - a);
 			lo[t] = a.Min(b).Min(c) - pad;
 			hi[t] = a.Max(b).Max(c) + pad;
 			mlo = mlo.Min(lo[t]);
@@ -210,28 +235,32 @@ public sealed class MeshBlas
 		}
 		var order = new int[count];
 		byte[] nodes = BoxBvh.Build(lo, hi, order);
-
-		var blas = new MeshBlas
-		{
-			NodeBase = nodeBuffer.Count / BoxBvh.NodeStride,
-			TriBase = triBuffer.Count / TriangleStride,
-			NodeCount = nodes.Length / BoxBvh.NodeStride,
-			TriCount = count,
-			Lo = mlo,
-			Hi = mhi,
-		};
-		nodeBuffer.AddRange(nodes);
 		var tri = new byte[count * TriangleStride];
 		Span<byte> all = tri;
 		for (int k = 0; k < count; k++)
 		{
-			int t = order[k];
+			Tri t = tris[order[k]];
 			Span<byte> s = all.Slice(k * TriangleStride, TriangleStride);
-			PutVec3(s, v0[t]);
-			PutVec3(s.Slice(16), e1[t]);
-			PutVec3(s.Slice(32), e2[t]);
+			PutVec3(s, t.A);
+			PutVec3(s.Slice(16), t.B - t.A);
+			PutVec3(s.Slice(32), t.C - t.A);
 		}
-		triBuffer.AddRange(tri);
+		return new Prepared { Nodes = nodes, Tris = tri, Count = count, Lo = mlo, Hi = mhi };
+	}
+
+	private static MeshBlas Append(Prepared p, List<byte> nodeBuffer, List<byte> triBuffer)
+	{
+		var blas = new MeshBlas
+		{
+			NodeBase = nodeBuffer.Count / BoxBvh.NodeStride,
+			TriBase = triBuffer.Count / TriangleStride,
+			NodeCount = p.Nodes.Length / BoxBvh.NodeStride,
+			TriCount = p.Count,
+			Lo = p.Lo,
+			Hi = p.Hi,
+		};
+		nodeBuffer.AddRange(p.Nodes);
+		triBuffer.AddRange(p.Tris);
 		return blas;
 	}
 

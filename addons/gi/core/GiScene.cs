@@ -580,6 +580,7 @@ public partial class GiScene : Node
 			return;
 		_structureChanged = true;
 		_snapFrame = ulong.MaxValue;
+		_pollAll = true;
 		BaseMaterial3D whole = SourceMaterial(mi.MaterialOverride);
 		if (mi.Mesh is BoxMesh box)
 		{
@@ -1057,28 +1058,58 @@ public partial class GiScene : Node
 		return c;
 	}
 
+	private static readonly float[] SrgbToLinearLut = BuildSrgbLut();
+
+	private static float[] BuildSrgbLut()
+	{
+		var lut = new float[256];
+		for (int i = 0; i < 256; i++)
+			lut[i] = new Color(i / 255f, 0, 0).SrgbToLinear().R;
+		return lut;
+	}
+
+	/// The smallest mip level of `img` that is still at least `minSize` px on its shorter side, as its
+	/// own image (still compressed if the texture is); the image itself if it has no mipmaps.
+	private static Image SmallMip(Image img, int minSize)
+	{
+		if (img == null || img.IsEmpty() || !img.HasMipmaps())
+			return img;
+		int w = img.GetWidth(), h = img.GetHeight(), level = 0;
+		while (Math.Min(w >> (level + 1), h >> (level + 1)) >= minSize)
+			level++;
+		if (level == 0)
+			return img;
+		byte[] data = img.GetData();
+		long start = img.GetMipmapOffset(level);
+		long end = level + 1 < img.GetMipmapCount() + 1 && img.GetMipmapOffset(level + 1) > start ? img.GetMipmapOffset(level + 1) : data.Length;
+		var mip = new byte[end - start];
+		Array.Copy(data, start, mip, 0, mip.Length);
+		Image small = Image.CreateFromData(Math.Max(w >> level, 1), Math.Max(h >> level, 1), false, img.GetFormat(), mip);
+		return small != null && !small.IsEmpty() ? small : img;
+	}
+
 	private Color TextureAverage(Texture2D tex)
 	{
 		if (_textureAverages.TryGetValue(tex, out Color cached))
 			return cached;
 		long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
 		var avg = new Color(1, 1, 1);
-		Image img = tex.GetImage();
+		Image img = SmallMip(tex.GetImage(), 64);
 		if (img != null && !img.IsEmpty() && (!img.IsCompressed() || img.Decompress() == Error.Ok))
 		{
-			// 64 x 64 samples is plenty for an average and keeps start-up fast for 4k textures.
-			const int n = 64;
-			int w = img.GetWidth(), h = img.GetHeight();
+			// The smallest mip of at least 64 px (the full 4k image decompressed and read pixel by pixel
+			// took ~100 ms at load), averaged over all its pixels in linear space, weighted by alpha.
+			if (img.GetFormat() != Image.Format.Rgba8)
+				img.Convert(Image.Format.Rgba8);
+			byte[] d = img.GetData();
 			double r = 0, g = 0, b = 0, wsum = 0;
-			for (int y = 0; y < n; y++)
-			for (int x = 0; x < n; x++)
+			for (int i = 0; i + 3 < d.Length; i += 4)
 			{
-				Color p = img.GetPixel(Math.Min((2 * x + 1) * w / (2 * n), w - 1), Math.Min((2 * y + 1) * h / (2 * n), h - 1));
-				Color l = p.SrgbToLinear();
-				r += l.R * p.A;
-				g += l.G * p.A;
-				b += l.B * p.A;
-				wsum += p.A;
+				float a = d[i + 3] / 255f;
+				r += SrgbToLinearLut[d[i]] * a;
+				g += SrgbToLinearLut[d[i + 1]] * a;
+				b += SrgbToLinearLut[d[i + 2]] * a;
+				wsum += a;
 			}
 			if (wsum > 0)
 				avg = new Color((float)(r / wsum), (float)(g / wsum), (float)(b / wsum));
@@ -1093,6 +1124,7 @@ public partial class GiScene : Node
 	}
 
 	/// Sets a parameter on every GI material, and remembers it for materials converted later.
+
 	public void SetMaterialParam(string name, Variant value)
 	{
 		_materialParams[name] = value;
@@ -1164,18 +1196,23 @@ public partial class GiScene : Node
 				if ((seen[i >> 6] & bit) != 0)
 					continue;
 				seen[i >> 6] |= bit;
-				best = Mathf.Min(best, ObbDistance(_sdfBoxes[i], p));
+				best = MathF.Min(best, ObbDistance(_sdfBoxes[i], p));
 			}
 		}
 		return best;
 	}
 
-	private static float ObbDistance(Obb b, Vector3 p)
+	private static float ObbDistance(in Obb b, Vector3 p)
 	{
-		Vector3 q = (b.InvRotation * (p - b.Center)).Abs() - b.Half;
-		float outside = new Vector3(Mathf.Max(q.X, 0), Mathf.Max(q.Y, 0), Mathf.Max(q.Z, 0)).Length();
-		float inside = Mathf.Min(Mathf.Max(q.X, Mathf.Max(q.Y, q.Z)), 0);
-		return outside + inside;
+		// Plain floats (called up to ~125 times per probe at load; Godot's Basis / Vector3 helpers were
+		// most of the placement time).
+		float dx = p.X - b.Center.X, dy = p.Y - b.Center.Y, dz = p.Z - b.Center.Z;
+		Basis r = b.InvRotation;
+		float qx = MathF.Abs(r.Row0.X * dx + r.Row0.Y * dy + r.Row0.Z * dz) - b.Half.X;
+		float qy = MathF.Abs(r.Row1.X * dx + r.Row1.Y * dy + r.Row1.Z * dz) - b.Half.Y;
+		float qz = MathF.Abs(r.Row2.X * dx + r.Row2.Y * dy + r.Row2.Z * dz) - b.Half.Z;
+		float ox = MathF.Max(qx, 0f), oy = MathF.Max(qy, 0f), oz = MathF.Max(qz, 0f);
+		return MathF.Sqrt(ox * ox + oy * oy + oz * oz) + MathF.Min(MathF.Max(qx, MathF.Max(qy, qz)), 0f);
 	}
 
 	private const float SdfGridCell = 2f; // m
@@ -1308,6 +1345,10 @@ public partial class GiScene : Node
 
 	private ulong _snapFrame = ulong.MaxValue;
 	private Transform3D[] _boxXf = [];
+	private int[] _boxIdle = []; // frames since box i's transform / visibility last changed (capped)
+	private bool _pollAll = true;
+	private int _pollPhase;
+	private const int BoxHotFrames = 300, ColdPollEvery = 4;
 	private bool[] _primVisible = [];
 	private Color[] _primAlbedo = [], _primEmission = [];
 	private float[] _lightSig = [];
@@ -1328,14 +1369,37 @@ public partial class GiScene : Node
 			_primEmission = new Color[prims];
 		}
 		if (_boxXf.Length != boxes)
+		{
 			_boxXf = new Transform3D[boxes];
+			_boxIdle = new int[boxes];
+			_pollAll = true;
+		}
+		// Engine reads are the cost here. Boxes that changed in the last BoxHotFrames frames are read every
+		// frame; the rest (walls, furniture) a quarter per frame, so a box that starts moving after
+		// standing still is seen within ColdPollEvery - 1 frames.
+		bool all = _pollAll;
+		_pollAll = false;
+		_pollPhase = (_pollPhase + 1) % ColdPollEvery;
 		for (int i = 0; i < boxes; i++)
 		{
 			BoxSource b = _boxes[i];
 			bool alive = b.Alive && IsInstanceValid(b.Node);
-			bool visible = alive && b.Node.IsVisibleInTree();
+			bool visible = false;
 			if (alive)
-				_boxXf[i] = b.Node.GlobalTransform;
+			{
+				if (all || _boxIdle[i] < BoxHotFrames || i % ColdPollEvery == _pollPhase)
+				{
+					Transform3D xf = b.Node.GlobalTransform;
+					visible = b.Node.IsVisibleInTree();
+					bool changed = all || xf != _boxXf[i] || visible != _primVisible[i];
+					_boxIdle[i] = changed ? 0 : Math.Min(_boxIdle[i] + 1, BoxHotFrames);
+					_boxXf[i] = xf;
+				}
+				else
+				{
+					visible = _primVisible[i];
+				}
+			}
 			_primVisible[i] = visible;
 			TracedColors(visible, b.Albedo, b.Emission, b.EmissionEnergy, out _primAlbedo[i], out _primEmission[i]);
 		}
@@ -1467,6 +1531,8 @@ public partial class GiScene : Node
 		bool structural = _structureChanged || _primXf.Length != prims || _boxData.Length != boxes * BoxStride
 			|| _instanceData.Length != meshes * InstanceStride;
 		_structureChanged = false;
+		if (_boxRaw.Length != boxes)
+			_boxRaw = new Transform3D[boxes];
 		if (_primXf.Length != prims)
 		{
 			_primXf = new Transform3D[prims];
@@ -1487,8 +1553,19 @@ public partial class GiScene : Node
 				? _boxes[i].Alive && IsInstanceValid(_boxes[i].Node)
 				: MeshTraced(i - boxes);
 			Transform3D xf = default;
-			if (alive)
-				xf = isBox ? _boxXf[i] * new Transform3D(Basis.FromScale(_boxes[i].Size), Vector3.Zero) : MeshTransform(i - boxes);
+			if (alive && isBox)
+			{
+				Transform3D raw = _boxXf[i];
+				if (!structural && _primAlive[i] && raw == _boxRaw[i])
+					xf = _primXf[i]; // unchanged: skip rebuilding the scaled transform
+				else
+					xf = raw * new Transform3D(Basis.FromScale(_boxes[i].Size), Vector3.Zero);
+				_boxRaw[i] = raw;
+			}
+			else if (alive)
+			{
+				xf = MeshTransform(i - boxes);
+			}
 			bool dirty = structural;
 			if (alive != _primAlive[i])
 			{
@@ -1607,6 +1684,7 @@ public partial class GiScene : Node
 	private int _bvhRefits;
 	private bool _bvhBuilt;
 	private bool[] _primAlive = [];
+	private Transform3D[] _boxRaw = []; // box node transforms the packed _primXf were built from
 	private Color[] _packedAlbedo = [], _packedEmission = [];
 	private Vector3[] _primLo = [], _primHi = [];
 	private readonly List<int> _dirtyPrims = [];

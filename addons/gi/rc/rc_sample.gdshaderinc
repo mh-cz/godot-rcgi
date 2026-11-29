@@ -9,15 +9,15 @@ uniform sampler2D rc_visibility : filter_nearest, repeat_disable;
 // Per global level-0 probe (1 texel, RC_PROBE_DATA_WIDTH wide): xyz relocation offset,
 // w = atlas slot + 1 (0 = disabled). Only active probes have tiles in rc_irradiance / rc_visibility.
 uniform sampler2D rc_probe_data : filter_nearest, repeat_disable;
-// Region table, 4 texels per region, sorted by priority (RcManager.PackRegionTexture):
+// Region table, 4 vec4 per region, sorted by priority (RcManager.PackRegionTexture; RcManager.MaxRegions):
 //   [0] xyz min, w blend distance   [1] xyz max   [2] xyz level-0 origin, w spacing
 //   [3] xyz level-0 probe counts, w first global level-0 probe
-uniform sampler2D rc_regions : filter_nearest, repeat_disable;
+// A uniform array, not a texture: every pixel tests every region, and uniform reads are nearly free.
+uniform vec4 rc_region_table[64];
 uniform int rc_region_count = 0;
 uniform int rc_vis_res = 12;
 uniform float rc_vis_range = 2.0; // fraction of the region's level-0 spacing
 uniform int rc_tile = 4; // directions per side of a level-0 probe = atlas tile size
-uniform int rc_tiles_per_row = 1; // atlas tiles per row (irradiance and visibility)
 uniform float rc_normal_bias = 0.25; // fraction of the region's level-0 spacing
 uniform float rc_view_bias = 0.25; // fraction of the region's level-0 spacing
 uniform bool rc_use_visibility = true; // debug: switch the per-probe visibility test off
@@ -38,24 +38,45 @@ vec2 rc_oct_encode(vec3 dir) {
 	return p;
 }
 
+// Atlas tile of a slot: 2D Morton (Z-order) layout, so consecutive slots - which RcManager hands out in
+// 3D Morton order of the probes - fill compact squares of tiles. A lookup's 8 neighbouring probes then
+// read from one small patch of the atlas instead of several rows apart (texture-cache bound).
+int rc_morton_compact(int v) {
+	uint x = uint(v) & 0x55555555u;
+	x = (x | (x >> 1u)) & 0x33333333u;
+	x = (x | (x >> 2u)) & 0x0F0F0F0Fu;
+	x = (x | (x >> 4u)) & 0x00FF00FFu;
+	x = (x | (x >> 8u)) & 0x0000FFFFu;
+	return int(x);
+}
+
+ivec2 rc_slot_tile(int slot) {
+	return ivec2(rc_morton_compact(slot), rc_morton_compact(slot >> 1));
+}
+
 vec4 rc_region(int r, int k) {
-	return texelFetch(rc_regions, ivec2(r * 4 + k, 0), 0);
+	return rc_region_table[r * 4 + k];
 }
 
 vec4 rc_probe(int gp) {
 	return texelFetch(rc_probe_data, ivec2(gp % RC_PROBE_DATA_WIDTH, gp / RC_PROBE_DATA_WIDTH), 0);
 }
 
-vec4 rc_probe_irradiance(int slot, vec3 dir) {
+// The texel inside a probe's tile for direction S (same for all 8 probes of a lookup): oct-encoded,
+// clamped half a texel inside the tile, in atlas UV units (divided by the atlas size).
+vec2 rc_irradiance_offset(vec3 S) {
 	float s = float(rc_tile);
-	vec2 origin = vec2(float(slot % rc_tiles_per_row), float(slot / rc_tiles_per_row)) * s;
-	vec2 t = clamp((rc_oct_encode(dir) * 0.5 + 0.5) * s, vec2(0.5), vec2(s - 0.5));
-	return texture(rc_irradiance, (origin + t) / vec2(textureSize(rc_irradiance, 0)));
+	return clamp((rc_oct_encode(S) * 0.5 + 0.5) * s, vec2(0.5), vec2(s - 0.5)) / vec2(textureSize(rc_irradiance, 0));
+}
+
+// tile_uv = atlas UV of one tile (rc_tile / atlas size); offset = rc_irradiance_offset(S).
+vec4 rc_probe_irradiance_at(int slot, vec2 tile_uv, vec2 offset) {
+	return texture(rc_irradiance, vec2(rc_slot_tile(slot)) * tile_uv + offset);
 }
 
 float rc_probe_visibility(int slot, vec3 dir) {
 	ivec2 t = clamp(ivec2((rc_oct_encode(dir) * 0.5 + 0.5) * float(rc_vis_res)), ivec2(0), ivec2(rc_vis_res - 1));
-	ivec2 tile = ivec2(slot % rc_tiles_per_row, slot / rc_tiles_per_row) * rc_vis_res;
+	ivec2 tile = rc_slot_tile(slot) * rc_vis_res;
 	return texelFetch(rc_visibility, tile + t, 0).x;
 }
 
@@ -74,6 +95,9 @@ vec4 rc_sample_region(int r, vec3 P, vec3 N, vec3 S, vec3 V) {
 	vec3 rel = (Pb - origin) / spacing;
 	ivec3 base = clamp(ivec3(floor(rel)), ivec3(0), counts - ivec3(2));
 	vec3 alpha = clamp(rel - vec3(base), vec3(0.0), vec3(1.0));
+
+	vec2 irr_offset = rc_irradiance_offset(S); // once per lookup, not per probe
+	vec2 tile_uv = vec2(float(rc_tile)) / vec2(textureSize(rc_irradiance, 0));
 
 	vec3 sum = vec3(0.0);
 	float wsum = 0.0;
@@ -105,7 +129,7 @@ vec4 rc_sample_region(int r, vec3 P, vec3 N, vec3 S, vec3 V) {
 			w *= w * w / 0.04;
 		}
 
-		vec4 irr = rc_probe_irradiance(slot, S);
+		vec4 irr = rc_probe_irradiance_at(slot, tile_uv, irr_offset);
 		w *= tri.x * tri.y * tri.z * irr.a;
 		sum += irr.rgb * w;
 		wsum += w;
