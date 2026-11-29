@@ -47,6 +47,10 @@ Building the level:
   `rcgi_dynamic` on a light marks it as moving (flashlights).
 - Omni / spot lights take part unless their bake mode is Disabled; glowing (emissive) materials light
   the level too.
+- Ground meshes: put them in the `rcgi_terrain` group (or set bool metadata `rcgi_terrain`) and they are
+  traced as a heightfield instead of triangles: a fraction of the memory, faster rays, and probe
+  placement knows where the ground is. Static, height-map-shaped ground (overhangs are flattened); float
+  metadata `rcgi_terrain_cell` sets the grid spacing (default: the mesh's own vertex spacing).
 - Characters (skinned meshes) receive GI; `CharactersAffectGi` decides whether they also block and
   bounce it (off = no flicker around them, capsule contact shadows instead).
 

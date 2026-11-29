@@ -24,7 +24,7 @@ layout(set = 0, binding = 0, std140) uniform Params {
 	vec4 misc2; // x region count, y parallax check applies to merges into levels < y,
 	            // z bounce light from the base (lowest-priority) region only,
 	            // w character clearance (fraction of the cascade's spacing; see rcgi_geometry geo_dynamic_min_t)
-	vec4 counts; // x traced primitives (boxes + mesh instances)
+	vec4 counts; // x traced primitives (boxes + mesh instances), y terrains
 }
 params;
 
@@ -50,6 +50,10 @@ int box_count() {
 
 int geometry_count() {
 	return int(params.counts.x + 0.5);
+}
+
+int terrain_count() {
+	return int(params.counts.y + 0.5);
 }
 
 int light_count() {

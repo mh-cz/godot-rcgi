@@ -278,11 +278,12 @@ public partial class RCGIManager : Node
 	// Render-thread resources (freed in dependency order in _ExitTree)
 	private RenderingDevice _rd;
 	private Rid _paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer;
-	private Rid _instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer;
-	private const int GeoBuffers = 8;
+	private Rid _instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer;
+	private const int GeoBuffers = 10;
 	private uint[] _geoCaps = new uint[GeoBuffers];
 	private byte[] _sentLights;
 	private int _seenHitIdEpoch;
+	private int _uploadedTerrainVersion = -1, _uploadedTerrainHeightsVersion = -1, _seenTerrainCount = -1;
 	private Rid _brickRayBuffer;
 	private uint[] _brickTable = [];
 	private Rid _hitBuffer, _directBuffer;
@@ -1901,22 +1902,22 @@ public partial class RCGIManager : Node
 
 		_linksSet = _rd.UniformSetCreate(
         [
-            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer),
+            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer),
 			U(Ssbo, 7, _linkBuffer), U(Ssbo, 12, _maskListBuffer),
 		], _linksShader, 0);
 		_parallaxSet = _rd.UniformSetCreate(
         [
-            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer),
+            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer),
 			U(Ssbo, 11, _parallaxBuffer), U(Ssbo, 12, _maskListBuffer), U(Ssbo, 22, _brickRayBuffer),
 		], _parallaxShader, 0);
 		_visSet = _rd.UniformSetCreate(
         [
-            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Img, 4, _visTex), U(Ssbo, 5, _cascadeBuffer),
+            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Img, 4, _visTex), U(Ssbo, 5, _cascadeBuffer),
 			U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 9, _visListBuffer), U(Ssbo, 14, _regionBuffer),
 		], _visShader, 0);
 		_traceSet = _rd.UniformSetCreate(
         [
-            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 2, _rawBuffer), Sampled(3, _linearSampler, _irrTex),
+            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 2, _rawBuffer), Sampled(3, _linearSampler, _irrTex),
 			Sampled(4, _nearestSampler, _visTex), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 8, _lightBuffer),
 			U(Ssbo, 13, _workListBuffer), U(Ssbo, 14, _regionBuffer), U(Ssbo, 17, _hitBuffer), U(Ssbo, 18, _directBuffer), U(Ssbo, 22, _brickRayBuffer),
 		], _traceShader, 0);
@@ -1990,6 +1991,8 @@ public partial class RCGIManager : Node
 		Grow(ref _triBuffer, ref _geoCaps[5], RCGIMeshBlas.TriangleStride * 1024);
 		Grow(ref _lightBuffer, ref _geoCaps[6], RCGIScene.LightFloats * 4 * 16);
 		Grow(ref _hitPageBuffer, ref _geoCaps[7], 1024);
+		Grow(ref _terrainBuffer, ref _geoCaps[8], RCGITerrain.InfoStride * 4);
+		Grow(ref _terrainHeightBuffer, ref _geoCaps[9], 1024);
 		// Per-ray caches for the cheap trace modes (hit box + 1, direct light); filled by the start-up full trace.
 		_hitBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
 		_directBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
@@ -2139,7 +2142,7 @@ public partial class RCGIManager : Node
 	}
 
 	private void Dispatch(byte[] paramsData, byte[] boxData, byte[] instanceData, byte[] bvhData, byte[] bvhPrimData,
-		byte[] blasData, byte[] triData, byte[] hitPageData, byte[] lightData, int[] visBatch,
+		byte[] blasData, byte[] triData, byte[] hitPageData, byte[] terrainData, byte[] terrainHeightData, byte[] lightData, int[] visBatch,
 		int[] maskList, int[] maskOffsets, int[] maskCounts, byte[] workList, int workLength, int[] traceOffsets, int[] traceCounts,
 		int[] mergeOffsets, int[] mergeCounts)
 	{
@@ -2166,6 +2169,8 @@ public partial class RCGIManager : Node
 		Upload(ref _triBuffer, 5, triData);
 		Upload(ref _lightBuffer, 6, lightData);
 		Upload(ref _hitPageBuffer, 7, hitPageData);
+		Upload(ref _terrainBuffer, 8, terrainData);
+		Upload(ref _terrainHeightBuffer, 9, terrainHeightData);
 		if (grown)
 			CreateUniformSets();
 
@@ -2344,6 +2349,15 @@ public partial class RCGIManager : Node
 		long cpuStart = System.Diagnostics.Stopwatch.GetTimestamp();
 		if (TuningSignature() != _appliedTuning)
 			ApplyTuning();
+		if (_seenTerrainCount >= 0 && _scene.TerrainCount != _seenTerrainCount)
+		{
+			// A terrain came or went (rare: terrains are static ground): everything may see it.
+			MarkAllChanged(ModeFull);
+			for (int gp = 0; gp < ProbeCount0; gp++)
+				if (_probeData[gp * 4 + 3] > 0.5f)
+					EnqueueVisibility(gp);
+		}
+		_seenTerrainCount = _scene.TerrainCount;
 		if (_scene.HitIdEpoch != _seenHitIdEpoch)
 		{
 			// The scene handed out mesh hit ids again: every cached hit may name another triangle.
@@ -2377,6 +2391,17 @@ public partial class RCGIManager : Node
 			bvhData = _scene.BvhNodes;
 			bvhPrimData = _scene.BvhPrims;
 		}
+		byte[] terrainData = [], terrainHeightData = [];
+		if (_scene.TerrainVersion != _uploadedTerrainVersion)
+		{
+			_uploadedTerrainVersion = _scene.TerrainVersion;
+			terrainData = _scene.TerrainInfo;
+		}
+		if (_scene.TerrainHeightsVersion != _uploadedTerrainHeightsVersion)
+		{
+			_uploadedTerrainHeightsVersion = _scene.TerrainHeightsVersion;
+			terrainHeightData = _scene.TerrainHeights;
+		}
 		byte[] blasData = [], triData = [];
 		if (_scene.BlasVersion != _uploadedBlasVersion)
 		{
@@ -2392,7 +2417,7 @@ public partial class RCGIManager : Node
 		CpuScheduleMs = Mathf.Lerp(CpuScheduleMs, (float)((tSchedule - tDetect) * toMs), TimingSmoothing);
 		CpuPackMs = Mathf.Lerp(CpuPackMs, (float)((tEnd - tSchedule) * toMs), TimingSmoothing);
 		CpuMs = Mathf.Lerp(CpuMs, cpuMs, TimingSmoothing);
-		RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(paramsData, boxData, instanceData, bvhData, bvhPrimData, blasData, triData, hitPageData, lightData, visBatch,
+		RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(paramsData, boxData, instanceData, bvhData, bvhPrimData, blasData, triData, hitPageData, terrainData, terrainHeightData, lightData, visBatch,
 			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts)));
 	}
 
@@ -2423,6 +2448,7 @@ public partial class RCGIManager : Node
 		f[34] = BounceFromBaseRegion ? 1 : 0;
 		f[35] = CharacterClearance;
 		f[36] = _scene.PrimitiveCount;
+		f[37] = _scene.TerrainCount;
 		return RCGIScene.ToBytes(f);
 	}
 
@@ -2460,7 +2486,7 @@ public partial class RCGIManager : Node
 		_tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline,
 		_traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader,
 		_paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer,
-		_instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer,
+		_instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer,
 		_hitBuffer, _directBuffer,
 		_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer, _brickRayBuffer,
 		_irrTex, _visTex, _linearSampler, _nearestSampler,

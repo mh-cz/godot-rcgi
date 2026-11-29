@@ -315,6 +315,10 @@ public partial class RCGIScene : Node
 	public const string DynamicLightGroup = "rcgi_dynamic";
 	/// Group that keeps a subtree out of the GI (not traced, materials untouched): HUD props, view models.
 	public const string IgnoreGroup = "rcgi_ignore";
+	/// Group (or bool metadata of the same name) that traces a ground mesh as a heightfield (RCGITerrain):
+	/// much cheaper than its triangles, below it counts as solid. Static, height-map-shaped ground only.
+	/// Optional float metadata rcgi_terrain_cell sets the grid spacing (m; default: the mesh's own).
+	public const string TerrainGroup = "rcgi_terrain";
 
 	public enum QualityLevel { Low, Medium, High, Ultra, Custom }
 
@@ -880,7 +884,138 @@ public partial class RCGIScene : Node
 			Aabb box = MeshBounds(i, MeshTransform(i));
 			b = b?.Merge(box) ?? box;
 		}
+		foreach (TerrainSource t in _terrains)
+			b = b?.Merge(t.Terrain.Bounds) ?? t.Terrain.Bounds;
 		return b ?? new Aabb(-Vector3.One * 5f, Vector3.One * 10f);
+	}
+
+	// ---------------------------------------------------------------- terrain
+
+	public sealed class TerrainSource
+	{
+		public MeshInstance3D Node;
+		public RCGITerrain Terrain;
+		public Color Albedo, Emission;
+		public float EmissionEnergy;
+	}
+
+	private readonly List<TerrainSource> _terrains = [];
+	// Read by probe placement, possibly on a worker thread: replaced, never changed in place.
+	private TerrainSource[] _terrainSnapshot = [];
+	private byte[] _terrainInfo = new byte[RCGITerrain.InfoStride], _terrainHeights = new byte[16];
+	private int _terrainVersion, _terrainHeightsVersion;
+	private bool _terrainHeightsDirty = true;
+
+	public int TerrainCount => _terrains.Count;
+	/// Changes when a terrain is added or removed (GI: everything near it changes) or recoloured.
+	public int TerrainVersion { get { PackTerrains(); return _terrainVersion; } }
+	public int TerrainHeightsVersion { get { PackTerrains(); return _terrainHeightsVersion; } }
+	public byte[] TerrainInfo { get { PackTerrains(); return _terrainInfo; } }
+	public byte[] TerrainHeights { get { PackTerrains(); return _terrainHeights; } }
+
+	private void TerrainsChanged()
+	{
+		_terrainSnapshot = _terrains.ToArray();
+		_terrainHeightsDirty = true;
+		_sdfGrid = null; // probe placement's lookup (terrains are added to every query anyway)
+	}
+
+	private void RegisterTerrain(MeshInstance3D mi, BaseMaterial3D whole)
+	{
+		BaseMaterial3D first = null;
+		for (int surface = 0; surface < mi.Mesh.GetSurfaceCount(); surface++)
+		{
+			BaseMaterial3D src = whole ?? SourceMaterial(mi.GetSurfaceOverrideMaterial(surface))
+				?? SourceMaterial(mi.Mesh.SurfaceGetMaterial(surface));
+			if (src == null)
+				continue;
+			UseGiMaterial(mi, surface, Convert(src));
+			first ??= src;
+		}
+		if (whole != null)
+			DropWholeOverride(mi);
+		if (first == null)
+			return;
+		float cell = mi.HasMeta("rcgi_terrain_cell") ? mi.GetMeta("rcgi_terrain_cell").AsSingle() : 0f;
+		long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+		RCGITerrain terrain = RCGITerrain.Build(mi, cell, out string error);
+		double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+		if (terrain == null)
+		{
+			GD.PushWarning($"GI: terrain {mi.Name} is lit but not traced ({error}).");
+			return;
+		}
+		if (_terrains.Count >= 256)
+		{
+			GD.PushWarning($"GI: more than 256 terrains; {mi.Name} is lit but not traced.");
+			return;
+		}
+		GD.Print($"GI: terrain {mi.Name}: {terrain.Nx} x {terrain.Nz} heights at {terrain.Cell:0.###} m ({ms:0} ms)");
+		_terrains.Add(new TerrainSource
+		{
+			Node = mi,
+			Terrain = terrain,
+			Albedo = TracedAlbedo(first),
+			Emission = first.EmissionEnabled ? first.Emission.SrgbToLinear() : new Color(0, 0, 0),
+			EmissionEnergy = first.EmissionEnabled ? first.EmissionEnergyMultiplier : 0f,
+		});
+		TerrainsChanged();
+	}
+
+	/// GPU table (RCGITerrain.InfoStride bytes each, rcgi_geometry.comp Terrain) and heights + tile
+	/// maxima. The table is re-packed every frame (a few terrains; colours follow ColorTransfer).
+	private ulong _terrainPackFrame = ulong.MaxValue;
+	private void PackTerrains()
+	{
+		ulong frame = Engine.GetProcessFrames();
+		if (frame == _terrainPackFrame)
+			return;
+		_terrainPackFrame = frame;
+		if (_terrainHeightsDirty)
+		{
+			_terrainHeightsDirty = false;
+			long floats = 4;
+			foreach (TerrainSource t in _terrains)
+				floats += t.Terrain.Heights.Length + t.Terrain.TileMax.Length;
+			var heights = new byte[floats * 4];
+			int at = 0;
+			foreach (TerrainSource t in _terrains)
+			{
+				Buffer.BlockCopy(t.Terrain.Heights, 0, heights, at * 4, t.Terrain.Heights.Length * 4);
+				at += t.Terrain.Heights.Length;
+				Buffer.BlockCopy(t.Terrain.TileMax, 0, heights, at * 4, t.Terrain.TileMax.Length * 4);
+				at += t.Terrain.TileMax.Length;
+			}
+			_terrainHeights = heights;
+			_terrainHeightsVersion++;
+		}
+		var info = new byte[Math.Max(_terrains.Count, 1) * RCGITerrain.InfoStride];
+		int offset = 0;
+		for (int k = 0; k < _terrains.Count; k++)
+		{
+			TerrainSource ts = _terrains[k];
+			RCGITerrain t = ts.Terrain;
+			Span<byte> d = info.AsSpan(k * RCGITerrain.InfoStride, RCGITerrain.InfoStride);
+			BinaryPrimitives.WriteSingleLittleEndian(d, t.Origin.X);
+			BinaryPrimitives.WriteSingleLittleEndian(d.Slice(4), t.Origin.Y);
+			BinaryPrimitives.WriteSingleLittleEndian(d.Slice(8), t.Cell);
+			BinaryPrimitives.WriteSingleLittleEndian(d.Slice(12), t.MinY);
+			BinaryPrimitives.WriteSingleLittleEndian(d.Slice(16), t.MaxY);
+			TracedColors(true, ts.Albedo, ts.Emission, ts.EmissionEnergy, out Color albedo, out Color emission);
+			Span<float> halves = stackalloc float[8] { albedo.R, albedo.G, albedo.B, emission.R, emission.G, emission.B, 0, 0 };
+			for (int h = 0; h < 8; h++)
+				BinaryPrimitives.WriteHalfLittleEndian(d.Slice(32 + h * 2), (Half)Mathf.Min(halves[h], 65000f));
+			BinaryPrimitives.WriteInt32LittleEndian(d.Slice(48), t.Nx);
+			BinaryPrimitives.WriteInt32LittleEndian(d.Slice(52), t.Nz);
+			BinaryPrimitives.WriteInt32LittleEndian(d.Slice(56), offset);
+			BinaryPrimitives.WriteInt32LittleEndian(d.Slice(60), offset + t.Heights.Length);
+			offset += t.Heights.Length + t.TileMax.Length;
+		}
+		if (!info.AsSpan().SequenceEqual(_terrainInfo))
+		{
+			_terrainInfo = info;
+			_terrainVersion++;
+		}
 	}
 
 	/// Probe spacing (m) that puts about `budget` level-0 probes into `volume` m^3 (>= 0.25, 5 cm steps).
@@ -1377,6 +1512,12 @@ public partial class RCGIScene : Node
 			return;
 		}
 
+		if (mi.IsInGroup(TerrainGroup) || (mi.HasMeta(TerrainGroup) && mi.GetMeta(TerrainGroup).AsBool()))
+		{
+			RegisterTerrain(mi, whole);
+			return;
+		}
+
 		// Any other mesh: each surface with a StandardMaterial3D / ORMMaterial3D (material_override,
 		// surface override or the mesh's own material) is converted and traced as its own instance(s).
 		for (int surface = 0; surface < mi.Mesh.GetSurfaceCount(); surface++)
@@ -1458,6 +1599,8 @@ public partial class RCGIScene : Node
 	{
 		if (!_tracked.Remove(mi))
 			return;
+		if (_terrains.RemoveAll(t => t.Node == mi) > 0)
+			TerrainsChanged();
 		_structureChanged = true;
 		_snapFrame = ulong.MaxValue;
 		for (int i = 0; i < _boxes.Count; i++)
@@ -1890,6 +2033,12 @@ public partial class RCGIScene : Node
 	public float DistanceBelow(Vector3 p, float maxDistance)
 	{
 		float best = float.PositiveInfinity;
+		foreach (TerrainSource t in _terrainSnapshot)
+		{
+			float d = t.Terrain.DistanceBelow(p);
+			if (d <= maxDistance)
+				best = MathF.Min(best, d);
+		}
 		foreach (Obb b in _sdfBoxes)
 		{
 			// Ray p + t * (0, -1, 0) against the box, in its local frame.
@@ -1921,6 +2070,8 @@ public partial class RCGIScene : Node
 		float best = float.MaxValue;
 		foreach (Obb b in _sdfBoxes)
 			best = Mathf.Min(best, ObbDistance(b, p));
+		foreach (TerrainSource t in _terrainSnapshot)
+			best = MathF.Min(best, t.Terrain.Distance(p));
 		return best;
 	}
 
@@ -1937,6 +2088,8 @@ public partial class RCGIScene : Node
 		int y0 = Math.Max(0, (int)Mathf.Floor(lo.Y)), y1 = Math.Min(_sdfGridDims.Y - 1, (int)Mathf.Floor(hi.Y));
 		int z0 = Math.Max(0, (int)Mathf.Floor(lo.Z)), z1 = Math.Min(_sdfGridDims.Z - 1, (int)Mathf.Floor(hi.Z));
 		float best = maxDistance;
+		foreach (TerrainSource t in _terrainSnapshot)
+			best = MathF.Min(best, t.Terrain.Distance(p));
 		// Big boxes (floors, walls) sit in many cells: test each box once.
 		Span<ulong> seen = stackalloc ulong[(_sdfBoxes.Count + 63) / 64];
 		for (int z = z0; z <= z1; z++)
