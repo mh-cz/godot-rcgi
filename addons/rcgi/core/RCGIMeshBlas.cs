@@ -21,6 +21,10 @@ public sealed class RCGIMeshBlas
 	public int Users;
 	public Vector3 Lo, Hi; // mesh-space bounds
 	public float Area; // mesh-space surface area (glowing meshes: RCGIScene.PackEmitters)
+	/// Hash of the triangles (disk cache key; null without the cache): identifies the shape in cache keys.
+	public string Key;
+	/// Glowing meshes: compact boxes covering the triangles (EmitterParts), computed on first use.
+	public (Vector3 Lo, Vector3 Hi, float Area)[] Parts;
 
 	/// One surface triangle, oriented outward (cross(B - A, C - A) points out), with its vertex indices.
 	private struct Tri
@@ -205,6 +209,7 @@ public sealed class RCGIMeshBlas
 	{
 		public byte[] Nodes, Tris;
 		public int Count;
+		public string Key;
 		public Vector3 Lo, Hi;
 		public string Error;
 	}
@@ -228,13 +233,15 @@ public sealed class RCGIMeshBlas
 		byte[] cached = RCGIDiskCache.Load("blas", key);
 		if (cached != null && cached.Length >= 36)
 		{
+			Prepared fromCache = null;
 			ReadOnlySpan<byte> c = cached;
 			int count = BinaryPrimitives.ReadInt32LittleEndian(c);
 			int nodeBytes = BinaryPrimitives.ReadInt32LittleEndian(c.Slice(4));
 			int triBytes = count * TriangleStride;
 			if (count == tris.Count && 32 + nodeBytes + triBytes == cached.Length)
-				return new Prepared
+				fromCache = new Prepared
 				{
+					Key = key,
 					Count = count,
 					Lo = new Vector3(BinaryPrimitives.ReadSingleLittleEndian(c.Slice(8)), BinaryPrimitives.ReadSingleLittleEndian(c.Slice(12)),
 						BinaryPrimitives.ReadSingleLittleEndian(c.Slice(16))),
@@ -243,8 +250,11 @@ public sealed class RCGIMeshBlas
 					Nodes = c.Slice(32, nodeBytes).ToArray(),
 					Tris = c.Slice(32 + nodeBytes, triBytes).ToArray(),
 				};
+			if (fromCache != null)
+				return fromCache;
 		}
 		Prepared p = PrepareNow(tris);
+		p.Key = key;
 		if (p.Error == null)
 		{
 			var data = new byte[32 + p.Nodes.Length + p.Tris.Length];
@@ -320,6 +330,7 @@ public sealed class RCGIMeshBlas
 			area += 0.5 * e1.Cross(e2).Length();
 		}
 		blas.Area = (float)area;
+		blas.Key = p.Key;
 		return blas;
 	}
 
@@ -330,4 +341,59 @@ public sealed class RCGIMeshBlas
 		BinaryPrimitives.WriteSingleLittleEndian(s.Slice(8), v.Z);
 		BinaryPrimitives.WriteSingleLittleEndian(s.Slice(12), 0f);
 	}
+
+	/// Glowing meshes as area lights (RCGIScene.PackEmitters): boxes that hug the triangles. A box is split
+	/// at the median along its longest side while it is elongated (longest > 2x the middle side) or mostly
+	/// empty (its triangles' area under 40% of half its surface), up to 16 parts: a long or bent glowing
+	/// mesh then lights from where it is instead of from one box around all of it. `tris` = the shared
+	/// triangle buffer this BVH's TriBase refers to.
+	public (Vector3 Lo, Vector3 Hi, float Area)[] EmitterParts(byte[] tris)
+	{
+		if (Parts != null)
+			return Parts;
+		var items = new List<(Vector3 C, Vector3 Lo, Vector3 Hi, float A)>(TriCount);
+		ReadOnlySpan<byte> all = tris;
+		for (int k = 0; k < TriCount && (TriBase + k + 1) * TriangleStride <= all.Length; k++)
+		{
+			ReadOnlySpan<byte> s = all.Slice((TriBase + k) * TriangleStride, TriangleStride);
+			Vector3 a = Read3(s), e1 = Read3(s.Slice(16)), e2 = Read3(s.Slice(32));
+			Vector3 b = a + e1, c = a + e2;
+			items.Add(((a + b + c) / 3f, a.Min(b).Min(c), a.Max(b).Max(c), 0.5f * e1.Cross(e2).Length()));
+		}
+		var parts = new List<(Vector3, Vector3, float)>();
+		void Split(List<(Vector3 C, Vector3 Lo, Vector3 Hi, float A)> list, int depth)
+		{
+			Vector3 lo = Vector3.Inf, hi = -Vector3.Inf;
+			float area = 0f;
+			foreach (var t in list)
+			{
+				lo = lo.Min(t.Lo);
+				hi = hi.Max(t.Hi);
+				area += t.A;
+			}
+			Vector3 size = (hi - lo).Max(new Vector3(1e-4f, 1e-4f, 1e-4f));
+			float[] sorted = [size.X, size.Y, size.Z];
+			Array.Sort(sorted);
+			float halfSurface = size.X * size.Y + size.Y * size.Z + size.Z * size.X;
+			bool split = depth < 4 && list.Count > 1 && (sorted[2] > 2f * sorted[1] || area < 0.4f * halfSurface);
+			if (!split)
+			{
+				parts.Add((lo, hi, area));
+				return;
+			}
+			int axis = size.X >= size.Y && size.X >= size.Z ? 0 : size.Y >= size.Z ? 1 : 2;
+			list.Sort((p, q) => p.C[axis].CompareTo(q.C[axis]));
+			int mid = list.Count / 2;
+			Split(list.GetRange(0, mid), depth + 1);
+			Split(list.GetRange(mid, list.Count - mid), depth + 1);
+		}
+		if (items.Count > 0)
+			Split(items, 0);
+		else
+			parts.Add((Lo, Hi, Area));
+		return Parts = parts.ToArray();
+	}
+
+	private static Vector3 Read3(ReadOnlySpan<byte> s) => new(BinaryPrimitives.ReadSingleLittleEndian(s),
+		BinaryPrimitives.ReadSingleLittleEndian(s.Slice(4)), BinaryPrimitives.ReadSingleLittleEndian(s.Slice(8)));
 }

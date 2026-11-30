@@ -479,6 +479,66 @@ public partial class RCGIScene : Node
 	private readonly Dictionary<string, Variant> _materialParams = [];
 	private readonly List<Obb> _sdfBoxes = [];
 	private readonly List<Obb> _sdfEmissive = [];
+
+	// Mesh pieces present at load, for probe placement (RCGIMeshSdf; like _sdfBoxes for boxes).
+	private readonly List<(MeshInstance3D Node, RCGIMeshBlas Blas, bool TwoSided, Transform3D Xf)> _sdfMeshSources = [];
+	private RCGIMeshSdf _meshSdf = new([], [], []);
+
+	/// After the initial collection (and origin shifts): the distance-query snapshot of the static mesh
+	/// pieces. Glowing ones also join the emissive clearance boxes (their emitter parts).
+	private void BuildMeshSdf()
+	{
+		_sdfMeshSources.Clear();
+		foreach (MeshSource m in _meshes)
+			if (m.Alive && m.Skeleton == null && IsInstanceValid(m.Node))
+				_sdfMeshSources.Add((m.Node, m.Blas, m.TwoSided, m.Node.GlobalTransform));
+		RebuildMeshSdf(Vector3.Zero);
+		byte[] tris = _triangleList.ToArray();
+		foreach (MeshSource m in _meshes)
+		{
+			if (!m.Alive || m.Skeleton != null || m.EmissionEnergy <= 0f || m.Emission.R + m.Emission.G + m.Emission.B <= 0f)
+				continue;
+			Transform3D xf = m.Node.GlobalTransform;
+			foreach (var (lo, hi, _) in m.Blas.EmitterParts(tris))
+			{
+				var obb = new Obb
+				{
+					Center = xf * ((lo + hi) * 0.5f),
+					InvRotation = xf.Basis.Orthonormalized().Transposed(),
+					Half = xf.Basis.Scale.Abs() * (hi - lo) * 0.5f,
+				};
+				_sdfEmissive.Add(obb);
+				Aabb w = xf * new Aabb(lo, hi - lo);
+				_sdfEmissiveBounds.Add(w);
+			}
+		}
+		_emissiveGrid = null;
+		_staticSignature = null;
+	}
+
+	private void RebuildMeshSdf(Vector3 shift)
+	{
+		var instances = new List<RCGIMeshSdf.Instance>();
+		for (int i = 0; i < _sdfMeshSources.Count; i++)
+		{
+			var src = _sdfMeshSources[i];
+			Transform3D xf = src.Xf with { Origin = src.Xf.Origin + shift };
+			_sdfMeshSources[i] = src with { Xf = xf };
+			Vector3 scale = xf.Basis.Scale.Abs();
+			instances.Add(new RCGIMeshSdf.Instance
+			{
+				WorldToLocal = xf.AffineInverse(),
+				MinScale = Mathf.Max(Mathf.Min(scale.X, Mathf.Min(scale.Y, scale.Z)), 1e-4f),
+				World = xf * new Aabb(src.Blas.Lo, src.Blas.Hi - src.Blas.Lo),
+				NodeBase = src.Blas.NodeBase,
+				TriBase = src.Blas.TriBase,
+				TwoSided = src.TwoSided,
+			});
+		}
+		_meshSdf = new RCGIMeshSdf(instances, _blasNodeList.ToArray(), _triangleList.ToArray());
+		if (_meshSdf.Count > 0)
+			GD.Print($"GI: probe placement sees {_meshSdf.Count} mesh pieces");
+	}
 	private readonly List<Aabb> _sdfEmissiveBounds = [];
 	private Dictionary<Vector3I, List<int>> _emissiveGrid;
 	private const float EmissiveGridCell = 1f, EmissiveGridReach = 1f; // m
@@ -622,6 +682,7 @@ public partial class RCGIScene : Node
 				Register(n as MeshInstance3D);
 		}
 		_initialCollect = false;
+		BuildMeshSdf();
 		// By method name, not C# events: in the editor a C# rebuild reloads the assembly, and a delegate
 		// connection into the old one crashes the editor.
 		GetTree().Connect(SceneTree.SignalName.NodeAdded, new Callable(this, MethodName.OnNodeAdded));
@@ -729,6 +790,7 @@ public partial class RCGIScene : Node
 		_staticSignature = null;
 		foreach (TerrainSource t in _terrains)
 			t.Terrain.Shift(offset);
+		RebuildMeshSdf(offset);
 		_terrainHeightsDirty = true;
 		_terrainPackFrame = ulong.MaxValue;
 		Rc.FreezeShifted(offset);
@@ -1088,6 +1150,9 @@ public partial class RCGIScene : Node
 			}
 			foreach (TerrainSource t in _terrains)
 				kb.Add(t.Terrain.ContentHash);
+			foreach (var m in _sdfMeshSources)
+				kb.Add(m.Blas.Key ?? m.Blas.TriCount.ToString()).Add(m.Xf.Origin).Add(m.Xf.Basis.X).Add(m.Xf.Basis.Y).Add(m.Xf.Basis.Z)
+					.Add(m.TwoSided ? 1 : 0);
 			return _staticSignature = kb.Finish();
 		}
 	}
@@ -2216,7 +2281,7 @@ public partial class RCGIScene : Node
 	/// none within maxDistance. Used to keep probes at walking height in open rooms.
 	public float DistanceBelow(Vector3 p, float maxDistance)
 	{
-		float best = float.PositiveInfinity;
+		float best = _meshSdf.DistanceBelow(p, maxDistance);
 		foreach (TerrainSource t in _terrainSnapshot)
 		{
 			float d = t.Terrain.DistanceBelow(p);
@@ -2256,7 +2321,7 @@ public partial class RCGIScene : Node
 			best = Mathf.Min(best, ObbDistance(b, p));
 		foreach (TerrainSource t in _terrainSnapshot)
 			best = MathF.Min(best, t.Terrain.Distance(p));
-		return best;
+		return MathF.Min(best, _meshSdf.Distance(p, MathF.Min(best, 1000f)));
 	}
 
 	/// SceneDistance, exact when below maxDistance; otherwise returns maxDistance. Only looks at boxes
@@ -2274,6 +2339,7 @@ public partial class RCGIScene : Node
 		float best = maxDistance;
 		foreach (TerrainSource t in _terrainSnapshot)
 			best = MathF.Min(best, t.Terrain.Distance(p));
+		best = MathF.Min(best, _meshSdf.Distance(p, best));
 		// Big boxes (floors, walls) sit in many cells: test each box once.
 		Span<ulong> seen = stackalloc ulong[(_sdfBoxes.Count + 63) / 64];
 		for (int z = z0; z <= z1; z++)
@@ -2394,35 +2460,44 @@ public partial class RCGIScene : Node
 			if (_primAlive[i] && _primEmission[i].R + _primEmission[i].G + _primEmission[i].B > 0f
 				&& (i < boxes || _meshes[i - boxes].Skeleton == null))
 				list.Add(i);
-		count = list.Count;
-		var f = new float[Math.Max(count, 1) * EmitterStride / 4];
-		for (int k = 0; k < count; k++)
+		var packed = new List<float>();
+		for (int k = 0; k < list.Count; k++)
 		{
 			int i = list[k];
 			Transform3D xf = _primXf[i];
 			Color emission = _primEmission[i];
 			Vector3 center = xf.Origin, a0 = xf.Basis.Column0, a1 = xf.Basis.Column1, a2 = xf.Basis.Column2;
-			if (i >= boxes)
+			if (i < boxes)
 			{
-				// Mesh: xf is mesh -> world; its bounding box instead of the unit cube.
-				RCGIMeshBlas blas = _meshes[i - boxes].Blas;
-				Vector3 size = (blas.Hi - blas.Lo).Max(new Vector3(0.01f, 0.01f, 0.01f));
-				center = xf * ((blas.Lo + blas.Hi) * 0.5f);
-				a0 *= size.X;
-				a1 *= size.Y;
-				a2 *= size.Z;
-				float scale2 = Mathf.Pow(Mathf.Abs(xf.Basis.Determinant()), 2f / 3f);
-				float boxArea = 2f * (a0.Cross(a1).Length() + a1.Cross(a2).Length() + a2.Cross(a0).Length());
-				emission *= Mathf.Clamp(blas.Area * scale2 / Mathf.Max(boxArea, 1e-6f), 0f, 1f);
+				Put(center, a0, a1, a2, emission);
+				continue;
 			}
-			int o = k * EmitterStride / 4;
-			PutVec4(f, o, center, 0);
-			PutVec4(f, o + 4, a0, 0);
-			PutVec4(f, o + 8, a1, 0);
-			PutVec4(f, o + 12, a2, 0);
-			PutColor(f, o + 16, emission, 1);
+			// Mesh: xf is mesh -> world; one box per emitter part (RCGIMeshBlas.EmitterParts), each with
+			// emission scaled by its triangles' area over the box's (the box gives out their power).
+			RCGIMeshBlas blas = _meshes[i - boxes].Blas;
+			float scale2 = Mathf.Pow(Mathf.Abs(xf.Basis.Determinant()), 2f / 3f);
+			foreach (var (lo, hi, area) in blas.EmitterParts(_triangleData))
+			{
+				Vector3 size = (hi - lo).Max(new Vector3(0.01f, 0.01f, 0.01f));
+				Vector3 b0 = xf.Basis.Column0 * size.X, b1 = xf.Basis.Column1 * size.Y, b2 = xf.Basis.Column2 * size.Z;
+				float boxArea = 2f * (b0.Cross(b1).Length() + b1.Cross(b2).Length() + b2.Cross(b0).Length());
+				Put(xf * ((lo + hi) * 0.5f), b0, b1, b2, emission * Mathf.Clamp(area * scale2 / Mathf.Max(boxArea, 1e-6f), 0f, 1f));
+			}
 		}
-		return ToBytes(f);
+		count = packed.Count / (EmitterStride / 4);
+		return ToBytes(packed.Count > 0 ? packed.ToArray() : new float[EmitterStride / 4]);
+
+		void Put(Vector3 c, Vector3 x, Vector3 y, Vector3 z, Color e)
+		{
+			int o = packed.Count;
+			packed.AddRange(new float[EmitterStride / 4]);
+			var f = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(packed).Slice(o, EmitterStride / 4);
+			f[0] = c.X; f[1] = c.Y; f[2] = c.Z;
+			f[4] = x.X; f[5] = x.Y; f[6] = x.Z;
+			f[8] = y.X; f[9] = y.Y; f[10] = y.Z;
+			f[12] = z.X; f[13] = z.Y; f[14] = z.Z;
+			f[16] = e.R; f[17] = e.G; f[18] = e.B; f[19] = 1f;
+		}
 	}
 
 	private long _geometryClock;
