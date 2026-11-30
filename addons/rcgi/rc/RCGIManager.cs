@@ -226,6 +226,7 @@ public partial class RCGIManager : Node
 		public int Entry;
 		public Vector3I Coord; // position in its entry's brick grid
 		public ulong RelitFrame = ulong.MaxValue; // last frame traced in ModeFull / ModeRelight (emitter light redone)
+		public bool EmitterDirty; // level 0: emitter light to recompute at its next merge (MarkEmitterChanged)
 		public int MergeWait; // frames a flagged re-merge has been waiting for MergeBudget (ScheduleMerges)
 		public int[] Probes;
 		public long Cost; // rays
@@ -1118,6 +1119,8 @@ public partial class RCGIManager : Node
 			{
 				if (_prevAlive[k] && !first)
 					AddToRegion(_movedByNode, _prevNode[k], _prevBounds[k]); // removed: its area changes
+				if (_prevAlive[k] && !first && Glows(_prevBoxEmission[k]))
+					_emitterChanges.Add(_prevBounds[k]);
 				_prevAlive[k] = false;
 				continue;
 			}
@@ -1158,6 +1161,10 @@ public partial class RCGIManager : Node
 				else if ((albedo != _prevBoxAlbedo[k] && !albedo.IsEqualApprox(_prevBoxAlbedo[k]))
 					|| (emission != _prevBoxEmission[k] && !emission.IsEqualApprox(_prevBoxEmission[k])))
 					AddToRegion(_recolouredByNode, key, bounds); // same geometry, new colour: new direct light
+				// A glowing object that changed in any way (the scene stamped it): its light at every probe
+				// it reaches, old and new place.
+				if (Glows(emission) || (_prevAlive[k] && Glows(_prevBoxEmission[k])))
+					_emitterChanges.Add(_prevAlive[k] ? _prevBounds[k].Merge(bounds) : bounds);
 			}
 			_prevAlive[k] = true;
 			_prevNode[k] = node;
@@ -1185,6 +1192,34 @@ public partial class RCGIManager : Node
 		}
 		foreach (Aabb changed in _recolouredByNode.Values)
 			MarkChanged(changed, ModeRelight, ChangeReach(changed));
+		foreach (Aabb changed in _emitterChanges)
+			MarkEmitterChanged(changed);
+		_emitterChanges.Clear();
+	}
+
+	private readonly List<Aabb> _emitterChanges = [];
+	private static bool Glows(Color emission) => emission.R + emission.G + emission.B > 0f;
+
+	/// A glowing object moved / changed / came / went: the emitter light the irradiance pass caches per
+	/// probe (rc_irradiance, emitter atlas) is stale wherever it shines, far beyond the bricks a geometry
+	/// change re-traces. Level-0 bricks within its reach are flagged for a re-merge that recomputes it
+	/// (no re-trace; paced by MergeBudget, nearest first). Reach: where it still covers 0.005 sr.
+	private void MarkEmitterChanged(Aabb box)
+	{
+		Vector3 s = box.Size;
+		float area = s.X * s.Y + s.Y * s.Z + s.Z * s.X; // ~ its largest projected area
+		float reach = Mathf.Min(Mathf.Sqrt(area / 0.005f), 32f);
+		Aabb zone = box.Grow(reach);
+		foreach (RegionInfo region in _regions)
+			foreach (Brick b in _bricksByEntry[region.FirstEntry])
+				if (b.Bounds.Intersects(zone))
+				{
+					b.EmitterDirty = true;
+					b.MergeGen = Math.Max(b.MergeGen, 1);
+					_mergePending = true;
+				}
+		// What it lights bounces on: rays that see the lit area take the new bounce light (cheapest mode).
+		MarkChanged(zone, ModeBounce, reach);
 	}
 
 	/// Something that keeps moving (a sliding door, a lift): its area changes every frame, but redoing the
@@ -1863,7 +1898,9 @@ public partial class RCGIManager : Node
 				{
 					// Level-0 merge lists feed the irradiance pass: top 8 bits = the update's hysteresis, bit 23 =
 					// direct light changed (its emitter light is recomputed, else read from the emitter atlas).
-					int q = Math.Clamp(Mathf.RoundToInt(b.H * 255f), 0, 255) << 24 | (b.RelitFrame == _frame ? 1 << 23 : 0);
+					int q = Math.Clamp(Mathf.RoundToInt(b.H * 255f), 0, 255) << 24
+						| (b.RelitFrame == _frame || b.EmitterDirty ? 1 << 23 : 0);
+					b.EmitterDirty = false;
 					foreach (int p in b.Probes)
 						dst[pos++] = p | q;
 				}
