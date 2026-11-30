@@ -490,10 +490,10 @@ public partial class RCGIScene : Node
 	private readonly Dictionary<BaseMaterial3D, ShaderMaterial> _converted = [];
 	private readonly Dictionary<ShaderMaterial, BaseMaterial3D> _sourceOf = [];
 	private readonly Dictionary<string, Variant> _materialParams = [];
-	private readonly List<Obb> _sdfBoxes = [];
-	private readonly List<Obb> _sdfEmissive = [];
+	private List<Obb> _sdfBoxes = [];
+	private List<Obb> _sdfEmissive = [];
 	// Transparent boxes / mesh bounds present at load (TransparentDistance).
-	private readonly List<Obb> _sdfTransparent = [];
+	private List<Obb> _sdfTransparent = [];
 
 	/// Distance to the nearest transparent surface present at load (box, or a mesh's bounding box), up
 	/// to maxDistance. Probe placement keeps probes within reach of a surface switched on - glass counts
@@ -508,50 +508,93 @@ public partial class RCGIScene : Node
 	}
 
 	// Mesh pieces present at load, for probe placement (RCGIMeshSdf; like _sdfBoxes for boxes).
-	private readonly List<(MeshInstance3D Node, RCGIMeshBlas Blas, bool TwoSided, Transform3D Xf)> _sdfMeshSources = [];
+	private List<(MeshInstance3D Node, RCGIMeshBlas Blas, bool TwoSided, Transform3D Xf)> _sdfMeshSources = [];
 	private RCGIMeshSdf _meshSdf = new([], [], []);
 
 	/// After the initial collection (and origin shifts): the distance-query snapshot of the static mesh
 	/// pieces. Glowing ones also join the emissive clearance boxes (their emitter parts).
-	private void BuildMeshSdf()
+	private void BuildMeshSdf() => RefreshPlacementGeometry();
+
+	/// Probe placement's view of the static level (boxes, meshes, glowing parts, glass) from where things
+	/// are now: at load, after an origin shift, and when the GI re-places probes around something that
+	/// moved (RCGIManager.RePlace). New lists replace the old ones (a background layout may be reading
+	/// those). Characters are left out (they don't move probes).
+	public void RefreshPlacementGeometry()
 	{
-		_sdfMeshSources.Clear();
-		foreach (MeshSource m in _meshes)
-			if (m.Alive && m.Skeleton == null && !m.Transparent && IsInstanceValid(m.Node))
-				_sdfMeshSources.Add((m.Node, m.Blas, m.TwoSided, m.Node.GlobalTransform));
-			else if (m.Alive && m.Skeleton == null && m.Transparent && IsInstanceValid(m.Node))
+		var boxes = new List<Obb>();
+		var emissive = new List<Obb>();
+		var emissiveBounds = new List<Aabb>();
+		var transparent = new List<Obb>();
+		var meshSources = new List<(MeshInstance3D, RCGIMeshBlas, bool, Transform3D)>();
+		foreach (BoxSource b in _boxes)
+		{
+			if (!b.Alive || !IsInstanceValid(b.Node))
+				continue;
+			Transform3D t = b.Node.GlobalTransform;
+			var obb = new Obb
 			{
-				Transform3D t = m.Node.GlobalTransform;
-				_sdfTransparent.Add(new Obb
+				Center = t.Origin,
+				InvRotation = t.Basis.Orthonormalized().Transposed(),
+				Half = t.Basis.Scale.Abs() * b.Size * 0.5f,
+			};
+			if (b.Transparent)
+			{
+				transparent.Add(obb);
+				continue;
+			}
+			boxes.Add(obb);
+			if (b.EmissionEnergy > 0f && b.Emission.R + b.Emission.G + b.Emission.B > 0f)
+			{
+				emissive.Add(obb);
+				RCGIBoxBvh.BoxBounds(t * new Transform3D(Basis.FromScale(b.Size), Vector3.Zero), out Vector3 elo, out Vector3 ehi);
+				emissiveBounds.Add(new Aabb(elo, ehi - elo));
+			}
+		}
+		byte[] tris = _triangleList.ToArray();
+		foreach (MeshSource m in _meshes)
+		{
+			if (!m.Alive || m.Skeleton != null || !IsInstanceValid(m.Node))
+				continue;
+			Transform3D t = m.Node.GlobalTransform;
+			if (m.Transparent)
+			{
+				transparent.Add(new Obb
 				{
 					Center = t * ((m.Blas.Lo + m.Blas.Hi) * 0.5f),
 					InvRotation = t.Basis.Orthonormalized().Transposed(),
 					Half = t.Basis.Scale.Abs() * (m.Blas.Hi - m.Blas.Lo) * 0.5f,
 				});
-			}
-		RebuildMeshSdf(Vector3.Zero);
-		byte[] tris = _triangleList.ToArray();
-		foreach (MeshSource m in _meshes)
-		{
-			if (!m.Alive || m.Skeleton != null || m.EmissionEnergy <= 0f || m.Emission.R + m.Emission.G + m.Emission.B <= 0f)
 				continue;
-			Transform3D xf = m.Node.GlobalTransform;
+			}
+			meshSources.Add((m.Node, m.Blas, m.TwoSided, t));
+			if (m.EmissionEnergy <= 0f || m.Emission.R + m.Emission.G + m.Emission.B <= 0f)
+				continue;
 			foreach (var (lo, hi, _) in m.Blas.EmitterParts(tris))
 			{
-				var obb = new Obb
+				emissive.Add(new Obb
 				{
-					Center = xf * ((lo + hi) * 0.5f),
-					InvRotation = xf.Basis.Orthonormalized().Transposed(),
-					Half = xf.Basis.Scale.Abs() * (hi - lo) * 0.5f,
-				};
-				_sdfEmissive.Add(obb);
-				Aabb w = xf * new Aabb(lo, hi - lo);
-				_sdfEmissiveBounds.Add(w);
+					Center = t * ((lo + hi) * 0.5f),
+					InvRotation = t.Basis.Orthonormalized().Transposed(),
+					Half = t.Basis.Scale.Abs() * (hi - lo) * 0.5f,
+				});
+				emissiveBounds.Add(t * new Aabb(lo, hi - lo));
 			}
 		}
-		_emissiveGrid = null;
+		lock (_sdfGridLock)
+		{
+			_sdfBoxes = boxes;
+			_sdfEmissive = emissive;
+			_sdfEmissiveBounds = emissiveBounds;
+			_sdfTransparent = transparent;
+			_sdfMeshSources = meshSources;
+			_sdfGrid = null;
+			_emissiveGrid = null;
+		}
+		RebuildMeshSdf(Vector3.Zero);
 		_staticSignature = null;
 	}
+
+	private bool _meshSdfReported;
 
 	private void RebuildMeshSdf(Vector3 shift)
 	{
@@ -573,10 +616,13 @@ public partial class RCGIScene : Node
 			});
 		}
 		_meshSdf = new RCGIMeshSdf(instances, _blasNodeList.ToArray(), _triangleList.ToArray());
-		if (_meshSdf.Count > 0)
+		if (_meshSdf.Count > 0 && !_meshSdfReported)
+		{
+			_meshSdfReported = true;
 			GD.Print($"GI: probe placement sees {_meshSdf.Count} mesh pieces");
+		}
 	}
-	private readonly List<Aabb> _sdfEmissiveBounds = [];
+	private List<Aabb> _sdfEmissiveBounds = [];
 	private Dictionary<Vector3I, List<int>> _emissiveGrid;
 	private const float EmissiveGridCell = 1f, EmissiveGridReach = 1f; // m
 
@@ -803,6 +849,17 @@ public partial class RCGIScene : Node
 	/// (probe placement's distance field, terrains) the same way, keeps showing the current lighting on
 	/// the moved world (frozen), and rebuilds at the new coordinates in the background; the rebuilt GI
 	/// takes over when ready (as with LoadDistance streaming).
+	/// Rebuild the GI in the background with the same volumes (RCGIManager.RePlace: probes must come on
+	/// where the current layout has no room); the current one keeps lighting until the new one is ready.
+	public void RequestRebuild()
+	{
+		if (Rc == null || !IsInstanceValid(Rc) || _pendingRc != null)
+			return;
+		_shiftedLayout = Rc.Layout == null ? null : new Dictionary<RCGIVolume, Aabb>(Rc.Layout);
+		_forceRebuild = true;
+		_streamTimer = 1.0;
+	}
+
 	public void ShiftOrigin(Vector3 offset)
 	{
 		if (offset == Vector3.Zero || Rc == null || !IsInstanceValid(Rc))
@@ -816,20 +873,9 @@ public partial class RCGIScene : Node
 		}
 		_pendingRc = null;
 		Rc.WaitForSetup();
-		for (int i = 0; i < _sdfBoxes.Count; i++)
-			_sdfBoxes[i] = _sdfBoxes[i] with { Center = _sdfBoxes[i].Center + offset };
-		for (int i = 0; i < _sdfEmissive.Count; i++)
-			_sdfEmissive[i] = _sdfEmissive[i] with { Center = _sdfEmissive[i].Center + offset };
-		for (int i = 0; i < _sdfTransparent.Count; i++)
-			_sdfTransparent[i] = _sdfTransparent[i] with { Center = _sdfTransparent[i].Center + offset };
-		for (int i = 0; i < _sdfEmissiveBounds.Count; i++)
-			_sdfEmissiveBounds[i] = new Aabb(_sdfEmissiveBounds[i].Position + offset, _sdfEmissiveBounds[i].Size);
-		_sdfGrid = null;
-		_emissiveGrid = null;
-		_staticSignature = null;
+		RefreshPlacementGeometry(); // from the moved nodes
 		foreach (TerrainSource t in _terrains)
 			t.Terrain.Shift(offset);
-		RebuildMeshSdf(offset);
 		_terrainHeightsDirty = true;
 		_terrainPackFrame = ulong.MaxValue;
 		Rc.FreezeShifted(offset);

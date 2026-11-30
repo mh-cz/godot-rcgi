@@ -226,6 +226,7 @@ public partial class RCGIManager : Node
 		public int Entry;
 		public Vector3I Coord; // position in its entry's brick grid
 		public ulong RelitFrame = ulong.MaxValue; // last frame traced in ModeFull / ModeRelight (emitter light redone)
+		public bool ResetHistory; // level 0: a probe in it came on in a reused atlas slot: no hysteresis next merge
 		public bool EmitterDirty; // level 0: emitter light to recompute at its next merge (MarkEmitterChanged)
 		public int MergeWait; // frames a flagged re-merge has been waiting for MergeBudget (ScheduleMerges)
 		public int[] Probes;
@@ -308,6 +309,7 @@ public partial class RCGIManager : Node
 	private uint[] _geoCaps = new uint[GeoBuffers];
 	private byte[] _sentLights;
 	private int _seenHitIdEpoch;
+	private uint _workListCap;
 	private int _uploadedTerrainVersion = -1, _uploadedTerrainHeightsVersion = -1, _seenTerrainCount = -1;
 	private Rid _brickRayBuffer;
 	private uint[] _brickTable = [];
@@ -591,6 +593,74 @@ public partial class RCGIManager : Node
 	/// Active probes are numbered (atlas slot); only they get irradiance / visibility tiles.
 	private string _staticSignature;
 
+	/// One region's placement settings (PlaceProbes, RePlace).
+	private readonly struct PlacementParams
+	{
+		public readonly float Spacing, Clearance, FarLimit, QueryRange, Step, EmClear, KeepAboveFloor;
+
+		public PlacementParams(RCGIManager m, Entry e0)
+		{
+			Spacing = e0.Spacing;
+			Clearance = Mathf.Min(m.Clearance * Spacing, 0.5f);
+			FarLimit = m.FarFromSurface * Spacing * Mathf.Sqrt(3f);
+			// Distances are only compared with the clearance and farLimit: no need to look farther.
+			QueryRange = Mathf.Max(FarLimit, Clearance) + 0.01f;
+			Step = Spacing * m.MaxRelocation / 2f;
+			EmClear = Mathf.Min(m.EmissiveClearance * Spacing, 1f);
+			KeepAboveFloor = m.KeepAboveFloor;
+		}
+
+		/// How far a geometry change can affect placement (relocation search + clearances).
+		public float Reach => 2f * Step * Mathf.Sqrt(3f) + Mathf.Max(QueryRange, Mathf.Max(EmClear, KeepAboveFloor)) + Spacing;
+	}
+
+	/// Level-0 probe i of e0: moved out of geometry (offset) and kept or disabled. Thread-safe.
+	private void PlaceOne(Entry e0, int i, in PlacementParams pp, out Vector3 offset, out bool keep)
+	{
+		float clearance = pp.Clearance, emClear = pp.EmClear, queryRange = pp.QueryRange, step = pp.Step;
+		var p = new Vector3(i % e0.Counts.X, (i / e0.Counts.X) % e0.Counts.Y, i / (e0.Counts.X * e0.Counts.Y));
+		Vector3 basePos = e0.Origin + p * e0.Spacing;
+		offset = Vector3.Zero;
+		float d = _scene.SceneDistance(basePos, queryRange);
+		// Clear = far enough from every surface, and farther still from glowing ones (EmissiveClearance).
+		// Score: how clear the worse of the two is, relative to what's wanted (>= 1 = clear).
+		float Score(Vector3 at, float dist) => emClear <= 0f ? dist / MathF.Max(clearance, 1e-4f)
+			: MathF.Min(dist / MathF.Max(clearance, 1e-4f), _scene.EmissiveDistance(at, emClear) / emClear);
+
+		if (Score(basePos, d) < 1f)
+		{
+			// Closest candidate (5x5x5 within MaxRelocation) that is clear, else the clearest one.
+			float bestLenSq = float.MaxValue, fallbackScore = Score(basePos, d);
+			Vector3 bestOff = Vector3.Zero, fallbackOff = Vector3.Zero;
+			bool found = false;
+			for (int z = -2; z <= 2; z++)
+			for (int y = -2; y <= 2; y++)
+			for (int x = -2; x <= 2; x++)
+			{
+				if (x == 0 && y == 0 && z == 0)
+					continue;
+				var off = new Vector3(x, y, z) * step;
+				float score = Score(basePos + off, _scene.SceneDistance(basePos + off, queryRange));
+				if (score >= 1f && off.LengthSquared() < bestLenSq)
+				{
+					found = true;
+					bestLenSq = off.LengthSquared();
+					bestOff = off;
+				}
+				if (score > fallbackScore)
+				{
+					fallbackScore = score;
+					fallbackOff = off;
+				}
+			}
+			offset = found ? bestOff : fallbackOff;
+			d = _scene.SceneDistance(basePos + offset, queryRange);
+		}
+		keep = d > 0.02f && (d <= pp.FarLimit
+			|| _scene.TransparentDistance(basePos + offset, pp.FarLimit) < pp.FarLimit // near glass
+			|| (pp.KeepAboveFloor > 0f && _scene.DistanceBelow(basePos + offset, pp.KeepAboveFloor) <= pp.KeepAboveFloor));
+	}
+
 	private void PlaceProbes()
 	{
 		int dataRows = (ProbeCount0 + ProbeDataWidth - 1) / ProbeDataWidth;
@@ -627,56 +697,16 @@ public partial class RCGIManager : Node
 			int movedHere = 0;
 			_scene.EmissiveDistance(Vector3.Zero, 0f); // builds its lookup grid here, before the parallel loop
 
+			var pp = new PlacementParams(this, e0);
 			Parallel.For(0, e0.ProbeCount, LayoutParallelism, i =>
 			{
-				var p = new Vector3(i % e0.Counts.X, (i / e0.Counts.X) % e0.Counts.Y, i / (e0.Counts.X * e0.Counts.Y));
-				Vector3 basePos = e0.Origin + p * s;
-				Vector3 offset = Vector3.Zero;
-				float d = _scene.SceneDistance(basePos, queryRange);
-				// Clear = far enough from every surface, and farther still from glowing ones (EmissiveClearance).
-				// Score: how clear the worse of the two is, relative to what's wanted (>= 1 = clear).
-				float Score(Vector3 at, float dist) => emClear <= 0f ? dist / MathF.Max(clearance, 1e-4f)
-					: MathF.Min(dist / MathF.Max(clearance, 1e-4f), _scene.EmissiveDistance(at, emClear) / emClear);
-
-				if (Score(basePos, d) < 1f)
-				{
-					// Closest candidate (5x5x5 within MaxRelocation) that is clear, else the clearest one.
-					float bestLenSq = float.MaxValue, fallbackScore = Score(basePos, d);
-					Vector3 bestOff = Vector3.Zero, fallbackOff = Vector3.Zero;
-					bool found = false;
-					for (int z = -2; z <= 2; z++)
-					for (int y = -2; y <= 2; y++)
-					for (int x = -2; x <= 2; x++)
-					{
-						if (x == 0 && y == 0 && z == 0)
-							continue;
-						var off = new Vector3(x, y, z) * step;
-						float score = Score(basePos + off, _scene.SceneDistance(basePos + off, queryRange));
-						if (score >= 1f && off.LengthSquared() < bestLenSq)
-						{
-							found = true;
-							bestLenSq = off.LengthSquared();
-							bestOff = off;
-						}
-						if (score > fallbackScore)
-						{
-							fallbackScore = score;
-							fallbackOff = off;
-						}
-					}
-					offset = found ? bestOff : fallbackOff;
-					d = _scene.SceneDistance(basePos + offset, queryRange);
-					if (offset != Vector3.Zero)
-						System.Threading.Interlocked.Increment(ref movedHere);
-				}
-
+				PlaceOne(e0, i, pp, out Vector3 offset, out bool keep);
+				if (offset != Vector3.Zero)
+					System.Threading.Interlocked.Increment(ref movedHere);
 				int gp = e0.PdOffset + i;
 				_probeData[gp * 4 + 0] = offset.X;
 				_probeData[gp * 4 + 1] = offset.Y;
 				_probeData[gp * 4 + 2] = offset.Z;
-				bool keep = d > 0.02f && (d <= farLimit
-					|| _scene.TransparentDistance(basePos + offset, farLimit) < farLimit // near glass
-					|| (KeepAboveFloor > 0f && _scene.DistanceBelow(basePos + offset, KeepAboveFloor) <= KeepAboveFloor));
 				_probeData[gp * 4 + 3] = keep ? 1f : 0f;
 			});
 			moved += movedHere;
@@ -729,7 +759,8 @@ public partial class RCGIManager : Node
 	private void ComputeAtlasLayout()
 	{
 		int tile = Mathf.Max(VisibilityResolution, IrradianceResolution);
-		int n = Mathf.Max(ActiveProbes0, 1);
+		// Spare tiles for probes that come on later (RePlace: something moved and freed space).
+		int n = Mathf.Max(ActiveProbes0 + Math.Max(256, ActiveProbes0 / 8), 1);
 		// 2D Morton layout (rc_slot_tile): slots below 2^(2k) fill a 2^k x 2^k square, below 2^(2k-1) its
 		// upper half (x bits are the even ones).
 		int bits = 0;
@@ -744,6 +775,9 @@ public partial class RCGIManager : Node
 				$"VisibilityResolution {VisibilityResolution}; use coarser or smaller regions. RC is disabled.");
 			return;
 		}
+		_freeSlots.Clear();
+		for (int slot = _tilesPerRow * _rows - 1; slot >= ActiveProbes0; slot--)
+			_freeSlots.Push(slot);
 		long visMb = (long)_tilesPerRow * VisibilityResolution * _rows * VisibilityResolution * 2 / (1024 * 1024);
 		GD.Print($"RC: atlas {_tilesPerRow}x{_rows} tiles, visibility map {visMb} MB");
 	}
@@ -787,6 +821,13 @@ public partial class RCGIManager : Node
 			}
 		}
 		LinkBricks();
+		_brickAt = new Dictionary<Vector3I, Brick>[_entries.Length];
+		for (int ei = 0; ei < _entries.Length; ei++)
+		{
+			_brickAt[ei] = [];
+			foreach (Brick b in _bricksByEntry[ei])
+				_brickAt[ei][b.Coord] = b;
+		}
 		_workListCapacity = 0;
 		foreach (Brick b in _bricks)
 			_workListCapacity += b.Probes.Length;
@@ -1123,6 +1164,11 @@ public partial class RCGIManager : Node
 					AddToRegion(_movedByNode, _prevNode[k], _prevBounds[k]); // removed: its area changes
 				if (_prevAlive[k] && !first && Glows(_prevBoxEmission[k]))
 					_emitterChanges.Add(_prevBounds[k]);
+				if (_prevAlive[k] && !first && (isBox || meshes[m].Skeleton == null))
+				{
+					_placementDirty = _placementDirty?.Merge(_prevBounds[k]) ?? _prevBounds[k];
+					_placementIdle = 0;
+				}
 				_prevAlive[k] = false;
 				continue;
 			}
@@ -1172,6 +1218,18 @@ public partial class RCGIManager : Node
 					else
 						AddToRegion(_recolouredByNode, key, bounds);
 				}
+				// Static geometry moved / came / went / changed glow: probe placement around it is stale.
+				if (isBox || meshes[m].Skeleton == null)
+				{
+					bool placementChange = !_prevAlive[k] || _prevNode[k] != node || xf != _prevBoxTransform[k]
+						|| Glows(emission) != Glows(_prevBoxEmission[k]) || transparent != _prevTransparent[k];
+					if (placementChange)
+					{
+						Aabb area = _prevAlive[k] ? _prevBounds[k].Merge(bounds) : bounds;
+						_placementDirty = _placementDirty?.Merge(area) ?? area;
+						_placementIdle = 0;
+					}
+				}
 				// A glowing object that changed in any way (the scene stamped it): its light at every probe
 				// it reaches, old and new place.
 				if (Glows(emission) || (_prevAlive[k] && Glows(_prevBoxEmission[k])))
@@ -1207,9 +1265,185 @@ public partial class RCGIManager : Node
 		foreach (Aabb changed in _emitterChanges)
 			MarkEmitterChanged(changed);
 		_emitterChanges.Clear();
+		if (_replaceTask != null && _replaceTask.IsCompleted)
+		{
+			var (zoneChanged, jobs) = (_replaceChanged, _replaceJobs);
+			_replaceTask = null;
+			ApplyRePlace(zoneChanged, jobs);
+		}
+		if (_replaceTask == null && _placementDirty is Aabb dirty && ++_placementIdle >= RePlaceAfterIdleFrames)
+		{
+			_placementDirty = null;
+			StartRePlace(dirty);
+		}
+	}
+
+	private sealed class RePlaceJob
+	{
+		public int Entry;
+		public int[] Probes;
+		public (Vector3 Offset, bool Keep)[] Results;
+	}
+
+	private System.Threading.Tasks.Task _replaceTask;
+	private Aabb _replaceChanged;
+	private List<RePlaceJob> _replaceJobs;
+
+	/// Probe placement around static geometry that moved (once it has been still RePlaceAfterIdleFrames),
+	/// computed on a worker from the current geometry; ApplyRePlace takes the result a frame or two later.
+	private void StartRePlace(Aabb changed)
+	{
+		_scene.RefreshPlacementGeometry();
+		_scene.SceneDistance(Vector3.Zero, 0f); // lookup grids built here, not on the worker
+		_scene.EmissiveDistance(Vector3.Zero, 0f);
+		var jobs = new List<RePlaceJob>();
+		foreach (RegionInfo region in _regions)
+		{
+			Entry e0 = _entries[region.FirstEntry];
+			var pp = new PlacementParams(this, e0);
+			Aabb zone = changed.Grow(pp.Reach);
+			if (!zone.Intersects(new Aabb(region.Min, region.Max - region.Min)))
+				continue;
+			var probes = new List<int>();
+			GridRange(e0, zone, probes.Add);
+			if (probes.Count > 0)
+				jobs.Add(new RePlaceJob { Entry = region.FirstEntry, Probes = probes.ToArray(), Results = new (Vector3, bool)[probes.Count] });
+		}
+		_replaceChanged = changed;
+		_replaceJobs = jobs;
+		var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, System.Environment.ProcessorCount / 2) };
+		_replaceTask = System.Threading.Tasks.Task.Run(() =>
+		{
+			foreach (RePlaceJob job in jobs)
+			{
+				Entry e0 = _entries[job.Entry];
+				var pp = new PlacementParams(this, e0);
+				Parallel.For(0, job.Probes.Length, options, k =>
+				{
+					PlaceOne(e0, job.Probes[k], pp, out Vector3 off, out bool keep);
+					job.Results[k] = (off, keep);
+				});
+			}
+		});
+	}
+
+	/// The re-placed probes (StartRePlace) applied: moved probes are re-traced
+	/// with new visibility maps and merge masks; probes coming on take a spare atlas slot (their brick
+	/// must have ray storage), probes going off free theirs. If a probe has to come on in a brick without
+	/// rays (it was all empty at load) or the atlas is full, the GI is rebuilt in the background instead.
+	private void ApplyRePlace(Aabb changed, List<RePlaceJob> jobs)
+	{
+		bool rebuild = false;
+		int movedCount = 0, onCount = 0, offCount = 0;
+		var changedProbes = new List<(int Entry, int Probe)>();
+		foreach (RePlaceJob job in jobs)
+		{
+			int e = job.Entry;
+			Entry e0 = _entries[e];
+			int[] probes = job.Probes;
+			var results = job.Results;
+			var touched = new HashSet<Brick>();
+			for (int k = 0; k < probes.Length; k++)
+			{
+				int i = probes[k], gp = e0.PdOffset + i;
+				var (off, keep) = results[k];
+				bool wasOn = _probeData[gp * 4 + 3] > 0.5f;
+				var oldOff = new Vector3(_probeData[gp * 4], _probeData[gp * 4 + 1], _probeData[gp * 4 + 2]);
+				bool moved = keep && wasOn && !off.IsEqualApprox(oldOff);
+				if (keep == wasOn && !moved)
+					continue;
+				Vector3I coord = new(i % e0.Counts.X / BrickSize, i / e0.Counts.X % e0.Counts.Y / BrickSize,
+					i / (e0.Counts.X * e0.Counts.Y) / BrickSize);
+				if (keep && !wasOn)
+				{
+					// Coming on: needs ray storage (a kept brick) and an atlas slot.
+					if (!_brickAt[e].TryGetValue(coord, out Brick b) || _freeSlots.Count == 0)
+					{
+						rebuild = true;
+						continue;
+					}
+					int slot = _freeSlots.Pop();
+					_probeData[gp * 4 + 3] = slot + 1;
+					var list = new List<int>(b.Probes) { i };
+					list.Sort();
+					b.Probes = list.ToArray();
+					b.Cost = (long)b.Probes.Length * e0.Dirs;
+					b.ResetHistory = true;
+					_brickOfProbe[e][i] = b;
+					touched.Add(b);
+					onCount++;
+				}
+				else if (!keep && wasOn)
+				{
+					_freeSlots.Push((int)(_probeData[gp * 4 + 3] + 0.5f) - 1);
+					_probeData[gp * 4 + 3] = 0f;
+					Brick b = _brickOfProbe[e][i];
+					if (b != null)
+					{
+						b.Probes = b.Probes.Where(p => p != i).ToArray();
+						b.Cost = (long)b.Probes.Length * e0.Dirs;
+						touched.Add(b);
+					}
+					_brickOfProbe[e][i] = null;
+					offCount++;
+				}
+				else
+				{
+					movedCount++;
+					touched.Add(_brickOfProbe[e][i]);
+				}
+				_probeData[gp * 4] = off.X;
+				_probeData[gp * 4 + 1] = off.Y;
+				_probeData[gp * 4 + 2] = off.Z;
+				changedProbes.Add((e, i));
+			}
+		}
+		if (changedProbes.Count > 0)
+		{
+			ActiveProbes0 += onCount - offCount;
+			MovedProbes0 += movedCount;
+			_workListCapacity = 0;
+			foreach (Brick b in _bricks)
+				_workListCapacity += b.Probes.Length;
+			UploadProbeData();
+			foreach (var (e, i) in changedProbes)
+			{
+				int gp = _entries[e].PdOffset + i;
+				if (_probeData[gp * 4 + 3] > 0.5f)
+					EnqueueVisibility(gp);
+				EnqueueMask(e, i);
+			}
+			// Their rays start somewhere else now: re-trace around the change (moved and new probes).
+			MarkChanged(changed, ModeFull);
+			GD.Print($"RC: probes re-placed around a change: {movedCount} moved, {onCount} on, {offCount} off");
+		}
+		if (rebuild)
+		{
+			GD.Print("RC: probes must come on where there is no room (empty brick or full atlas): rebuilding the GI");
+			_scene.RequestRebuild();
+		}
+	}
+
+	/// Probe data changed (RePlace): to the GPU buffer and the materials' texture.
+	private void UploadProbeData()
+	{
+		byte[] bytes = RCGIScene.ToBytes(_probeData);
+		Rid buffer = _probeDataBuffer;
+		RenderingServer.CallOnRenderThread(Callable.From(() =>
+		{
+			if (_rd != null && buffer.IsValid)
+				_rd.BufferUpdate(buffer, 0, (uint)bytes.Length, bytes);
+		}));
+		_probeDataTexture?.Update(Image.CreateFromData(ProbeDataWidth, _probeData.Length / 4 / ProbeDataWidth, false,
+			Image.Format.Rgbaf, bytes));
 	}
 
 	private readonly List<Aabb> _emitterChanges = [];
+	private readonly Stack<int> _freeSlots = new(); // unused irradiance / visibility atlas slots
+	private Dictionary<Vector3I, Brick>[] _brickAt = []; // per entry: brick grid cell -> brick
+	private Aabb? _placementDirty; // static geometry changed here since the last RePlace
+	private int _placementIdle; // frames since it last grew
+	private const int RePlaceAfterIdleFrames = 15;
 	private static bool Glows(Color emission) => emission.R + emission.G + emission.B > 0f;
 
 	/// A glowing object moved / changed / came / went: the emitter light the irradiance pass caches per
@@ -1911,9 +2145,10 @@ public partial class RCGIManager : Node
 				{
 					// Level-0 merge lists feed the irradiance pass: top 8 bits = the update's hysteresis, bit 23 =
 					// direct light changed (its emitter light is recomputed, else read from the emitter atlas).
-					int q = Math.Clamp(Mathf.RoundToInt(b.H * 255f), 0, 255) << 24
+					int q = (b.ResetHistory ? 0 : Math.Clamp(Mathf.RoundToInt(b.H * 255f), 0, 255) << 24)
 						| (b.RelitFrame == _frame || b.EmitterDirty ? 1 << 23 : 0);
 					b.EmitterDirty = false;
+					b.ResetHistory = false;
 					foreach (int p in b.Probes)
 						dst[pos++] = p | q;
 				}
@@ -2147,7 +2382,8 @@ public partial class RCGIManager : Node
 		int parallaxBytes = (int)((TotalRays + 3) / 4 * 4);
 		_parallaxBuffer = _rd.StorageBufferCreate((uint)parallaxBytes, Filled(parallaxBytes, 0xFF));
 		_maskListBuffer = _rd.StorageBufferCreate((uint)(Math.Max(MaskRaysPerFrame, 1) * 4));
-		_workListBuffer = _rd.StorageBufferCreate((uint)(Math.Max(_workListCapacity, 1) * 2 * 4)); // trace + merge lists
+		_workListCap = (uint)(Math.Max(_workListCapacity, 1) * 2 * 4);
+		_workListBuffer = _rd.StorageBufferCreate(_workListCap); // trace + merge lists
 		_visListBuffer = _rd.StorageBufferCreate((uint)(Math.Max(VisibilityProbesPerFrame, 1) * 4));
 
 		_emitTex = CreateAtlas(_tilesPerRow * IrradianceResolution, _rows * IrradianceResolution,
@@ -2337,7 +2573,17 @@ public partial class RCGIManager : Node
 			}
 		}
 		if (workLength > 0)
+		{
+			// Probes that came on (RePlace) can outgrow the list.
+			if (workLength * 4 > _workListCap)
+			{
+				_rd.FreeRid(_workListBuffer);
+				_workListCap = (uint)(workLength * 4 * 3 / 2);
+				_workListBuffer = _rd.StorageBufferCreate(_workListCap);
+				CreateUniformSets();
+			}
 			_rd.BufferUpdate(_workListBuffer, 0, (uint)(workLength * 4), workList);
+		}
 		ArrayPool<byte>.Shared.Return(workList);
 		_rd.CaptureTimestamp("rc_prep");
 
@@ -2627,6 +2873,7 @@ public partial class RCGIManager : Node
 	public void ShutdownNow()
 	{
 		_setupTask?.Wait(); // not across a C# reload
+		_replaceTask?.Wait();
 		_gpuReady = false;
 		_irradianceTexture.TextureRdRid = new Rid();
 		_visibilityTexture.TextureRdRid = new Rid();
@@ -2653,6 +2900,7 @@ public partial class RCGIManager : Node
 	public override void _ExitTree()
 	{
 		_setupTask?.Wait();
+		_replaceTask?.Wait();
 		_gpuReady = false;
 		_irradianceTexture.TextureRdRid = new Rid();
 		_visibilityTexture.TextureRdRid = new Rid();
