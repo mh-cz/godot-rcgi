@@ -492,6 +492,20 @@ public partial class RCGIScene : Node
 	private readonly Dictionary<string, Variant> _materialParams = [];
 	private readonly List<Obb> _sdfBoxes = [];
 	private readonly List<Obb> _sdfEmissive = [];
+	// Transparent boxes / mesh bounds present at load (TransparentDistance).
+	private readonly List<Obb> _sdfTransparent = [];
+
+	/// Distance to the nearest transparent surface present at load (box, or a mesh's bounding box), up
+	/// to maxDistance. Probe placement keeps probes within reach of a surface switched on - glass counts
+	/// for that (a glass object in mid-air had no probes around it: dark, sharp-edged patches), though not
+	/// as solid. Thread-safe.
+	public float TransparentDistance(Vector3 p, float maxDistance)
+	{
+		float best = maxDistance;
+		foreach (Obb b in _sdfTransparent)
+			best = MathF.Min(best, MathF.Abs(ObbDistance(b, p)));
+		return best;
+	}
 
 	// Mesh pieces present at load, for probe placement (RCGIMeshSdf; like _sdfBoxes for boxes).
 	private readonly List<(MeshInstance3D Node, RCGIMeshBlas Blas, bool TwoSided, Transform3D Xf)> _sdfMeshSources = [];
@@ -505,6 +519,16 @@ public partial class RCGIScene : Node
 		foreach (MeshSource m in _meshes)
 			if (m.Alive && m.Skeleton == null && !m.Transparent && IsInstanceValid(m.Node))
 				_sdfMeshSources.Add((m.Node, m.Blas, m.TwoSided, m.Node.GlobalTransform));
+			else if (m.Alive && m.Skeleton == null && m.Transparent && IsInstanceValid(m.Node))
+			{
+				Transform3D t = m.Node.GlobalTransform;
+				_sdfTransparent.Add(new Obb
+				{
+					Center = t * ((m.Blas.Lo + m.Blas.Hi) * 0.5f),
+					InvRotation = t.Basis.Orthonormalized().Transposed(),
+					Half = t.Basis.Scale.Abs() * (m.Blas.Hi - m.Blas.Lo) * 0.5f,
+				});
+			}
 		RebuildMeshSdf(Vector3.Zero);
 		byte[] tris = _triangleList.ToArray();
 		foreach (MeshSource m in _meshes)
@@ -796,6 +820,8 @@ public partial class RCGIScene : Node
 			_sdfBoxes[i] = _sdfBoxes[i] with { Center = _sdfBoxes[i].Center + offset };
 		for (int i = 0; i < _sdfEmissive.Count; i++)
 			_sdfEmissive[i] = _sdfEmissive[i] with { Center = _sdfEmissive[i].Center + offset };
+		for (int i = 0; i < _sdfTransparent.Count; i++)
+			_sdfTransparent[i] = _sdfTransparent[i] with { Center = _sdfTransparent[i].Center + offset };
 		for (int i = 0; i < _sdfEmissiveBounds.Count; i++)
 			_sdfEmissiveBounds[i] = new Aabb(_sdfEmissiveBounds[i].Position + offset, _sdfEmissiveBounds[i].Size);
 		_sdfGrid = null;
@@ -1155,7 +1181,7 @@ public partial class RCGIScene : Node
 			if (_staticSignature != null)
 				return _staticSignature;
 			using var kb = new RCGIDiskCache.KeyBuilder("static");
-			foreach (List<Obb> list in new[] { _sdfBoxes, _sdfEmissive })
+			foreach (List<Obb> list in new[] { _sdfBoxes, _sdfEmissive, _sdfTransparent })
 			{
 				kb.Add(list.Count);
 				foreach (Obb b in list)
@@ -1819,6 +1845,17 @@ public partial class RCGIScene : Node
 			else
 				_boxes[slot] = source;
 
+			if (_initialCollect && transparent)
+			{
+				// Glass: not solid for placement, but probes near it stay on (TransparentDistance).
+				Transform3D t = mi.GlobalTransform;
+				_sdfTransparent.Add(new Obb
+				{
+					Center = t.Origin,
+					InvRotation = t.Basis.Orthonormalized().Transposed(),
+					Half = t.Basis.Scale.Abs() * box.Size * 0.5f,
+				});
+			}
 			if (_initialCollect && !transparent)
 			{
 				// Probe placement's distance field: the boxes present at start.

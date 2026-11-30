@@ -131,6 +131,14 @@ vec4 rc_sample_region(int r, vec3 P, vec3 N, vec3 S, vec3 V) {
 		vec3 pp = origin + vec3(pc) * spacing + pd.xyz;
 		vec3 tri = mix(vec3(1.0) - alpha, alpha, vec3(off));
 
+#if defined(GI_ALPHA_BLEND) || defined(GI_ALPHA_SCISSOR)
+		// Glass / cut-outs: nothing blocks the probes behind the surface (it doesn't count as geometry
+		// for the visibility maps), and their light - arriving from behind - would show on the surface
+		// as sharp-edged bright patches. What is behind already shows through the transparency.
+		if (dot(pp - Pb, N) < 0.0) {
+			continue;
+		}
+#endif
 		vec3 to_probe = normalize(pp - P);
 		float wrap = (dot(to_probe, N) + 1.0) * 0.5;
 		float w = wrap * wrap + 0.2;

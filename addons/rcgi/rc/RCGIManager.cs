@@ -675,6 +675,7 @@ public partial class RCGIManager : Node
 				_probeData[gp * 4 + 1] = offset.Y;
 				_probeData[gp * 4 + 2] = offset.Z;
 				bool keep = d > 0.02f && (d <= farLimit
+					|| _scene.TransparentDistance(basePos + offset, farLimit) < farLimit // near glass
 					|| (KeepAboveFloor > 0f && _scene.DistanceBelow(basePos + offset, KeepAboveFloor) <= KeepAboveFloor));
 				_probeData[gp * 4 + 3] = keep ? 1f : 0f;
 			});
