@@ -38,6 +38,12 @@ layout(set = 0, binding = 18, std430) restrict buffer DirectCache {
 	uint direct_cache[];
 };
 
+// Per ray: transmittance of the transparent objects on the ray's interval (up to its hit), written by
+// MODE_FULL (geometry is all it depends on). The merge pass tints the light from above with it.
+layout(set = 0, binding = 31, std430) restrict buffer RayTransmittance {
+	uint ray_transmittance[];
+};
+
 #define MODE_FULL 0
 #define MODE_RELIGHT 1
 #define MODE_BOUNCE 2
@@ -80,9 +86,17 @@ void main() {
 	}
 	geo_dynamic_min_t = 0.0; // shadow rays from the hit keep contact shadows
 
+	vec3 trans;
+	if (mode == MODE_FULL) {
+		trans = transmittance(o, dir, t0, hit == GEO_NONE ? t1 : best);
+		ray_transmittance[out_index] = pack_ray(trans, RAY_HIT);
+	} else {
+		trans = ray_rgb(ray_transmittance[out_index]);
+	}
+
 	if (hit == GEO_NONE) {
 		bool top = c_upper(c) < 0;
-		rays_raw[out_index] = pack_ray(top ? sky(dir) : vec3(0.0), RAY_MISS);
+		rays_raw[out_index] = pack_ray(top ? sky(dir) * trans : vec3(0.0), RAY_MISS);
 		return;
 	}
 	uint state = best < 1e-4 ? RAY_INSIDE : RAY_HIT;
@@ -102,5 +116,5 @@ void main() {
 		}
 		direct_cache[out_index] = pack_ray(direct, RAY_HIT);
 	}
-	rays_raw[out_index] = pack_ray(direct + bounce_light(hit, p, n, dir), state);
+	rays_raw[out_index] = pack_ray((direct + bounce_light(hit, p, n, dir)) * trans, state);
 }

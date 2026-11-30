@@ -37,6 +37,10 @@ layout(set = 0, binding = 11, std430) restrict readonly buffer ParallaxMasks {
 	uint parallax_masks[]; // per lower ray, one byte each (4 per uint): bit i = upper neighbour i's ray start visible from the ray end
 };
 
+layout(set = 0, binding = 31, std430) restrict readonly buffer RayTransmittance {
+	uint ray_transmittance[]; // rc_trace
+};
+
 void main() {
 	int c = pc.cascade.x;
 	int res = c_dir_res(c);
@@ -105,5 +109,7 @@ void main() {
 		wsum += w;
 	}
 	vec3 far_light = wsum > 1e-4 ? sum / wsum : vec3(0.0);
+	// Through the transparent objects on this ray's own interval (rc_trace).
+	far_light *= ray_rgb(ray_transmittance[out_index]);
 	rays_merged[out_index] = pack_ray(ray_rgb(raw) + far_light, RAY_MISS);
 }

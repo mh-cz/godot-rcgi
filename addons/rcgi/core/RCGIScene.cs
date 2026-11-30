@@ -388,6 +388,10 @@ public partial class RCGIScene : Node
 		public Color Emission; // linear, without energy
 		public float EmissionEnergy;
 		public ShaderMaterial Material;
+		/// Transparent material: traced in the transparent BVH, tints light by Transmit instead of
+		/// blocking it (rcgi_geometry transmittance).
+		public bool Transparent;
+		public Color Transmit;
 	}
 
 	/// One traced surface of a non-box MeshInstance3D, or (skinned meshes) the part of a surface that
@@ -410,6 +414,8 @@ public partial class RCGIScene : Node
 		public ShaderMaterial Material;
 		/// First of its hit ids (AllocHitRange): fixed while it lives, so RC's cached hits stay valid.
 		public int HitBase;
+		public bool Transparent; // see BoxSource
+		public Color Transmit;
 	}
 
 	// Mesh hit id pages (HitPageSize ids each) -> mesh slot. Allocated from the end and never moved (a
@@ -490,7 +496,7 @@ public partial class RCGIScene : Node
 	{
 		_sdfMeshSources.Clear();
 		foreach (MeshSource m in _meshes)
-			if (m.Alive && m.Skeleton == null && IsInstanceValid(m.Node))
+			if (m.Alive && m.Skeleton == null && !m.Transparent && IsInstanceValid(m.Node))
 				_sdfMeshSources.Add((m.Node, m.Blas, m.TwoSided, m.Node.GlobalTransform));
 		RebuildMeshSdf(Vector3.Zero);
 		byte[] tris = _triangleList.ToArray();
@@ -1724,11 +1730,14 @@ public partial class RCGIScene : Node
 			if (whole != null)
 				DropWholeOverride(mi);
 			int slot = _freeBoxes.Count > 0 ? _freeBoxes.Pop() : _boxes.Count;
+			bool transparent = src.Transparency != BaseMaterial3D.TransparencyEnum.Disabled;
 			var source = new BoxSource
 			{
 				Alive = true,
 				Node = mi,
 				Size = box.Size,
+				Transparent = transparent,
+				Transmit = transparent ? Transmittance(src) : default,
 				Albedo = TracedAlbedo(src),
 				Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
 				EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
@@ -1739,7 +1748,7 @@ public partial class RCGIScene : Node
 			else
 				_boxes[slot] = source;
 
-			if (_initialCollect)
+			if (_initialCollect && !transparent)
 			{
 				// Probe placement's distance field: the boxes present at start.
 				Transform3D t = mi.GlobalTransform;
@@ -1779,10 +1788,10 @@ public partial class RCGIScene : Node
 			UseGiMaterial(mi, surface, sm);
 			if (IsSkinned(mi.Mesh, surface))
 				sm.SetShaderParameter("rcgi_capsule_receive", false); // characters: no capsule self-occlusion (SSAO's job)
-			if (src.Transparency != BaseMaterial3D.TransparencyEnum.Disabled)
+			bool transparent = src.Transparency != BaseMaterial3D.TransparencyEnum.Disabled;
+			if (transparent && IsSkinned(mi.Mesh, surface))
 			{
-				// Hair cards, eyelashes, foliage...: mostly see-through, so tracing them as solid
-				// triangles would wrap whatever they cover in an opaque shell. Lit, not traced.
+				// Hair cards, eyelashes on characters: lit, not traced.
 				if (_initialCollect)
 					_untracedTransparent++;
 				continue;
@@ -1819,6 +1828,8 @@ public partial class RCGIScene : Node
 				Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
 				EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
 				Material = sm,
+				Transparent = transparent,
+				Transmit = transparent ? Transmittance(src) : default,
 			});
 		}
 		if (whole != null)
@@ -2191,6 +2202,26 @@ public partial class RCGIScene : Node
 
 	/// Linear albedo a surface is traced with: albedo colour x its texture's average colour (weighted by
 	/// texture alpha), so bounce light picks up the material's colour.
+	/// What a transparent material lets through (linear rgb). Alpha blend (glass): tinted by its colour,
+	/// the more the more opaque it is - fully opaque coloured glass passes only its colour. Alpha scissor
+	/// / hash (foliage, fences): untinted light through the cut-out part (average alpha = coverage).
+	private Color Transmittance(BaseMaterial3D src)
+	{
+		Color c = src.AlbedoColor.SrgbToLinear();
+		float alpha = src.AlbedoColor.A;
+		if (src.AlbedoTexture != null)
+		{
+			Color t = TextureAverage(src.AlbedoTexture);
+			c = new Color(c.R * t.R, c.G * t.G, c.B * t.B);
+			alpha *= t.A;
+		}
+		alpha = Mathf.Clamp(alpha, 0f, 1f);
+		if (src.Transparency is BaseMaterial3D.TransparencyEnum.AlphaScissor or BaseMaterial3D.TransparencyEnum.AlphaHash)
+			return new Color(1f - alpha, 1f - alpha, 1f - alpha);
+		var white = new Color(1, 1, 1);
+		return white.Lerp(new Color(c.R, c.G, c.B), alpha);
+	}
+
 	private Color TracedAlbedo(BaseMaterial3D src)
 	{
 		Color c = src.AlbedoColor.SrgbToLinear();
@@ -2257,7 +2288,7 @@ public partial class RCGIScene : Node
 				wsum += a;
 			}
 			if (wsum > 0)
-				avg = new Color((float)(r / wsum), (float)(g / wsum), (float)(b / wsum));
+				avg = new Color((float)(r / wsum), (float)(g / wsum), (float)(b / wsum), (float)(wsum / (d.Length / 4)));
 		}
 		else
 		{
@@ -2457,7 +2488,7 @@ public partial class RCGIScene : Node
 	{
 		var list = new List<int>();
 		for (int i = 0; i < _primAlive.Length; i++)
-			if (_primAlive[i] && _primEmission[i].R + _primEmission[i].G + _primEmission[i].B > 0f
+			if (_primAlive[i] && !PrimTransparent(i, boxes) && _primEmission[i].R + _primEmission[i].G + _primEmission[i].B > 0f
 				&& (i < boxes || _meshes[i - boxes].Skeleton == null))
 				list.Add(i);
 		var packed = new List<float>();
@@ -2515,6 +2546,12 @@ public partial class RCGIScene : Node
 	public byte[] BvhNodes { get { RefreshGeometry(); return _bvhNodes; } }
 	/// Top-level leaf primitive list (binding 16): uint primitive index per entry (boxes, then meshes).
 	public byte[] BvhPrims { get { RefreshGeometry(); return _bvhPrims; } }
+	private byte[] _tbvhNodes = EmptyBvh(), _tbvhPrims = new byte[4];
+	private int _transparentCount;
+	/// Transparent primitives' BVH (same version as BvhNodes) and how many there are.
+	public byte[] TransparentBvhNodes { get { RefreshGeometry(); return _tbvhNodes; } }
+	public byte[] TransparentBvhPrims { get { RefreshGeometry(); return _tbvhPrims; } }
+	public int TransparentCount { get { RefreshGeometry(); return _transparentCount; } }
 
 	/// The colours box i is traced with: linear albedo and emission * energy (black when hidden).
 	public void BoxColors(int i, out Color albedo, out Color emission)
@@ -2623,7 +2660,13 @@ public partial class RCGIScene : Node
 				}
 			}
 			_primVisible[i] = visible;
-			TracedColors(visible, b.Albedo, b.Emission, b.EmissionEnergy, out _primAlbedo[i], out _primEmission[i]);
+			if (b.Transparent)
+			{
+				_primAlbedo[i] = visible ? b.Transmit : new Color(1, 1, 1); // hidden glass lets everything through
+				_primEmission[i] = new Color(0, 0, 0);
+			}
+			else
+				TracedColors(visible, b.Albedo, b.Emission, b.EmissionEnergy, out _primAlbedo[i], out _primEmission[i]);
 		}
 		Node lastNode = null;
 		bool lastVisible = false;
@@ -2650,6 +2693,12 @@ public partial class RCGIScene : Node
 				lastVisible = visible;
 			}
 			_primVisible[boxes + i] = visible;
+			if (m.Transparent)
+			{
+				_primAlbedo[boxes + i] = visible ? m.Transmit : new Color(1, 1, 1);
+				_primEmission[boxes + i] = new Color(0, 0, 0);
+				continue;
+			}
 			TracedColors(visible, m.Albedo, m.Emission, m.EmissionEnergy, out _primAlbedo[boxes + i], out _primEmission[boxes + i],
 				m.Skeleton != null);
 		}
@@ -2920,33 +2969,45 @@ public partial class RCGIScene : Node
 		if (!structural && !aliveChanged && _bvhBuilt && _bvhRefits < BvhRefitsBeforeRebuild)
 		{
 			_bvhNodes = RCGIBoxBvh.Refit(_bvhNodes, _bvhPrims, _primLo, _primHi);
+			if (_transparentCount > 0)
+				_tbvhNodes = RCGIBoxBvh.Refit(_tbvhNodes, _tbvhPrims, _primLo, _primHi);
 			_bvhRefits++;
 			return;
 		}
 		_bvhRefits = 0;
 		_bvhBuilt = aliveCount > 0;
-		if (aliveCount == 0)
-		{
-			_bvhNodes = EmptyBvh();
-			_bvhPrims = new byte[4];
-			return;
-		}
-		var lo = new Vector3[aliveCount];
-		var hi = new Vector3[aliveCount];
-		var primOf = new int[aliveCount];
+		// Opaque primitives in the main BVH, transparent ones in their own (rcgi_geometry transmittance).
+		(_bvhNodes, _bvhPrims, _) = BuildBvh(prims, boxes, transparent: false);
+		(_tbvhNodes, _tbvhPrims, _transparentCount) = BuildBvh(prims, boxes, transparent: true);
+	}
+
+	private bool PrimTransparent(int i, int boxes) => i < boxes ? _boxes[i].Transparent : _meshes[i - boxes].Transparent;
+
+	private (byte[] Nodes, byte[] Prims, int Count) BuildBvh(int prims, int boxes, bool transparent)
+	{
+		int count = 0;
+		for (int i = 0; i < prims; i++)
+			if (_primAlive[i] && PrimTransparent(i, boxes) == transparent)
+				count++;
+		if (count == 0)
+			return (EmptyBvh(), new byte[4], 0);
+		var lo = new Vector3[count];
+		var hi = new Vector3[count];
+		var primOf = new int[count];
 		for (int i = 0, k = 0; i < prims; i++)
 		{
-			if (!_primAlive[i])
+			if (!_primAlive[i] || PrimTransparent(i, boxes) != transparent)
 				continue;
 			lo[k] = _primLo[i];
 			hi[k] = _primHi[i];
 			primOf[k++] = i;
 		}
-		var order = new int[aliveCount];
-		_bvhNodes = RCGIBoxBvh.Build(lo, hi, order);
-		_bvhPrims = new byte[order.Length * 4];
+		var order = new int[count];
+		byte[] nodes = RCGIBoxBvh.Build(lo, hi, order);
+		var primBytes = new byte[order.Length * 4];
 		for (int k = 0; k < order.Length; k++)
-			BinaryPrimitives.WriteInt32LittleEndian(_bvhPrims.AsSpan(k * 4), primOf[order[k]]);
+			BinaryPrimitives.WriteInt32LittleEndian(primBytes.AsSpan(k * 4), primOf[order[k]]);
+		return (nodes, primBytes, count);
 	}
 
 	/// Refits in a row before a full rebuild: a refitted tree loosens as things move away from where it

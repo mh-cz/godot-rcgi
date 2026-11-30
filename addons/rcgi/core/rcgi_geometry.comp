@@ -31,6 +31,12 @@
 #define GEO_TERRAIN_BASE 0x7FFFFF00u
 #define MESH_TWO_SIDED 1
 #define MESH_DYNAMIC 2 // skinned (characters): skipped by passes that define GEO_STATIC_ONLY
+#define MESH_TRANSPARENT 4 // in the transparent BVH only; colours hold its transmittance
+
+// Transparent primitives (glass, foliage cards: RCGIScene, transparent materials) are not in the main
+// BVH - rays and shadow rays pass through them - but in a second, separate one: transmittance() walks it
+// and multiplies the transmittance (colours' albedo slot) of every transparent object the segment
+// crosses, once per object. Merge masks, visibility maps and probe placement ignore them entirely.
 
 // Hits on dynamic instances closer than this to the ray origin are ignored. A pass sets it around its
 // probe-ray queries (RC: CharacterClearance): a probe right next to a hand would otherwise see mostly
@@ -602,6 +608,56 @@ Query new_query(int kind, float t0, float t1) {
 	q.id = GEO_NONE;
 	q.flag = false;
 	return q;
+}
+
+// ---------------------------------------------------------------- transparency
+
+layout(set = 0, binding = 29, std430) restrict readonly buffer TransparentBvh {
+	BvhNode tbvh[];
+};
+
+layout(set = 0, binding = 30, std430) restrict readonly buffer TransparentBvhPrims {
+	uint tbvh_prims[]; // primitive indices (as in bvh_prims) in leaf order
+};
+
+// Light let through along o + d * [t0, t1): product of the transmittance of each transparent object the
+// segment crosses (a box: the segment overlaps it; a mesh: it crosses one of its triangles).
+vec3 transmittance(vec3 o, vec3 d, float t0, float t1) {
+	vec3 t = vec3(1.0);
+	if (transparent_count() == 0 || t1 <= t0) {
+		return t;
+	}
+	int boxes_n = box_count();
+	vec3 inv_d = safe_inverse(d);
+	int end = int(tbvh[0].skip);
+	int node = 0;
+	while (node < end && max(t.r, max(t.g, t.b)) > 1e-3) {
+		bool hit = aabb_overlaps(tbvh[node].lo, tbvh[node].hi, o, inv_d, t0, t1);
+		uint leaf = tbvh[node].leaf;
+		if (hit && leaf != 0u) {
+			int first = int(leaf >> 8u);
+			int count = int(leaf & 0xFFu);
+			for (int k = first; k < first + count; k++) {
+				int p = int(tbvh_prims[k]);
+				if (p < boxes_n) {
+					float tn, tf;
+					if (intersect_box(p, o, d, tn, tf) && max(tn, t0) < min(tf, t1)) {
+						t *= colors_albedo(boxes[p].colors);
+					}
+				} else {
+					Query q = new_query(Q_ANY, t0, t1);
+					consider_mesh(q, p - boxes_n, o, d);
+					if (q.flag) {
+						t *= colors_albedo(instances[p - boxes_n].colors);
+					}
+				}
+			}
+			node = int(tbvh[node].skip);
+		} else {
+			node = hit && leaf == 0u ? node + 1 : int(tbvh[node].skip);
+		}
+	}
+	return t;
 }
 
 // Any hit closer than max_t (a ray starting inside a box counts as blocked).

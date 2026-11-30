@@ -181,7 +181,7 @@ vec3 direct_light(uint hit, vec3 p, vec3 n) {
 	if (params.sun_dir.w > 0.5) {
 		float ndl = dot(n, params.sun_dir.xyz);
 		if (ndl > 0.0 && !occluded(surface, params.sun_dir.xyz, FAR_DIST)) {
-			radiance += albedo * params.sun_color.rgb * ndl;
+			radiance += albedo * params.sun_color.rgb * ndl * transmittance(surface, params.sun_dir.xyz, 0.0, FAR_DIST);
 		}
 	}
 
@@ -210,7 +210,7 @@ vec3 direct_light(uint hit, vec3 p, vec3 n) {
 		if (att <= 1e-5 || occluded(surface, ldir, dist - 0.02)) {
 			continue;
 		}
-		radiance += albedo * lights[l].color_decay.rgb * ndl * att;
+		radiance += albedo * lights[l].color_decay.rgb * ndl * att * transmittance(surface, ldir, 0.0, dist - 0.02);
 	}
 	return radiance;
 }

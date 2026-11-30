@@ -51,6 +51,11 @@ Building the level:
   traced as a heightfield instead of triangles: a fraction of the memory, faster rays, and probe
   placement knows where the ground is. Static, height-map-shaped ground (overhangs are flattened); float
   metadata `rcgi_terrain_cell` sets the grid spacing (default: the mesh's own vertex spacing).
+- Transparent materials (glass, foliage cards) let light through instead of blocking it. Alpha blend
+  tints it by the material colour, more the more opaque it is (red glass at alpha 0.6 passes red and
+  41% of green / blue); alpha scissor / hash lets untinted light through the cut-out part (from the
+  texture's average alpha). Once per object crossed. They don't count as walls for leak prevention or
+  probe placement. Transparent surfaces on characters (hair cards) are lit but not traced.
 - Characters (skinned meshes) receive GI; `CharactersAffectGi` decides whether they also block and
   bounce it (off = no flicker around them, capsule contact shadows instead).
 

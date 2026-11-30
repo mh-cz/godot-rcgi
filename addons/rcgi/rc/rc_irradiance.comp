@@ -41,8 +41,8 @@ shared vec4 s_dir[IRR_DIRS]; // xyz direction, w solid angle
 shared uint s_inside[IRR_PROBES];
 // Visible emitter pieces per probe (rc_emitters.comp): direction + solid angle, emitter index.
 #define IRR_MAX_PIECES 160
-shared vec4 s_piece[IRR_PROBES * IRR_MAX_PIECES];
-shared int s_piece_em[IRR_PROBES * IRR_MAX_PIECES];
+shared vec4 s_piece[IRR_PROBES * IRR_MAX_PIECES]; // direction
+shared vec4 s_piece_rgb[IRR_PROBES * IRR_MAX_PIECES]; // emission x solid angle x transmittance
 shared uint s_pieces[IRR_PROBES];
 
 void main() {
@@ -123,10 +123,11 @@ void main() {
 				if (tn > 1e-3 && occluded(o, ec, tn - 1e-3)) {
 					continue;
 				}
+				vec3 rgb = em.emission.rgb * omega * transmittance(o, ec, 0.0, tn);
 				uint i = atomicAdd(s_pieces[slot], 1u);
 				if (i < uint(IRR_MAX_PIECES)) {
-					s_piece[slot * IRR_MAX_PIECES + int(i)] = vec4(ec, omega);
-					s_piece_em[slot * IRR_MAX_PIECES + int(i)] = k;
+					s_piece[slot * IRR_MAX_PIECES + int(i)] = vec4(ec, 0.0);
+					s_piece_rgb[slot * IRR_MAX_PIECES + int(i)] = vec4(rgb, 0.0);
 				}
 			}
 		}
@@ -155,8 +156,7 @@ void main() {
 	if (relit) {
 		int pieces = min(int(s_pieces[slot]), IRR_MAX_PIECES);
 		for (int i = 0; i < pieces; i++) {
-			vec4 pc = s_piece[slot * IRR_MAX_PIECES + i];
-			emit += emitters[s_piece_em[slot * IRR_MAX_PIECES + i]].emission.rgb * (pc.w * max(dot(n, pc.xyz), 0.0));
+			emit += s_piece_rgb[slot * IRR_MAX_PIECES + i].rgb * max(dot(n, s_piece[slot * IRR_MAX_PIECES + i].xyz), 0.0);
 		}
 		emit /= PI;
 		imageStore(emitter_atlas, coord, vec4(emit, 1.0));
