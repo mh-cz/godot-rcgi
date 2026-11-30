@@ -36,7 +36,7 @@ public partial class RCGIManager : Node
 {
 	private const int ProbeDataWidth = 1024; // must match RC_PROBE_DATA_WIDTH in rc_sample.gdshaderinc
 	private const int MaxTextureSize = 16384;
-	private const int ParamsFloats = 40; // 10 vec4
+	private const int ParamsFloats = 44; // 11 vec4
 	private const int MaxGroupsX = 65535;
 	private const int BrickSize = 4;
 	private const float TopRayLength = 10000f; // "infinite" interval end of each region's top level
@@ -303,7 +303,7 @@ public partial class RCGIManager : Node
 	// Render-thread resources (freed in dependency order in _ExitTree)
 	private RenderingDevice _rd;
 	private Rid _paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer;
-	private Rid _instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer, _emitterBuffer, _tbvhBuffer, _tbvhPrimBuffer, _rayTransBuffer;
+	private Rid _instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer, _emitterBuffer, _tbvhBuffer, _tbvhPrimBuffer, _rayTransBuffer, _blurCacheBuffer;
 	private const int GeoBuffers = 13;
 	private uint[] _geoCaps = new uint[GeoBuffers];
 	private byte[] _sentLights;
@@ -2044,7 +2044,7 @@ public partial class RCGIManager : Node
 			U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 10, _mergedBuffer), U(Ssbo, 13, _workListBuffer), U(Ssbo, 22, _brickRayBuffer),
 			U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer),
 			U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer),
-			U(Ssbo, 27, _emitterBuffer), U(Img, 28, _emitTex),
+			U(Ssbo, 27, _emitterBuffer), U(Img, 28, _emitTex), U(Ssbo, 8, _lightBuffer), U(Ssbo, 32, _blurCacheBuffer),
 		], _irrShader, 0);
 	}
 
@@ -2120,6 +2120,9 @@ public partial class RCGIManager : Node
 		// New GPU buffers aren't zeroed: in the editor one often reuses the memory a previous preview just
 		// freed, and before every probe is traced once, merges would read that as radiance (with another
 		// probe layout it's garbage: a scene flooded with light). Zero = no light, a miss.
+		// Per level-0 probe: light blur weight + neighbour mask (rc_irradiance), recomputed with emitter light.
+		_blurCacheBuffer = _rd.StorageBufferCreate((uint)(Math.Max(ProbeCount0, 1) * 4));
+		_rd.BufferClear(_blurCacheBuffer, 0, (uint)(Math.Max(ProbeCount0, 1) * 4));
 		// Per ray: transmittance of transparent objects on its interval (rc_trace); written by full traces.
 		_rayTransBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
 		foreach (Rid b in new[] { _hitBuffer, _directBuffer, _rawBuffer, _mergedBuffer, _rayTransBuffer })
@@ -2589,6 +2592,8 @@ public partial class RCGIManager : Node
 		f[37] = _scene.TerrainCount;
 		f[38] = _scene.EmitterCount;
 		f[39] = _scene.TransparentCount;
+		f[40] = Mathf.Clamp(_scene.LightBlur, 0f, 0.95f);
+		f[41] = Mathf.Max(_scene.LightBlurRadius, 0f);
 		return RCGIScene.ToBytes(f);
 	}
 
@@ -2626,7 +2631,7 @@ public partial class RCGIManager : Node
 		_tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline,
 		_traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader,
 		_paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer,
-		_instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer, _emitterBuffer, _tbvhBuffer, _tbvhPrimBuffer, _rayTransBuffer,
+		_instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer, _emitterBuffer, _tbvhBuffer, _tbvhPrimBuffer, _rayTransBuffer, _blurCacheBuffer,
 		_hitBuffer, _directBuffer,
 		_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer, _brickRayBuffer,
 		_irrTex, _visTex, _emitTex, _linearSampler, _nearestSampler,
