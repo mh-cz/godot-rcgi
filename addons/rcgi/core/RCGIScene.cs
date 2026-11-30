@@ -1577,6 +1577,7 @@ public partial class RCGIScene : Node
 		foreach (MeshInstance3D mi in new List<MeshInstance3D>(_tracked))
 			if (!IsInstanceValid(mi))
 				Unregister(mi);
+		PollMaterialEdits();
 		UpdateCapsules();
 		UpdateStreaming(delta);
 	}
@@ -1695,6 +1696,20 @@ public partial class RCGIScene : Node
 		if (_converted.TryGetValue(src, out ShaderMaterial sm))
 			return sm;
 		sm = new ShaderMaterial { Shader = SurfaceShader(src) };
+		ApplySourceParams(sm, src);
+		// Everything the GI managers set so far (mode, probe textures, energy, debug view...).
+		foreach (var (name, value) in _materialParams)
+			sm.SetShaderParameter(name, value);
+		_converted[src] = sm;
+		_sourceOf[sm] = src;
+		_levelMaterials.Add(sm);
+		_materialSigs[src] = MaterialSignature(src);
+		return sm;
+	}
+
+	/// The source material's own values on its GI material (Convert, and again when it is edited).
+	private void ApplySourceParams(ShaderMaterial sm, BaseMaterial3D src)
+	{
 		sm.SetShaderParameter("albedo", src.AlbedoColor);
 		if (src.AlbedoTexture != null)
 			sm.SetShaderParameter("albedo_texture", src.AlbedoTexture);
@@ -1709,13 +1724,62 @@ public partial class RCGIScene : Node
 		sm.SetShaderParameter("roughness", src.Roughness);
 		sm.SetShaderParameter("emission_color", src.Emission);
 		sm.SetShaderParameter("emission_energy", (src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f) * _emissionScale);
-		// Everything the GI managers set so far (mode, probe textures, energy, debug view...).
-		foreach (var (name, value) in _materialParams)
-			sm.SetShaderParameter(name, value);
-		_converted[src] = sm;
-		_sourceOf[sm] = src;
-		_levelMaterials.Add(sm);
-		return sm;
+	}
+
+	// ---------------------------------------------------------------- material edits
+
+	private readonly Dictionary<BaseMaterial3D, string> _materialSigs = [];
+	private int _materialPollFrame;
+
+	/// Everything of a source material that its GI material or its traced colours depend on.
+	private static string MaterialSignature(BaseMaterial3D m) =>
+		$"{m.AlbedoColor}|{m.AlbedoTexture?.GetInstanceId()}|{m.Transparency}|{m.CullMode}|{m.EmissionEnabled}|{m.Emission}|" +
+		$"{m.EmissionEnergyMultiplier}|{m.Roughness}|{m.NormalEnabled}|{m.NormalTexture?.GetInstanceId()}|{m.NormalScale}|" +
+		$"{m.Uv1Scale}|{m.Uv1Offset}|{m.AlphaScissorThreshold}";
+
+	/// Every 15 frames: source materials edited since they were converted (inspector, scripts) update
+	/// their GI material and the traced colours / transparency of everything using them; the GI then
+	/// relights (or, for glass, re-traces) around those objects.
+	private void PollMaterialEdits()
+	{
+		if (++_materialPollFrame % 15 != 0)
+			return;
+		List<BaseMaterial3D> changed = null;
+		foreach (var (src, sig) in _materialSigs)
+			if (IsInstanceValid(src) && MaterialSignature(src) != sig)
+				(changed ??= []).Add(src);
+		if (changed == null)
+			return;
+		foreach (BaseMaterial3D src in changed)
+		{
+			_materialSigs[src] = MaterialSignature(src);
+			ShaderMaterial sm = _converted[src];
+			sm.Shader = SurfaceShader(src);
+			ApplySourceParams(sm, src);
+			bool transparent = src.Transparency != BaseMaterial3D.TransparencyEnum.Disabled;
+			Color albedo = TracedAlbedo(src), transmit = transparent ? Transmittance(src) : default;
+			Color emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0);
+			float energy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f;
+			for (int i = 0; i < _boxes.Count; i++)
+				if (_boxes[i].Alive && _boxes[i].Material == sm)
+				{
+					_structureChanged |= _boxes[i].Transparent != transparent; // other BVH
+					_boxes[i] = _boxes[i] with { Albedo = albedo, Emission = emission, EmissionEnergy = energy, Transparent = transparent, Transmit = transmit };
+				}
+			for (int i = 0; i < _meshes.Count; i++)
+				if (_meshes[i].Alive && _meshes[i].Material == sm && _meshes[i].Skeleton == null)
+				{
+					_structureChanged |= _meshes[i].Transparent != transparent;
+					MeshSource m = _meshes[i];
+					m.Albedo = albedo;
+					m.Emission = emission;
+					m.EmissionEnergy = energy;
+					m.Transparent = transparent;
+					m.Transmit = transmit;
+					_meshes[i] = m;
+				}
+		}
+		_snapFrame = ulong.MaxValue; // re-read colours this frame
 	}
 
 	/// Starts tracking a mesh instance: converts its materials and adds its box / mesh pieces.

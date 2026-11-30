@@ -1103,6 +1103,7 @@ public partial class RCGIManager : Node
 			Array.Resize(ref _prevAlive, n);
 			Array.Resize(ref _prevBounds, n);
 			Array.Resize(ref _prevNode, n);
+			Array.Resize(ref _prevTransparent, n);
 		}
 		for (int slot = 0; slot < boxes.Count + meshes.Count; slot++)
 		{
@@ -1131,6 +1132,7 @@ public partial class RCGIManager : Node
 				_skinnedByNode[key] = meshes[m].Skeleton != null;
 			Transform3D xf = isBox ? _scene.BoxTransform(slot) : _scene.MeshTransform(m);
 			bool visible = _scene.PrimVisible(slot);
+			bool transparent = isBox ? boxes[slot].Transparent : meshes[m].Transparent;
 			Color albedo, emission;
 			if (isBox)
 				_scene.BoxColors(slot, out albedo, out emission);
@@ -1159,8 +1161,16 @@ public partial class RCGIManager : Node
 					}
 				}
 				else if ((albedo != _prevBoxAlbedo[k] && !albedo.IsEqualApprox(_prevBoxAlbedo[k]))
-					|| (emission != _prevBoxEmission[k] && !emission.IsEqualApprox(_prevBoxEmission[k])))
-					AddToRegion(_recolouredByNode, key, bounds); // same geometry, new colour: new direct light
+					|| (emission != _prevBoxEmission[k] && !emission.IsEqualApprox(_prevBoxEmission[k]))
+					|| transparent != _prevTransparent[k])
+				{
+					// Same geometry, new colour: new direct light. Glass (now or before): what rays pass
+					// through changed, which only a full trace redoes (cached per-ray transmittance).
+					if (transparent || _prevTransparent[k])
+						AddToRegion(_movedByNode, key, bounds);
+					else
+						AddToRegion(_recolouredByNode, key, bounds);
+				}
 				// A glowing object that changed in any way (the scene stamped it): its light at every probe
 				// it reaches, old and new place.
 				if (Glows(emission) || (_prevAlive[k] && Glows(_prevBoxEmission[k])))
@@ -1173,6 +1183,7 @@ public partial class RCGIManager : Node
 			_prevBoxVisible[k] = visible;
 			_prevBoxAlbedo[k] = albedo;
 			_prevBoxEmission[k] = emission;
+			_prevTransparent[k] = transparent;
 		}
 		_seenGeometryClock = clock;
 		UpdateMoving();
@@ -1308,6 +1319,7 @@ public partial class RCGIManager : Node
 
 	private bool[] _prevAlive;
 	private long _seenGeometryClock;
+	private bool[] _prevTransparent;
 	private Aabb[] _prevBounds;
 	private Node[] _prevNode;
 	private readonly Dictionary<Node, bool> _skinnedByNode = [];
