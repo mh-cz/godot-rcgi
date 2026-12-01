@@ -90,6 +90,8 @@ public partial class RCGIManager : Node
 	public float SmallObjectSize { get => Scene?.SmallObjectSize ?? 2.5f; set { if (Scene != null) Scene.SmallObjectSize = value; } }
 	public float SmallObjectReach { get => Scene?.SmallObjectReach ?? 12f; set { if (Scene != null) Scene.SmallObjectReach = value; } }
 	public int MergeBudget { get => Scene?.MergeBudget ?? 500_000; set { if (Scene != null) Scene.MergeBudget = value; } }
+	public int CharacterRayBudget { get => Scene?.CharacterRayBudget ?? 150_000; set { if (Scene != null) Scene.CharacterRayBudget = value; } }
+	public int CharacterMergeBudget { get => Scene?.CharacterMergeBudget ?? 150_000; set { if (Scene != null) Scene.CharacterMergeBudget = value; } }
 	public float RelightCost { get => Scene?.RelightCost ?? 0.6f; set { if (Scene != null) Scene.RelightCost = value; } }
 	public float BounceCost { get => Scene?.BounceCost ?? 0.3f; set { if (Scene != null) Scene.BounceCost = value; } }
 	public float BackfaceThreshold { get => Scene?.BackfaceThreshold ?? 0.25f; set { if (Scene != null) Scene.BackfaceThreshold = value; } }
@@ -237,6 +239,13 @@ public partial class RCGIManager : Node
 		public Aabb Bounds;
 		public ulong LastUpdate;
 		public bool Added; // added while running (AddBrick), not at load
+		// Character work (CharacterRayBudget / CharacterMergeBudget): OtherWork = something besides
+		// characters asked this brick for its next update (load, static changes, wakes and merges from
+		// such updates; cleared when that update runs); CharSource = its last update was character work
+		// only, so the wakes and merges it causes are too.
+		public bool OtherWork = true, CharSource;
+		public bool CharChanged; // Changed by a character (settles in SmoothedSettleUpdates unless also StaticChange)
+		public ulong CharFrame; // last frame a character's change reached it (marked, merged from, woken by): ReadBrickChanges
 		public bool Changed; // something near it changed: update first
 		public int Pending; // bounce generations still to run (0 = asleep, when SleepWhenSettled)
 		public int Level0Slot = -1; // level 0: index in _level0Bricks / the brick change buffer
@@ -1351,7 +1360,10 @@ public partial class RCGIManager : Node
 				// New masks change this probe's merge: re-merge its brick this frame (masks run first).
 				Brick owner = _brickOfProbe[e][probe];
 				if (owner != null)
+				{
 					owner.MergeGen = Math.Max(owner.MergeGen, 1);
+					owner.OtherWork = true;
+				}
 					_mergePending = true;
 				list.Add(probe);
 				budget -= dirs;
@@ -1504,8 +1516,10 @@ public partial class RCGIManager : Node
 			bool skinned = _skinnedByNode.GetValueOrDefault(node);
 			float reach = skinned ? Mathf.Max(CharacterReach, 0.5f) : ChangeReach(changed);
 			float smooth = skinned ? CharacterHysteresis : 0f;
+			_markingCharacter = skinned;
 			MarkChanged(changed, ModeFull, reach, smooth);
 			MarkShadowsChanged(changed, reach, smooth);
+			_markingCharacter = false;
 		}
 		foreach (Aabb changed in _recolouredByNode.Values)
 			MarkChanged(changed, ModeRelight, ChangeReach(changed));
@@ -2209,13 +2223,29 @@ public partial class RCGIManager : Node
 	/// makes the brick's next update instant.
 	private void MarkBrick(Brick b, int mode, float smooth = 0f)
 	{
+		if (!_markingCharacter)
+			b.OtherWork = true;
+		else
+		{
+			b.CharChanged = true;
+			b.CharFrame = _frame;
+		}
 		b.Changed = true;
 		b.Mode = Math.Min(b.Mode, mode); // lower mode = more work, covers the cheaper ones
-		if (smooth <= 0f)
-			b.StaticChange = true;
-		else
+		if (smooth > 0f)
 			AddSmoothing(b, smooth, _frame + (ulong)SmoothFrames(smooth));
+		else if (!_markingCharacter)
+			b.StaticChange = true; // instant (a character with CharacterHysteresis 0 is still a character)
 	}
+
+	private bool _markingCharacter; // MarkBrick calls come from a character (DetectGeometryChanges)
+
+	/// b's pending work only comes from characters (nothing static mixed in): it falls under
+	/// CharacterRayBudget / CharacterMergeBudget.
+	private static bool CharacterWork(Brick b) => !b.StaticChange && !b.InstantNow && !b.ForceInstant && !b.EmitterDirty
+		// A changed brick: what changed it decides (bounce work also pending rides along, the same trace
+		// refreshes it). Otherwise (bounce wake / re-merge only): where that came from.
+		&& (b.Changed ? b.CharChanged : !b.OtherWork);
 
 	/// Updates hysteresis h needs to converge to 2%.
 	private static int SmoothFrames(float h)
@@ -2285,6 +2315,10 @@ public partial class RCGIManager : Node
 		bool smoothing = !(source.InstantNow || source.ForceInstant) && source.SmoothUntil >= _frame && source.SmoothH > 0f;
 		foreach (Brick b in source.Wakes)
 		{
+			if (!source.CharSource)
+				b.OtherWork = true;
+			else
+				b.CharFrame = _frame;
 			b.Pending = Math.Max(b.Pending, gen);
 			if (smoothing)
 				AddSmoothing(b, source.SmoothH, source.SmoothUntil);
@@ -2318,6 +2352,10 @@ public partial class RCGIManager : Node
 		{
 			foreach (Brick lower in b.Below)
 			{
+				if (!b.CharSource)
+					lower.OtherWork = true;
+				else
+					lower.CharFrame = _frame;
 				lower.MergeGen = Math.Max(lower.MergeGen, Math.Max(gen, 1));
 				_mergePending = true;
 			}
@@ -2394,7 +2432,7 @@ public partial class RCGIManager : Node
 				// that lasts (a door sliding), coarse levels - whose rays reach everything - would
 				// otherwise re-trace every frame and re-merge their whole region below.
 				if (!everTraced || age >= period)
-					candidates.Add((1e9f - b.CamDist, b));
+					candidates.Add((1e9f - b.CamDist + (CharacterWork(b) ? age * MergeAgeing : 0f), b));
 				continue;
 			}
 			if (age >= period)
@@ -2421,6 +2459,7 @@ public partial class RCGIManager : Node
 		float[] modeCost = { 1f, Mathf.Clamp(RelightCost, 0.05f, 1f), Mathf.Clamp(BounceCost, 0.05f, 1f) };
 		var modeRays = new long[ModeCount];
 		double budget = Math.Max(RayBudget, 1), spent = 0;
+		double charBudget = Math.Max(CharacterRayBudget, 1), charSpent = 0;
 		int waiting = 0;
 		foreach (var (_, b) in candidates)
 		{
@@ -2432,11 +2471,22 @@ public partial class RCGIManager : Node
 				waiting++;
 				continue; // doesn't fit this frame; a smaller brick further down still might
 			}
+			if (CharacterWork(b))
+			{
+				if (charSpent + cost > charBudget && charSpent > 0)
+					continue; // waits for a later frame (not counted in BricksWaiting: it never empties while they move)
+				charSpent += cost;
+			}
 			traced[mode * n + b.Entry].Add(b);
 			spent += cost;
 			modeRays[mode] += b.Cost;
 			// A change that only came from characters / moving lights (smoothed) settles in fewer generations.
-			int settle = b.StaticChange || b.SmoothUntil < _frame ? SettleUpdates : SmoothedSettleUpdates;
+			bool character = CharacterWork(b);
+			b.CharSource = character;
+			b.OtherWork = false; // its pending work is consumed by this update (traced bricks also merge now)
+			// The change's own source decides how far its bounce settles, whatever else was pending here.
+			int settle = !b.StaticChange && (b.CharChanged || b.SmoothUntil >= _frame) ? SmoothedSettleUpdates : SettleUpdates;
+			b.CharChanged = false;
 			b.UpdateGen = b.Changed ? Math.Max(settle, b.Pending) : b.Pending;
 			b.InstantNow = b.StaticChange;
 			b.StaticChange = false;
@@ -2463,7 +2513,7 @@ public partial class RCGIManager : Node
 		{
 			_mergePending = false; // set again by whatever flags a re-merge from here on
 			ScheduleMerges(merged);
-			if (MergesWaiting > 0)
+			if (MergesWaiting > 0 || _characterMergesWaiting > 0)
 				_mergePending = true;
 		}
 		else
@@ -2593,6 +2643,7 @@ public partial class RCGIManager : Node
 
 	private readonly List<(float Score, Brick B)> _candidates = [];
 	private bool _mergePending = true; // some brick may have MergeGen > 0
+	private int _characterMergesWaiting; // re-merges held back by CharacterMergeBudget
 	private int[] _levelInterval = [];
 	private Vector3 _cam;
 	private List<Brick>[] _tracedBricks = [], _mergedBricks = [];
@@ -2606,7 +2657,8 @@ public partial class RCGIManager : Node
 	private void ScheduleMerges(List<Brick>[] merged)
 	{
 		long budget = Math.Max(MergeBudget, 0), merges = 0;
-		int waiting = 0;
+		long charBudget = Math.Max(CharacterMergeBudget, 1), charMerges = 0;
+		int waiting = 0, charWaiting = 0;
 		var due = new List<Brick>();
 		for (int level = Cascades - 1; level >= 0; level--)
 		{
@@ -2647,11 +2699,23 @@ public partial class RCGIManager : Node
 					waiting++;
 					continue;
 				}
+				// Characters' re-merges (mostly easing their smoothed light in) have their own budget.
+				bool character = CharacterWork(b);
+				if (character && charMerges > 0 && charMerges + b.Cost > charBudget)
+				{
+					b.MergeWait++;
+					charWaiting++; // not in MergesWaiting (Warm): it never empties while they move
+					continue;
+				}
+				if (character)
+					charMerges += b.Cost;
 				any = true;
 				b.MergeWait = 0;
 				merges += b.Cost;
 				int gen = b.MergeGen;
 				b.MergeGen = 0;
+				b.CharSource = character;
+				b.OtherWork = false; // consumed by this re-merge
 				merged[b.Entry].Add(b);
 				Propagate(b, gen, traced: false);
 				SettleSmoothing(b, traced: false);
@@ -2659,6 +2723,7 @@ public partial class RCGIManager : Node
 		}
 		RaysMergedPerFrame = merges;
 		MergesWaiting = waiting;
+		_characterMergesWaiting = charWaiting;
 	}
 
 	// ---------------------------------------------------------------- GPU (render thread)
@@ -3154,7 +3219,7 @@ public partial class RCGIManager : Node
 	/// light, or its Hysteresis catching up - so it and the bricks that see it get SettleGenerations more
 	/// bounce generations. All still-moving bricks advance together, one batch per readback: a brick
 	/// kept updating on its own just followed its neighbours' stale light, looked settled and stopped
-	/// early. Smoothed changes (characters, moving lights) are left to their own settling.
+	/// early. Characters' and smoothed changes (moving lights) are left to their own settling.
 	private void ReadBrickChanges()
 	{
 		BrickChangeData read = Interlocked.Exchange(ref _brickChanges, null);
@@ -3166,7 +3231,10 @@ public partial class RCGIManager : Node
 		for (int i = 0; i < n; i++)
 		{
 			Brick b = _level0Bricks[i];
-			if (BinaryPrimitives.ReadUInt32LittleEndian(read.Data.AsSpan(i * 4)) > limit && b.SmoothUntil < _frame)
+			// Characters' (and smoothed) changes are left to their own settling: an animating one keeps
+			// its light changing, and waking around it would keep the whole neighbourhood re-tracing.
+			if (BinaryPrimitives.ReadUInt32LittleEndian(read.Data.AsSpan(i * 4)) > limit && b.SmoothUntil < _frame
+				&& b.CharFrame + CharacterSettleFrames < read.From)
 				WakeForBounce(b, SettleGenerations);
 		}
 	}
@@ -3174,6 +3242,9 @@ public partial class RCGIManager : Node
 	/// Bounce generations per readback for a brick still converging. 1: more (2, or keeping it awake
 	/// until settled) let bricks run ahead of their neighbours and stop early with part of the old light.
 	private const int SettleGenerations = 1;
+	/// A brick a character's change reached this many frames before a readback window (or during it) is
+	/// left alone by it: its light changing is the character's doing (readbacks arrive a few frames late).
+	private const ulong CharacterSettleFrames = 8;
 
 	/// Blur's three atlases (blurred + two pass results, ~3x the irradiance atlas in GPU memory) exist only
 	/// while Blur > 0. Created, the blurred one starts as a copy of the unblurred light (no black frames

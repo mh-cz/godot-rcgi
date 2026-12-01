@@ -275,6 +275,15 @@ public partial class RCGIScene : Node
 	/// instead of falling back to a coarser one. The kept area follows them in steps of about this size.
 	/// 0 = off.
 	[Export(PropertyHint.Range, "0,3,0.1,or_greater,suffix:m")] public float CharacterProbeMargin = 1f;
+	/// Most rays re-traced per frame for characters (skinned meshes), within RayBudget. An animating
+	/// character changes the GI around it every few frames; its updates beyond this wait (farther ones
+	/// move up the longer they wait), so it costs at most this. Doors, lamps and other changes aren't
+	/// limited by it.
+	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int CharacterRayBudget = 150_000;
+	/// Most probe directions re-merged per frame for characters, within MergeBudget (their changes
+	/// re-merging into the levels below, and with CharacterHysteresis their light easing into the new
+	/// pose); beyond this they take more frames instead.
+	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int CharacterMergeBudget = 150_000;
 	/// SettleUpdates for changes that only come from characters or moving lights. 1 = only the bricks they
 	/// marked update; each step more also re-lights the bricks within BounceWakeDistance of the last ones,
 	/// so with 4 an animating character kept the whole level re-tracing for a small indirect effect.
