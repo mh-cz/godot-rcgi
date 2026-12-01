@@ -21,10 +21,11 @@ public partial class RCGIContactShadows : CompositorEffect
 	// w = 1 point / spot, 2 directional, 0 unused), march lengths, strength, thickness.
 	private volatile float[] _lights = new float[16];
 	private volatile float[] _ranges = new float[4];
-	private volatile float _strength, _thickness = 0.3f;
+	private volatile float _strength, _thickness = 0.3f, _softness;
 
 	private RenderingDevice _rd;
 	private Rid _shader, _pipeline, _maskTex, _params, _sampler;
+	private Rid _blurShader, _blurPipeline, _rawTex, _tmpTex; // softening: march -> raw, x -> tmp, y -> mask
 	private Vector2I _maskSize;
 	private bool _failed;
 
@@ -34,8 +35,9 @@ public partial class RCGIContactShadows : CompositorEffect
 		AccessResolvedDepth = true;
 	}
 
-	public void SetLights(float[] worldLights, float[] ranges, float strength, float thickness)
+	public void SetLights(float[] worldLights, float[] ranges, float strength, float thickness, float softness)
 	{
+		_softness = softness;
 		_lights = worldLights;
 		_ranges = ranges;
 		_strength = strength;
@@ -57,18 +59,19 @@ public partial class RCGIContactShadows : CompositorEffect
 		if (size != _maskSize || !_maskTex.IsValid)
 		{
 			Rid old = _maskTex; // freed after the materials point at the new one (never at nothing)
-			_maskTex = _rd.TextureCreate(new RDTextureFormat
-			{
-				Format = RenderingDevice.DataFormat.R8G8B8A8Unorm,
-				Width = (uint)size.X,
-				Height = (uint)size.Y,
-				UsageBits = RenderingDevice.TextureUsageBits.SamplingBit | RenderingDevice.TextureUsageBits.StorageBit
-					| RenderingDevice.TextureUsageBits.CanUpdateBit,
-			}, new RDTextureView());
+			_maskTex = CreateMaskTexture(size);
 			_maskSize = size;
 			Mask.TextureRdRid = _maskTex;
-			if (old.IsValid)
-				_rd.FreeRid(old);
+			foreach (Rid r in new[] { old, _rawTex, _tmpTex })
+				if (r.IsValid)
+					_rd.FreeRid(r);
+			_rawTex = _tmpTex = new Rid();
+		}
+		bool soft = _softness > 0f;
+		if (soft && !_rawTex.IsValid)
+		{
+			_rawTex = CreateMaskTexture(size);
+			_tmpTex = CreateMaskTexture(size);
 		}
 
 		// Lights to view space.
@@ -104,35 +107,73 @@ public partial class RCGIContactShadows : CompositorEffect
 		var depthU = new RDUniform { UniformType = RenderingDevice.UniformType.SamplerWithTexture, Binding = 0 };
 		depthU.AddId(_sampler);
 		depthU.AddId(depth);
-		var maskU = new RDUniform { UniformType = RenderingDevice.UniformType.Image, Binding = 1 };
-		maskU.AddId(_maskTex);
 		var paramsU = new RDUniform { UniformType = RenderingDevice.UniformType.UniformBuffer, Binding = 2 };
 		paramsU.AddId(_params);
-		Rid set = UniformSetCacheRD.GetCache(_shader, 0, [depthU, maskU, paramsU]);
-
+		RDUniform Img(int binding, Rid tex)
+		{
+			var u = new RDUniform { UniformType = RenderingDevice.UniformType.Image, Binding = binding };
+			u.AddId(tex);
+			return u;
+		}
+		uint gx = (uint)((size.X + 7) / 8), gy = (uint)((size.Y + 7) / 8);
 		long list = _rd.ComputeListBegin();
 		_rd.ComputeListBindComputePipeline(list, _pipeline);
-		_rd.ComputeListBindUniformSet(list, set, 0);
-		_rd.ComputeListDispatch(list, (uint)((size.X + 7) / 8), (uint)((size.Y + 7) / 8), 1);
+		_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_shader, 0, [depthU, Img(1, soft ? _rawTex : _maskTex), paramsU]), 0);
+		_rd.ComputeListDispatch(list, gx, gy, 1);
+		if (soft)
+		{
+			// Two passes, x then y: raw -> tmp -> mask.
+			_rd.ComputeListBindComputePipeline(list, _blurPipeline);
+			Rid[] from = [_rawTex, _tmpTex], to = [_tmpTex, _maskTex];
+			for (int axis = 0; axis < 2; axis++)
+			{
+				_rd.ComputeListAddBarrier(list);
+				_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_blurShader, 0,
+					[depthU, Img(1, to[axis]), paramsU, Img(3, from[axis])]), 0);
+				byte[] push = new byte[16];
+				Buffer.BlockCopy(new float[] { axis == 0 ? 1f : 0f, axis == 1 ? 1f : 0f, _softness, 0f }, 0, push, 0, 16);
+				_rd.ComputeListSetPushConstant(list, push, 16);
+				_rd.ComputeListDispatch(list, gx, gy, 1);
+			}
+		}
 		_rd.ComputeListEnd();
 	}
 
+	private Rid CreateMaskTexture(Vector2I size) => _rd.TextureCreate(new RDTextureFormat
+	{
+		Format = RenderingDevice.DataFormat.R8G8B8A8Unorm,
+		Width = (uint)size.X,
+		Height = (uint)size.Y,
+		UsageBits = RenderingDevice.TextureUsageBits.SamplingBit | RenderingDevice.TextureUsageBits.StorageBit
+			| RenderingDevice.TextureUsageBits.CanUpdateBit,
+	}, new RDTextureView());
+
 	private bool Compile()
 	{
-		string src = "#version 450\n" + FileAccess.GetFileAsString(RCGIPaths.Core + "/rcgi_contact.comp");
-		RDShaderSpirV spirv = _rd.ShaderCompileSpirVFromSource(new RDShaderSource
+		string src = FileAccess.GetFileAsString(RCGIPaths.Core + "/rcgi_contact.comp");
+		Rid Build(string defines, string name)
 		{
-			Language = RenderingDevice.ShaderLanguage.Glsl,
-			SourceCompute = src,
-		});
-		if (!string.IsNullOrEmpty(spirv.CompileErrorCompute))
+			RDShaderSpirV spirv = _rd.ShaderCompileSpirVFromSource(new RDShaderSource
+			{
+				Language = RenderingDevice.ShaderLanguage.Glsl,
+				SourceCompute = "#version 450\n" + defines + src,
+			});
+			if (!string.IsNullOrEmpty(spirv.CompileErrorCompute))
+			{
+				GD.PushError($"GI: contact shadow shader ({name}) failed to compile:\n{spirv.CompileErrorCompute}");
+				return new Rid();
+			}
+			return _rd.ShaderCreateFromSpirV(spirv, name);
+		}
+		_shader = Build("", "rcgi_contact");
+		_blurShader = Build("#define BLUR\n", "rcgi_contact_blur");
+		if (!_shader.IsValid || !_blurShader.IsValid)
 		{
-			GD.PushError($"GI: contact shadow shader failed to compile:\n{spirv.CompileErrorCompute}");
 			_failed = true;
 			return false;
 		}
-		_shader = _rd.ShaderCreateFromSpirV(spirv, "rcgi_contact");
 		_pipeline = _rd.ComputePipelineCreate(_shader);
+		_blurPipeline = _rd.ComputePipelineCreate(_blurShader);
 		_sampler = _rd.SamplerCreate(new RDSamplerState
 		{
 			MagFilter = RenderingDevice.SamplerFilter.Nearest,
@@ -147,10 +188,10 @@ public partial class RCGIContactShadows : CompositorEffect
 		if (_rd == null)
 			return;
 		Mask.TextureRdRid = new Rid();
-		foreach (Rid r in new[] { _maskTex, _params, _pipeline, _shader, _sampler })
+		foreach (Rid r in new[] { _maskTex, _rawTex, _tmpTex, _params, _blurPipeline, _blurShader, _pipeline, _shader, _sampler })
 			if (r.IsValid)
 				_rd.FreeRid(r);
-		_maskTex = _params = _pipeline = _shader = _sampler = new Rid();
+		_maskTex = _rawTex = _tmpTex = _params = _blurPipeline = _blurShader = _pipeline = _shader = _sampler = new Rid();
 		_maskSize = Vector2I.Zero;
 	}
 
@@ -159,7 +200,7 @@ public partial class RCGIContactShadows : CompositorEffect
 		if (what == NotificationPredelete && _rd != null)
 		{
 			RenderingDevice rd = _rd;
-			Rid[] rids = [_maskTex, _params, _pipeline, _shader, _sampler];
+			Rid[] rids = [_maskTex, _rawTex, _tmpTex, _params, _blurPipeline, _blurShader, _pipeline, _shader, _sampler];
 			Mask.TextureRdRid = new Rid();
 			RenderingServer.CallOnRenderThread(Callable.From(() =>
 			{

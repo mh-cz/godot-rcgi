@@ -294,6 +294,9 @@ public partial class RCGIScene : Node
 	/// How far (m) contact shadows reach from the shadowed surface towards the light. Longer catches
 	/// bigger gaps but costs more and shows more screen-space errors (things just off screen cast none).
 	[Export(PropertyHint.Range, "0.05,2,0.05,or_greater,suffix:m")] public float ContactShadowLength = 0.3f;
+	/// Softens contact shadows' edges (a blur this wide in the world, m) so they blend into the lights'
+	/// own filtered shadows instead of ending in a hard, slightly noisy line. 0 = sharp.
+	[Export(PropertyHint.Range, "0,0.3,0.01,or_greater,suffix:m")] public float ContactShadowSoftness = 0.06f;
 	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
 	/// Keep them below half the thinnest wall's thickness.
 	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.13f;
@@ -1789,7 +1792,8 @@ public partial class RCGIScene : Node
 			lights[k * 4 + 3] = directional ? 2f : 1f;
 			ranges[k] = Mathf.Max(ContactShadowLength, 0.01f);
 		}
-		_contact.SetLights(lights, ranges, Mathf.Clamp(ContactShadows, 0f, 1f), Mathf.Max(0.2f, ContactShadowLength));
+		_contact.SetLights(lights, ranges, Mathf.Clamp(ContactShadows, 0f, 1f), Mathf.Max(0.2f, ContactShadowLength),
+			Mathf.Max(ContactShadowSoftness, 0f));
 		if (!_contactOn && _contact.Ready)
 		{
 			_contactOn = true;
