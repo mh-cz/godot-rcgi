@@ -3,7 +3,6 @@
 // channel per light, 1 = lit, down to 1 - strength where something in the depth buffer blocks the way.
 // The level materials (rcgi_surface light()) multiply that light by its channel. Runs after the depth
 // prepass and before the opaque pass, so the depth buffer holds the whole opaque scene.
-// Compiled a second time with BLUR defined: the softening passes (one per axis) over the march result.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
@@ -48,70 +47,6 @@ float depth_at(ivec2 px) {
 	return texelFetch(depth_tex, clamp(px, ivec2(0), ivec2(p.misc.zw) - 1), 0).r;
 }
 
-#ifdef BLUR
-// Softening (RCGIScene.ContactShadowSoftness): a depth-aware Gaussian along one screen axis, its width a
-// fixed size in the world (so a contact shadow is as soft near as far, like the shadow maps' edges).
-// Taps on another surface (depth away from what this pixel's surface predicts there) are left out, so
-// shadow doesn't bleed onto things in front or behind.
-layout(set = 0, binding = 3, rgba8) uniform restrict readonly image2D src;
-layout(push_constant, std430) uniform Push {
-	vec4 v; // xy direction (1, 0) / (0, 1), z softness (m)
-}
-pc;
-
-void main() {
-	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 size = ivec2(p.misc.zw);
-	if (any(greaterThanEqual(px, size))) {
-		return;
-	}
-	vec4 c0 = imageLoad(src, px);
-	float d = depth_at(px);
-	if (d <= 0.0) {
-		imageStore(mask, px, c0);
-		return;
-	}
-	float z0 = view_z(d);
-	float dist = -z0;
-	float focal = abs(p.proj[0][0]) * p.misc.z * 0.5; // pixels per metre at distance 1
-	float radius = min(pc.v.z * focal / max(dist, 0.05), 24.0);
-	if (radius < 0.75) {
-		imageStore(mask, px, c0);
-		return;
-	}
-	ivec2 dir = ivec2(pc.v.xy);
-	// This surface's depth slope along the axis (the flatter side: the other may be across an edge).
-	float za = view_z(depth_at(px + dir)), zb = view_z(depth_at(px - dir));
-	float slope = abs(za - z0) < abs(z0 - zb) ? za - z0 : z0 - zb;
-	float tol = 0.01 + 0.01 * dist;
-	const int TAPS = 8;
-	float step_px = max(radius / float(TAPS), 1.0);
-	int n = int(min(ceil(radius / step_px), float(TAPS)));
-	float sigma = radius * 0.5;
-	vec4 sum = c0;
-	float wsum = 1.0;
-	for (int i = -n; i <= n; i++) {
-		if (i == 0) {
-			continue;
-		}
-		float off = float(i) * step_px;
-		ivec2 q = px + dir * int(round(off));
-		if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) {
-			continue;
-		}
-		float dq = depth_at(q);
-		if (dq <= 0.0) {
-			continue;
-		}
-		float expected = z0 + slope * round(off);
-		float same = clamp(1.0 - abs(view_z(dq) - expected) / tol, 0.0, 1.0);
-		float w = exp(-off * off / (2.0 * sigma * sigma)) * same;
-		sum += imageLoad(src, q) * w;
-		wsum += w;
-	}
-	imageStore(mask, px, sum / wsum);
-}
-#else
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 size = ivec2(p.misc.zw);
@@ -186,4 +121,3 @@ void main() {
 	}
 	imageStore(mask, px, lit);
 }
-#endif
