@@ -118,6 +118,7 @@ public partial class RCGIScene : Node
 
 	public enum VolumeSetupMode { RoomVolumes, CameraVolume }
 	public enum ProbesInGeometryMode { Push, TurnOff }
+	public enum ShowBricksMode { Off, Level0, AllLevels }
 
 	[ExportGroup("Volumes")]
 	/// Where the GI's probes are (each choice shows its own options below; Load Distance and Level Volume
@@ -396,6 +397,13 @@ public partial class RCGIScene : Node
 	/// their BVH nodes). The GPU buffers grow with what is actually traced, up to this; a mesh that would
 	/// go beyond it is lit but not traced.
 	[Export] public int TriangleCapacity = 4_194_304;
+	[ExportSubgroup("Debug")]
+	/// Draws the probe bricks that have storage (4x4x4 probes each) as wireframe boxes, in the game and in
+	/// the editor preview: level 0 only, or every cascade level (coarser levels nested inside).
+	/// Level 0: green = asleep, orange = awake (waiting for updates), white = updated just now,
+	/// magenta = added while running (probes came on where none were at load). Coarser levels: blue, darker
+	/// the coarser.
+	[Export] public ShowBricksMode ShowBricks = ShowBricksMode.Off;
 	[ExportGroup("")] // ends the groups above
 
 	/// Name of the group that makes a subtree tracked outside LevelPath (e.g. a spawned character).

@@ -236,6 +236,7 @@ public partial class RCGIManager : Node
 		public long Cost; // rays
 		public Aabb Bounds;
 		public ulong LastUpdate;
+		public bool Added; // added while running (AddBrick), not at load
 		public bool Changed; // something near it changed: update first
 		public int Pending; // bounce generations still to run (0 = asleep, when SleepWhenSettled)
 		public int Level0Slot = -1; // level 0: index in _level0Bricks / the brick change buffer
@@ -999,6 +1000,7 @@ public partial class RCGIManager : Node
 			Changed = true,
 			Mode = ModeFull,
 			ResetHistory = true,
+			Added = true,
 		};
 		Vector3I nb = e.BrickCounts;
 		_brickTable[e.BrickOffset + coord.X + nb.X * (coord.Y + nb.Y * coord.Z)] = (uint)TotalRays;
@@ -3396,8 +3398,97 @@ public partial class RCGIManager : Node
 		CpuMs = Mathf.Lerp(CpuMs, cpuMs, TimingSmoothing);
 		ulong frame = _frame;
 		bool blurOn = _scene.Blur > 0f;
+		UpdateBrickDebug();
 		RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(frame, paramsData, boxData, instanceData, bvhData, bvhPrimData, blasData, triData, hitPageData, terrainData, terrainHeightData, emitterData, tbvhData, tbvhPrimData, lightData, visBatch,
 			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts, blurOffsets, blurCounts, blurOn)));
+	}
+
+	// ---------------------------------------------------------------- debug view (RCGIScene.ShowBricks)
+
+	private MeshInstance3D _brickDebug;
+	private readonly ArrayMesh _brickDebugMesh = new();
+	private Vector3[] _brickDebugVerts = [];
+	private Color[] _brickDebugColors = [];
+
+	/// Wireframe boxes of the bricks with storage, coloured by state. Rebuilt as one array mesh every
+	/// few frames (an ImmediateMesh's per-vertex calls cost milliseconds for thousands of bricks).
+	private void UpdateBrickDebug()
+	{
+		RCGIScene.ShowBricksMode mode = Active ? _scene.ShowBricks : RCGIScene.ShowBricksMode.Off;
+		if (mode == RCGIScene.ShowBricksMode.Off)
+		{
+			if (_brickDebug != null)
+				_brickDebug.Visible = false;
+			return;
+		}
+		if (_brickDebug == null)
+		{
+			_brickDebug = new MeshInstance3D
+			{
+				Name = "BrickDebug",
+				Mesh = _brickDebugMesh,
+				CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+				MaterialOverride = new StandardMaterial3D
+				{
+					ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+					VertexColorUseAsAlbedo = true,
+					Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+				},
+			};
+			AddChild(_brickDebug);
+		}
+		_brickDebug.Visible = true;
+		if (_frame % 4 != 0 && _brickDebugMesh.GetSurfaceCount() > 0)
+			return;
+		int count = 0;
+		foreach (Brick b in _bricks)
+			if (mode == RCGIScene.ShowBricksMode.AllLevels || _entries[b.Entry].Level == 0)
+				count++;
+		int verts = count * 24;
+		if (_brickDebugVerts.Length != verts)
+		{
+			_brickDebugVerts = new Vector3[verts];
+			_brickDebugColors = new Color[verts];
+		}
+		int v = 0;
+		foreach (Brick b in _bricks)
+		{
+			int level = _entries[b.Entry].Level;
+			if (mode != RCGIScene.ShowBricksMode.AllLevels && level != 0)
+				continue;
+			Color c;
+			if (level > 0)
+				c = new Color(0.25f, 0.45f, 1f, 0.9f).Darkened(0.2f * (level - 1));
+			else if (_frame - b.LastUpdate <= 4 && b.LastUpdate != 0)
+				c = new Color(1f, 1f, 1f);
+			else if (b.Changed || b.Pending > 0 || b.MergeGen > 0)
+				c = new Color(1f, 0.55f, 0.1f);
+			else if (b.Added)
+				c = new Color(1f, 0.2f, 0.9f);
+			else
+				c = new Color(0.2f, 0.85f, 0.3f, 0.6f);
+			// Inset (coarser levels more) so neighbouring and nested boxes do not draw over each other.
+			Aabb box = b.Bounds.Grow(-b.Bounds.Size.X * 0.04f * (level + 1));
+			Vector3 lo = box.Position, hi = box.End;
+			for (int k = 0; k < 8; k++)
+				for (int axis = 1; axis < 8; axis <<= 1)
+					if ((k & axis) == 0)
+					{
+						int k2 = k | axis;
+						_brickDebugVerts[v] = new Vector3((k & 1) != 0 ? hi.X : lo.X, (k & 2) != 0 ? hi.Y : lo.Y, (k & 4) != 0 ? hi.Z : lo.Z);
+						_brickDebugColors[v++] = c;
+						_brickDebugVerts[v] = new Vector3((k2 & 1) != 0 ? hi.X : lo.X, (k2 & 2) != 0 ? hi.Y : lo.Y, (k2 & 4) != 0 ? hi.Z : lo.Z);
+						_brickDebugColors[v++] = c;
+					}
+		}
+		_brickDebugMesh.ClearSurfaces();
+		if (verts == 0)
+			return;
+		var arrays = new Godot.Collections.Array();
+		arrays.Resize((int)Mesh.ArrayType.Max);
+		arrays[(int)Mesh.ArrayType.Vertex] = _brickDebugVerts;
+		arrays[(int)Mesh.ArrayType.Color] = _brickDebugColors;
+		_brickDebugMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Lines, arrays);
 	}
 
 	/// Params UBO; layout documented in rc_common.comp.
