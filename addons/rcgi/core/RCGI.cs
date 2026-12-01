@@ -175,19 +175,19 @@ public partial class RCGI : Node
 	/// shadows change faster than the probe spacing (e.g. the shadows around a big glowing object).
 	/// Computed into a separate copy whenever a probe updates, so changes show in full at once (no delay).
 	/// Strength: 1 = fully blurred, 0 = off. Softens real detail too (contact shadows, corners).
-	[Export(PropertyHint.Range, "0,1,0.05")] public float Blur = 0f;
+	[Export(PropertyHint.Range, "0,1,0.05")] public float Blur = 1f;
 	/// How far Blur reaches, in probes (each probe spacing of the region): 1 = the next probes only;
 	/// larger is smoother and costs a little more each time probes update.
 	[Export(PropertyHint.Range, "1,4,1")] public int BlurRadius = 2;
 	/// Blur only mixes in neighbours whose light (per direction) is at most this much brighter or darker,
 	/// relative to the brighter of the two: 0.5 = up to 2x, 0.75 = up to 4x. Keeps shadow edges and
 	/// light boundaries sharp while still smoothing the probe grid's steps. 1 = no limit.
-	[Export(PropertyHint.Range, "0.05,1,0.05")] public float BlurMaxDifference = 1f;
+	[Export(PropertyHint.Range, "0.05,1,0.05")] public float BlurMaxDifference = 0.8f;
 	/// Contact shadows: short shadows where objects meet (a box on the floor, feet, a shelf on a wall) that
 	/// the lights' shadow maps are too coarse or too biased to show. Screen-space, from the depth buffer,
 	/// for the 4 strongest shadow-casting lights at the camera (in the game and the RCGI preview).
 	/// Only direct light; 0 = off, 1 = full shadow.
-	[Export(PropertyHint.Range, "0,1,0.05")] public float ContactShadows = 0f;
+	[Export(PropertyHint.Range, "0,1,0.05")] public float ContactShadows = 1f;
 	/// How far (m) contact shadows reach from the shadowed surface towards the light. Longer catches
 	/// bigger gaps but costs more and shows more screen-space errors (things just off screen cast none).
 	[Export(PropertyHint.Range, "0.05,2,0.05,or_greater,suffix:m")] public float ContactShadowLength = 0.3f;
