@@ -56,8 +56,8 @@ Building the level:
   tints it by the material colour, more the more opaque it is (red glass at alpha 0.6 passes red and
   41% of green / blue); alpha scissor / hash lets untinted light through the cut-out part (from the
   texture's average alpha). Once per object crossed. They don't count as walls for leak prevention or
-  probe placement. Transparent surfaces on characters (hair cards) are lit but not traced.
-- Characters (skinned meshes) receive GI; `CharactersAffectGi` decides whether they also block and
+  probe placement. Transparent surfaces on skeleton meshes (hair cards) are lit but not traced.
+- Skeleton meshes receive GI; `SkeletonMeshesAffectGi` decides whether they also block and
   bounce it (off = no flicker around them, capsule contact shadows instead).
 
 Choosing the setup (RCGI's **Volumes** group; the inspector only shows what applies):

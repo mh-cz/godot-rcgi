@@ -23,7 +23,7 @@ layout(set = 0, binding = 0, std140) uniform Params {
 	           // z use visibility test (debug toggle), w use merge line-of-sight (debug toggle)
 	vec4 misc2; // x region count, y parallax check applies to merges into levels < y,
 	            // z bounce light from the base (lowest-priority) region only,
-	            // w character clearance (fraction of the cascade's spacing; see rcgi_geometry geo_dynamic_min_t)
+	            // w skeleton mesh clearance (fraction of the cascade's spacing; see rcgi_geometry geo_dynamic_min_t)
 	vec4 counts; // x traced primitives (boxes + mesh instances), y terrains, z emitters, w transparent primitives
 	vec4 blur; // x max relative brightness difference (1 = any), y unused, z blur strength (0..1), w its radius (probes; rc_blur)
 }

@@ -22,7 +22,7 @@
 // Triangles are oriented outward (RCGIScene, from the vertex normals), so hitting one from behind means
 // the ray started inside a (closed) mesh: treated like starting inside a box. Instances flagged
 // two-sided (open meshes like clothing) skip that: a hit from behind is an ordinary surface hit,
-// shaded with the normal facing the ray (hit_normal_facing). Dynamic instances (characters) ignore hits
+// shaded with the normal facing the ray (hit_normal_facing). Dynamic instances (skeleton meshes) ignore hits
 // from behind altogether: they walk through static probes, and a probe inside one must see through it
 // rather than its dark interior (which would blink the probe - and the walls it lights - as they pass).
 
@@ -30,7 +30,7 @@
 #define GEO_MESH_BIT 0x80000000u
 #define GEO_TERRAIN_BASE 0x7FFFFF00u
 #define MESH_TWO_SIDED 1
-#define MESH_DYNAMIC 2 // skinned (characters): skipped by passes that define GEO_STATIC_ONLY
+#define MESH_DYNAMIC 2 // skinned (skeleton meshes): skipped by passes that define GEO_STATIC_ONLY
 #define MESH_TRANSPARENT 4 // in the transparent BVH only; colours hold its transmittance
 
 // Transparent primitives (glass, foliage cards: RCGIScene, transparent materials) are not in the main
@@ -39,7 +39,7 @@
 // crosses, once per object. Merge masks, visibility maps and probe placement ignore them entirely.
 
 // Hits on dynamic instances closer than this to the ray origin are ignored. A pass sets it around its
-// probe-ray queries (RC: CharacterClearance): a probe right next to a hand would otherwise see mostly
+// probe-ray queries (RC: SkeletonMeshClearance): a probe right next to a hand would otherwise see mostly
 // skin and spread that colour over its whole cell, blinking as the hand moves from probe to probe.
 float geo_dynamic_min_t = 0.0;
 
@@ -349,7 +349,7 @@ void consider_tri(inout Query q, int inst, int local_tri, int t, vec3 o, vec3 d,
 void consider_mesh(inout Query q, int inst, vec3 o, vec3 d) {
 	MeshInstance m = instances[inst];
 #ifdef GEO_STATIC_ONLY
-	// Merge masks and visibility maps guard against light leaking through walls; moving characters
+	// Merge masks and visibility maps guard against light leaking through walls; moving skeleton meshes
 	// shouldn't block them (and a cached mask would keep whatever pose they had).
 	if ((m.blas.z & MESH_DYNAMIC) != 0) {
 		return;

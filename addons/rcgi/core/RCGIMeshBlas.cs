@@ -75,7 +75,7 @@ public sealed class RCGIMeshBlas
 
 		var byBind = new Dictionary<int, List<Tri>>();
 		// Per triangle: total weight per bind over its 3 vertices (at most 3 * per distinct binds; small
-		// arrays instead of a dictionary - this runs for every triangle of the character at load).
+		// arrays instead of a dictionary - this runs for every triangle of the skeleton mesh at load).
 		var scoreBind = new int[3 * per];
 		var scoreWeight = new float[3 * per];
 		foreach (Tri t in tris)

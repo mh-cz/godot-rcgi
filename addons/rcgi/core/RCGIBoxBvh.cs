@@ -121,7 +121,7 @@ public static class RCGIBoxBvh
 	}
 
 	/// Same binned SAH as before, on plain float arrays: Godot's Vector3 helpers (Min/Max, the axis
-	/// indexer) made this ~5x slower, which at load meant ~275 ms for a 45k-triangle character.
+	/// indexer) made this ~5x slower, which at load meant ~275 ms for a 45k-triangle skeleton mesh.
 	private sealed class Builder
 	{
 		public readonly List<Node> Nodes = [];

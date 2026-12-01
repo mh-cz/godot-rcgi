@@ -76,12 +76,12 @@ public partial class RCGIManager : Node
 	public float NormalBias { get => Scene?.NormalBias ?? 0.25f; set { if (Scene != null) Scene.NormalBias = value; } }
 	public float ViewBias { get => Scene?.ViewBias ?? 0.25f; set { if (Scene != null) Scene.ViewBias = value; } }
 	public float Hysteresis { get => Scene?.Hysteresis ?? 0f; set { if (Scene != null) Scene.Hysteresis = value; } }
-	public float CharacterClearance { get => Scene?.CharacterClearance ?? 0.5f; set { if (Scene != null) Scene.CharacterClearance = value; } }
-	public float CharacterReach { get => Scene?.CharacterReach ?? 4f; set { if (Scene != null) Scene.CharacterReach = value; } }
+	public float SkeletonMeshClearance { get => Scene?.SkeletonMeshClearance ?? 0.5f; set { if (Scene != null) Scene.SkeletonMeshClearance = value; } }
+	public float SkeletonMeshReach { get => Scene?.SkeletonMeshReach ?? 4f; set { if (Scene != null) Scene.SkeletonMeshReach = value; } }
 	public int SmoothedSettleUpdates { get => Scene?.SmoothedSettleUpdates ?? 1; set { if (Scene != null) Scene.SmoothedSettleUpdates = value; } }
 	public float DynamicLightReach { get => Scene?.DynamicLightReach ?? 6f; set { if (Scene != null) Scene.DynamicLightReach = value; } }
 	public float DynamicLightHysteresis { get => Scene?.DynamicLightHysteresis ?? 0.8f; set { if (Scene != null) Scene.DynamicLightHysteresis = value; } }
-	public float CharacterHysteresis { get => Scene?.CharacterHysteresis ?? 0.9f; set { if (Scene != null) Scene.CharacterHysteresis = value; } }
+	public float SkeletonMeshHysteresis { get => Scene?.SkeletonMeshHysteresis ?? 0.9f; set { if (Scene != null) Scene.SkeletonMeshHysteresis = value; } }
 	public float VisibilityRange { get => Scene?.VisibilityRange ?? 2f; set { if (Scene != null) Scene.VisibilityRange = value; } }
 	public int VisibilityProbesPerFrame { get => Scene?.VisibilityProbesPerFrame ?? 8192; set { if (Scene != null) Scene.VisibilityProbesPerFrame = value; } }
 	public int[] UpdateIntervals { get => Scene?.UpdateIntervals ?? new[] { 1, 2, 4, 8 }; set { if (Scene != null) Scene.UpdateIntervals = value; } }
@@ -90,8 +90,8 @@ public partial class RCGIManager : Node
 	public float SmallObjectSize { get => Scene?.SmallObjectSize ?? 2.5f; set { if (Scene != null) Scene.SmallObjectSize = value; } }
 	public float SmallObjectReach { get => Scene?.SmallObjectReach ?? 12f; set { if (Scene != null) Scene.SmallObjectReach = value; } }
 	public int MergeBudget { get => Scene?.MergeBudget ?? 500_000; set { if (Scene != null) Scene.MergeBudget = value; } }
-	public int CharacterRayBudget { get => Scene?.CharacterRayBudget ?? 150_000; set { if (Scene != null) Scene.CharacterRayBudget = value; } }
-	public int CharacterMergeBudget { get => Scene?.CharacterMergeBudget ?? 150_000; set { if (Scene != null) Scene.CharacterMergeBudget = value; } }
+	public int SkeletonMeshRayBudget { get => Scene?.SkeletonMeshRayBudget ?? 150_000; set { if (Scene != null) Scene.SkeletonMeshRayBudget = value; } }
+	public int SkeletonMeshMergeBudget { get => Scene?.SkeletonMeshMergeBudget ?? 150_000; set { if (Scene != null) Scene.SkeletonMeshMergeBudget = value; } }
 	public float RelightCost { get => Scene?.RelightCost ?? 0.6f; set { if (Scene != null) Scene.RelightCost = value; } }
 	public float BounceCost { get => Scene?.BounceCost ?? 0.3f; set { if (Scene != null) Scene.BounceCost = value; } }
 	public float BackfaceThreshold { get => Scene?.BackfaceThreshold ?? 0.25f; set { if (Scene != null) Scene.BackfaceThreshold = value; } }
@@ -239,13 +239,13 @@ public partial class RCGIManager : Node
 		public Aabb Bounds;
 		public ulong LastUpdate;
 		public bool Added; // added while running (AddBrick), not at load
-		// Character work (CharacterRayBudget / CharacterMergeBudget): OtherWork = something besides
-		// characters asked this brick for its next update (load, static changes, wakes and merges from
-		// such updates; cleared when that update runs); CharSource = its last update was character work
+		// Skeleton mesh work (SkeletonMeshRayBudget / SkeletonMeshMergeBudget): OtherWork = something besides
+		// skeleton meshes asked this brick for its next update (load, static changes, wakes and merges from
+		// such updates; cleared when that update runs); SkelSource = its last update was skeleton mesh work
 		// only, so the wakes and merges it causes are too.
-		public bool OtherWork = true, CharSource;
-		public bool CharChanged; // Changed by a character (settles in SmoothedSettleUpdates unless also StaticChange)
-		public ulong CharFrame; // last frame a character's change reached it (marked, merged from, woken by): ReadBrickChanges
+		public bool OtherWork = true, SkelSource;
+		public bool SkelChanged; // Changed by a skeleton mesh (settles in SmoothedSettleUpdates unless also StaticChange)
+		public ulong SkelFrame; // last frame a skeleton mesh's change reached it (marked, merged from, woken by): ReadBrickChanges
 		public bool Changed; // something near it changed: update first
 		public int Pending; // bounce generations still to run (0 = asleep, when SleepWhenSettled)
 		public int Level0Slot = -1; // level 0: index in _level0Bricks / the brick change buffer
@@ -257,7 +257,7 @@ public partial class RCGIManager : Node
 		public Brick[] Wakes; // level 0: bricks a bounce change here wakes (built lazily, see WakeForBounce)
 		public float CamDist;
 		public int Stamp; // de-duplication in hash queries
-		// Character smoothing (CharacterHysteresis): until SmoothUntil, this brick's updates are smoothed
+		// Skeleton mesh smoothing (SkeletonMeshHysteresis): until SmoothUntil, this brick's updates are smoothed
 		// and (level 0) it keeps being re-merged. A static change (door, lamp) makes its next update
 		// instant: StaticChange (marked) -> InstantNow (picked this frame) / ForceInstant (from above).
 		public ulong SmoothUntil;
@@ -628,7 +628,7 @@ public partial class RCGIManager : Node
 	{
 		public readonly float Spacing, Clearance, FarLimit, QueryRange, Step, EmClear, KeepAboveFloor;
 		public readonly bool Push; // RCGI.ProbesInGeometry
-		public readonly Aabb[] Zones; // character zones: probes in them stay on (UpdateCharacterZones)
+		public readonly Aabb[] Zones; // skeleton mesh zones: probes in them stay on (UpdateSkeletonMeshZones)
 
 		public PlacementParams(RCGIManager m, Entry e0)
 		{
@@ -641,7 +641,7 @@ public partial class RCGIManager : Node
 			EmClear = Mathf.Min(m.EmissiveClearance * Spacing, 1f);
 			KeepAboveFloor = m.KeepAboveFloor;
 			Push = m.ProbesInGeometry == RCGI.ProbesInGeometryMode.Push;
-			Zones = m._characterZoneSnapshot;
+			Zones = m._skeletonMeshZoneSnapshot;
 		}
 
 		/// How far a geometry change can affect placement (relocation search + clearances).
@@ -698,7 +698,7 @@ public partial class RCGIManager : Node
 		keep = d > 0.02f && (d <= pp.FarLimit
 			|| _scene.TransparentDistance(basePos + offset, pp.FarLimit) < pp.FarLimit // near glass
 			|| (pp.KeepAboveFloor > 0f && _scene.DistanceBelow(basePos + offset, pp.KeepAboveFloor) <= pp.KeepAboveFloor)
-			|| InZones(basePos + offset, pp.Zones)); // around a character
+			|| InZones(basePos + offset, pp.Zones)); // around a skeleton mesh
 
 		static bool InZones(Vector3 p, Aabb[] zones)
 		{
@@ -1431,8 +1431,8 @@ public partial class RCGIManager : Node
 				_prevAlive[k] = false;
 				continue;
 			}
-			// Changes are grouped per node, and a character's skinned meshes (body, clothes, hair...) per
-			// skeleton: one mark for the whole character instead of one per mesh, each with every lamp shadow.
+			// Changes are grouped per node, and a skeleton mesh's skinned meshes (body, clothes, hair...) per
+			// skeleton: one mark for the whole skeleton mesh instead of one per mesh, each with every lamp shadow.
 			Node key = !isBox && meshes[m].Skeleton != null && IsInstanceValid(meshes[m].Skeleton) ? meshes[m].Skeleton : node;
 			if (!isBox)
 				_skinnedByNode[key] = meshes[m].Skeleton != null;
@@ -1458,7 +1458,7 @@ public partial class RCGIManager : Node
 				{
 					if (!isBox && meshes[m].Skeleton != null)
 					{
-						AddToRegion(_movedByNode, key, _prevBounds[k].Merge(bounds)); // characters: paced already
+						AddToRegion(_movedByNode, key, _prevBounds[k].Merge(bounds)); // skeleton meshes: paced already
 					}
 					else
 					{
@@ -1504,22 +1504,22 @@ public partial class RCGIManager : Node
 		}
 		_seenGeometryClock = clock;
 		UpdateMoving();
-		UpdateCharacterZones();
+		UpdateSkeletonMeshZones();
 		foreach (var (node, changed) in _movedByNode)
 		{
-			// Characters don't affect merge masks / visibility maps (the GPU passes skip them too).
+			// Skeleton meshes don't affect merge masks / visibility maps (the GPU passes skip them too).
 			if (!_skinnedByNode.GetValueOrDefault(node))
 			{
 				EnqueueVisibilityRegion(changed);
 				EnqueueMaskRegion(changed);
 			}
 			bool skinned = _skinnedByNode.GetValueOrDefault(node);
-			float reach = skinned ? Mathf.Max(CharacterReach, 0.5f) : ChangeReach(changed);
-			float smooth = skinned ? CharacterHysteresis : 0f;
-			_markingCharacter = skinned;
+			float reach = skinned ? Mathf.Max(SkeletonMeshReach, 0.5f) : ChangeReach(changed);
+			float smooth = skinned ? SkeletonMeshHysteresis : 0f;
+			_markingSkeletonMesh = skinned;
 			MarkChanged(changed, ModeFull, reach, smooth);
 			MarkShadowsChanged(changed, reach, smooth);
-			_markingCharacter = false;
+			_markingSkeletonMesh = false;
 		}
 		foreach (Aabb changed in _recolouredByNode.Values)
 			MarkChanged(changed, ModeRelight, ChangeReach(changed));
@@ -1549,7 +1549,7 @@ public partial class RCGIManager : Node
 		public int Entry;
 		public int[] Probes;
 		public (Vector3 Offset, bool Keep)[] Results;
-		public PlacementParams Params; // made on the main thread (character zones snapshot)
+		public PlacementParams Params; // made on the main thread (skeleton mesh zones snapshot)
 	}
 
 	private System.Threading.Tasks.Task _replaceTask;
@@ -1692,7 +1692,7 @@ public partial class RCGIManager : Node
 				EnqueueMask(e, i);
 			}
 			// Their rays start somewhere else now: re-trace around a geometry change, and the bricks whose
-			// probes changed (all a character zone changes).
+			// probes changed (all a skeleton mesh zone changes).
 			foreach (var (area, geometry) in changed)
 				if (geometry)
 					MarkChanged(area, ModeFull);
@@ -1727,12 +1727,12 @@ public partial class RCGIManager : Node
 	private readonly Stack<int> _freeSlots = new(); // unused irradiance / visibility atlas slots
 	private Dictionary<Vector3I, Brick>[] _brickAt = []; // per entry: brick grid cell -> brick
 	/// Placement is stale here since the last RePlace. Geometry: static geometry changed (re-placed with
-	/// the placement reach around it, and everything that sees it re-traced). Otherwise a character zone
+	/// the placement reach around it, and everything that sees it re-traced). Otherwise a skeleton mesh zone
 	/// moved: only the probes inside it can change, and only their bricks are re-traced.
 	private readonly List<(Aabb Box, bool Geometry)> _placementDirty = [];
 
 	/// Queues an area for probe placement, merged with any queued area of its kind it touches (separate
-	/// things far apart - a door and a character - stay separate instead of one box spanning both).
+	/// things far apart - a door and a skeleton mesh - stay separate instead of one box spanning both).
 	private void AddPlacementDirty(Aabb area, bool geometry = true)
 	{
 		for (int i = _placementDirty.Count - 1; i >= 0; i--)
@@ -1745,76 +1745,76 @@ public partial class RCGIManager : Node
 		_placementDirty.Add((area, geometry));
 	}
 
-	// Character zones (RCGI.CharacterProbeMargin): probes stay on in a box around each character,
+	// Skeleton mesh zones (RCGI.SkeletonMeshProbeMargin): probes stay on in a box around each skeleton mesh,
 	// wherever it is. The box is grown by twice the margin and only moves (re-placing probes around the
-	// old and new box) once the character comes within the margin of its edge.
-	private readonly Dictionary<Node, Aabb> _characterNow = []; // this frame's character bounds (per skeleton)
-	private readonly HashSet<Node> _characterMeshes = [];
-	private readonly List<int> _characterSlots = [];
-	private int _characterScanCount = -1;
-	private readonly Dictionary<Node, Aabb> _characterZones = [];
-	private Aabb[] _characterZoneSnapshot = []; // immutable: read by the placement worker
-	private readonly List<Node> _goneCharacters = [];
+	// old and new box) once the skeleton mesh comes within the margin of its edge.
+	private readonly Dictionary<Node, Aabb> _skeletonMeshNow = []; // this frame's skeleton mesh bounds (per skeleton)
+	private readonly HashSet<Node> _skeletonMeshNodes = [];
+	private readonly List<int> _skeletonMeshSlots = [];
+	private int _skeletonMeshScanCount = -1;
+	private readonly Dictionary<Node, Aabb> _skeletonMeshZones = [];
+	private Aabb[] _skeletonMeshZoneSnapshot = []; // immutable: read by the placement worker
+	private readonly List<Node> _goneSkeletonMeshes = [];
 
-	private void UpdateCharacterZones()
+	private void UpdateSkeletonMeshZones()
 	{
-		float margin = Mathf.Max(_scene.CharacterProbeMargin, 0f);
+		float margin = Mathf.Max(_scene.SkeletonMeshProbeMargin, 0f);
 		bool changed = false;
-		// Read from the nodes, not from the traced geometry: with CharactersAffectGi off characters aren't
+		// Read from the nodes, not from the traced geometry: with SkeletonMeshesAffectGi off skeleton meshes aren't
 		// traced, but they still need probes around them. A skinned mesh's AABB is its rest pose, which
 		// the margin covers.
-		_characterNow.Clear();
-		_characterMeshes.Clear();
+		_skeletonMeshNow.Clear();
+		_skeletonMeshNodes.Clear();
 		if (margin > 0f)
 		{
 			IReadOnlyList<RCGI.MeshSource> meshes = _scene.Meshes;
-			// Which mesh slots are characters: rescanned when the list changes and once a second (respawns
+			// Which mesh slots are skeleton meshes: rescanned when the list changes and once a second (respawns
 			// reuse slots), not every frame - a level can have thousands of static meshes.
-			if (meshes.Count != _characterScanCount || _frame % 60 == 0)
+			if (meshes.Count != _skeletonMeshScanCount || _frame % 60 == 0)
 			{
-				_characterScanCount = meshes.Count;
-				_characterSlots.Clear();
+				_skeletonMeshScanCount = meshes.Count;
+				_skeletonMeshSlots.Clear();
 				for (int i = 0; i < meshes.Count; i++)
 					if (meshes[i].Skeleton != null)
-						_characterSlots.Add(i);
+						_skeletonMeshSlots.Add(i);
 			}
-			foreach (int i in _characterSlots)
+			foreach (int i in _skeletonMeshSlots)
 			{
 				if (i >= meshes.Count)
 					continue;
 				RCGI.MeshSource ms = meshes[i];
 				if (ms.Skeleton == null || !ms.Alive || !IsInstanceValid(ms.Node) || !IsInstanceValid(ms.Skeleton)
-					|| !_characterMeshes.Add(ms.Node) || !ms.Node.IsVisibleInTree())
+					|| !_skeletonMeshNodes.Add(ms.Node) || !ms.Node.IsVisibleInTree())
 					continue;
 				Aabb b = ms.Node.GlobalTransform * ms.Node.GetAabb();
-				_characterNow[ms.Skeleton] = _characterNow.TryGetValue(ms.Skeleton, out Aabb cb) ? cb.Merge(b) : b;
+				_skeletonMeshNow[ms.Skeleton] = _skeletonMeshNow.TryGetValue(ms.Skeleton, out Aabb cb) ? cb.Merge(b) : b;
 			}
 		}
 		if (margin > 0f)
-			foreach (var (key, now) in _characterNow)
+			foreach (var (key, now) in _skeletonMeshNow)
 			{
 				Aabb need = now.Grow(margin);
-				bool had = _characterZones.TryGetValue(key, out Aabb zone);
+				bool had = _skeletonMeshZones.TryGetValue(key, out Aabb zone);
 				if (had && zone.Encloses(need))
 					continue;
 				Aabb box = now.Grow(2f * margin);
 				if (had)
 					AddPlacementDirty(zone, geometry: false);
 				AddPlacementDirty(box, geometry: false);
-				_characterZones[key] = box;
+				_skeletonMeshZones[key] = box;
 				changed = true;
 			}
-		_goneCharacters.Clear();
-		foreach (var (key, zone) in _characterZones)
+		_goneSkeletonMeshes.Clear();
+		foreach (var (key, zone) in _skeletonMeshZones)
 			if (margin <= 0f || !IsInstanceValid(key) || !key.IsInsideTree())
 			{
-				_goneCharacters.Add(key);
+				_goneSkeletonMeshes.Add(key);
 				AddPlacementDirty(zone, geometry: false);
 			}
-		foreach (Node key in _goneCharacters)
-			_characterZones.Remove(key);
-		if (changed || _goneCharacters.Count > 0)
-			_characterZoneSnapshot = [.. _characterZones.Values];
+		foreach (Node key in _goneSkeletonMeshes)
+			_skeletonMeshZones.Remove(key);
+		if (changed || _goneSkeletonMeshes.Count > 0)
+			_skeletonMeshZoneSnapshot = [.. _skeletonMeshZones.Values];
 	}
 	private ulong _lastRePlaceMs; // when the last RePlace started (RCGI.ProbeUpdateInterval counts from here)
 	private static bool Glows(Color emission) => emission.R + emission.G + emission.B > 0f;
@@ -2049,9 +2049,9 @@ public partial class RCGIManager : Node
 		}
 		_prevSettingsSig = sig;
 		// Which hits count changes (cached hits are stale): full re-trace.
-		if (_prevClearance >= 0f && !Mathf.IsEqualApprox(CharacterClearance, _prevClearance))
+		if (_prevClearance >= 0f && !Mathf.IsEqualApprox(SkeletonMeshClearance, _prevClearance))
 			MarkAllChanged(ModeFull);
-		_prevClearance = CharacterClearance;
+		_prevClearance = SkeletonMeshClearance;
 		// Blur's neighbour masks are cached per probe and redone when its light changes (rc_irradiance),
 		// and the blurred light only when probes update: relight everything so a new setting reaches all.
 		var blur = new Vector3(_scene.Blur, _scene.BlurRadius, _scene.BlurMaxDifference);
@@ -2115,7 +2115,7 @@ public partial class RCGIManager : Node
 	{
 		if (float.IsFinite(maxReach))
 		{
-			// Reach-limited (characters, small objects, moving lights): only the bricks in the hash cells
+			// Reach-limited (skeleton meshes, small objects, moving lights): only the bricks in the hash cells
 			// around it, instead of every brick for every change and lamp shadow.
 			Aabb area = region.Grow(maxReach);
 			Vector3 size = area.Size;
@@ -2218,34 +2218,34 @@ public partial class RCGIManager : Node
 			MarkBrick(b, mode);
 	}
 
-	/// smooth > 0: the change only comes from something that should blend in rather than pop (a character,
+	/// smooth > 0: the change only comes from something that should blend in rather than pop (a skeleton mesh,
 	/// a moving light), so the brick's updates use this hysteresis for a while. 0: any other change, which
 	/// makes the brick's next update instant.
 	private void MarkBrick(Brick b, int mode, float smooth = 0f)
 	{
-		if (!_markingCharacter)
+		if (!_markingSkeletonMesh)
 			b.OtherWork = true;
 		else
 		{
-			b.CharChanged = true;
-			b.CharFrame = _frame;
+			b.SkelChanged = true;
+			b.SkelFrame = _frame;
 		}
 		b.Changed = true;
 		b.Mode = Math.Min(b.Mode, mode); // lower mode = more work, covers the cheaper ones
 		if (smooth > 0f)
 			AddSmoothing(b, smooth, _frame + (ulong)SmoothFrames(smooth));
-		else if (!_markingCharacter)
-			b.StaticChange = true; // instant (a character with CharacterHysteresis 0 is still a character)
+		else if (!_markingSkeletonMesh)
+			b.StaticChange = true; // instant (a skeleton mesh with SkeletonMeshHysteresis 0 is still a skeleton mesh)
 	}
 
-	private bool _markingCharacter; // MarkBrick calls come from a character (DetectGeometryChanges)
+	private bool _markingSkeletonMesh; // MarkBrick calls come from a skeleton mesh (DetectGeometryChanges)
 
-	/// b's pending work only comes from characters (nothing static mixed in): it falls under
-	/// CharacterRayBudget / CharacterMergeBudget.
-	private static bool CharacterWork(Brick b) => !b.StaticChange && !b.InstantNow && !b.ForceInstant && !b.EmitterDirty
+	/// b's pending work only comes from skeleton meshes (nothing static mixed in): it falls under
+	/// SkeletonMeshRayBudget / SkeletonMeshMergeBudget.
+	private static bool SkeletonMeshWork(Brick b) => !b.StaticChange && !b.InstantNow && !b.ForceInstant && !b.EmitterDirty
 		// A changed brick: what changed it decides (bounce work also pending rides along, the same trace
 		// refreshes it). Otherwise (bounce wake / re-merge only): where that came from.
-		&& (b.Changed ? b.CharChanged : !b.OtherWork);
+		&& (b.Changed ? b.SkelChanged : !b.OtherWork);
 
 	/// Updates hysteresis h needs to converge to 2%.
 	private static int SmoothFrames(float h)
@@ -2311,14 +2311,14 @@ public partial class RCGIManager : Node
 			_wakeListDistance = reach;
 		}
 		source.Wakes ??= BuildWakeList(source, reach);
-		// A smoothed change (character, moving light): its bounce wake-ups are smoothed too.
+		// A smoothed change (skeleton mesh, moving light): its bounce wake-ups are smoothed too.
 		bool smoothing = !(source.InstantNow || source.ForceInstant) && source.SmoothUntil >= _frame && source.SmoothH > 0f;
 		foreach (Brick b in source.Wakes)
 		{
-			if (!source.CharSource)
+			if (!source.SkelSource)
 				b.OtherWork = true;
 			else
-				b.CharFrame = _frame;
+				b.SkelFrame = _frame;
 			b.Pending = Math.Max(b.Pending, gen);
 			if (smoothing)
 				AddSmoothing(b, source.SmoothH, source.SmoothUntil);
@@ -2352,10 +2352,10 @@ public partial class RCGIManager : Node
 		{
 			foreach (Brick lower in b.Below)
 			{
-				if (!b.CharSource)
+				if (!b.SkelSource)
 					lower.OtherWork = true;
 				else
-					lower.CharFrame = _frame;
+					lower.SkelFrame = _frame;
 				lower.MergeGen = Math.Max(lower.MergeGen, Math.Max(gen, 1));
 				_mergePending = true;
 			}
@@ -2432,7 +2432,7 @@ public partial class RCGIManager : Node
 				// that lasts (a door sliding), coarse levels - whose rays reach everything - would
 				// otherwise re-trace every frame and re-merge their whole region below.
 				if (!everTraced || age >= period)
-					candidates.Add((1e9f - b.CamDist + (CharacterWork(b) ? age * MergeAgeing : 0f), b));
+					candidates.Add((1e9f - b.CamDist + (SkeletonMeshWork(b) ? age * MergeAgeing : 0f), b));
 				continue;
 			}
 			if (age >= period)
@@ -2459,7 +2459,7 @@ public partial class RCGIManager : Node
 		float[] modeCost = { 1f, Mathf.Clamp(RelightCost, 0.05f, 1f), Mathf.Clamp(BounceCost, 0.05f, 1f) };
 		var modeRays = new long[ModeCount];
 		double budget = Math.Max(RayBudget, 1), spent = 0;
-		double charBudget = Math.Max(CharacterRayBudget, 1), charSpent = 0;
+		double skelBudget = Math.Max(SkeletonMeshRayBudget, 1), skelSpent = 0;
 		int waiting = 0;
 		foreach (var (_, b) in candidates)
 		{
@@ -2471,22 +2471,22 @@ public partial class RCGIManager : Node
 				waiting++;
 				continue; // doesn't fit this frame; a smaller brick further down still might
 			}
-			if (CharacterWork(b))
+			if (SkeletonMeshWork(b))
 			{
-				if (charSpent + cost > charBudget && charSpent > 0)
+				if (skelSpent + cost > skelBudget && skelSpent > 0)
 					continue; // waits for a later frame (not counted in BricksWaiting: it never empties while they move)
-				charSpent += cost;
+				skelSpent += cost;
 			}
 			traced[mode * n + b.Entry].Add(b);
 			spent += cost;
 			modeRays[mode] += b.Cost;
-			// A change that only came from characters / moving lights (smoothed) settles in fewer generations.
-			bool character = CharacterWork(b);
-			b.CharSource = character;
+			// A change that only came from skeleton meshes / moving lights (smoothed) settles in fewer generations.
+			bool skelMesh = SkeletonMeshWork(b);
+			b.SkelSource = skelMesh;
 			b.OtherWork = false; // its pending work is consumed by this update (traced bricks also merge now)
 			// The change's own source decides how far its bounce settles, whatever else was pending here.
-			int settle = !b.StaticChange && (b.CharChanged || b.SmoothUntil >= _frame) ? SmoothedSettleUpdates : SettleUpdates;
-			b.CharChanged = false;
+			int settle = !b.StaticChange && (b.SkelChanged || b.SmoothUntil >= _frame) ? SmoothedSettleUpdates : SettleUpdates;
+			b.SkelChanged = false;
 			b.UpdateGen = b.Changed ? Math.Max(settle, b.Pending) : b.Pending;
 			b.InstantNow = b.StaticChange;
 			b.StaticChange = false;
@@ -2513,7 +2513,7 @@ public partial class RCGIManager : Node
 		{
 			_mergePending = false; // set again by whatever flags a re-merge from here on
 			ScheduleMerges(merged);
-			if (MergesWaiting > 0 || _characterMergesWaiting > 0)
+			if (MergesWaiting > 0 || _skeletonMeshMergesWaiting > 0)
 				_mergePending = true;
 		}
 		else
@@ -2643,7 +2643,7 @@ public partial class RCGIManager : Node
 
 	private readonly List<(float Score, Brick B)> _candidates = [];
 	private bool _mergePending = true; // some brick may have MergeGen > 0
-	private int _characterMergesWaiting; // re-merges held back by CharacterMergeBudget
+	private int _skeletonMeshMergesWaiting; // re-merges held back by SkeletonMeshMergeBudget
 	private int[] _levelInterval = [];
 	private Vector3 _cam;
 	private List<Brick>[] _tracedBricks = [], _mergedBricks = [];
@@ -2657,8 +2657,8 @@ public partial class RCGIManager : Node
 	private void ScheduleMerges(List<Brick>[] merged)
 	{
 		long budget = Math.Max(MergeBudget, 0), merges = 0;
-		long charBudget = Math.Max(CharacterMergeBudget, 1), charMerges = 0;
-		int waiting = 0, charWaiting = 0;
+		long skelBudget = Math.Max(SkeletonMeshMergeBudget, 1), skelMerges = 0;
+		int waiting = 0, skelWaiting = 0;
 		var due = new List<Brick>();
 		for (int level = Cascades - 1; level >= 0; level--)
 		{
@@ -2683,7 +2683,7 @@ public partial class RCGIManager : Node
 				}
 			}
 			// Nearest first, but a waiting brick moves up MergeAgeing metres per frame waited: bricks near
-			// the camera are flagged again every frame (characters, bounces), and with strict nearest-first
+			// the camera are flagged again every frame (skeleton meshes, bounces), and with strict nearest-first
 			// the far ones never got their turn - with many directions (costly merges) whole areas kept the
 			// dark result of merging before their upper levels were traced.
 			foreach (Brick b in due)
@@ -2699,22 +2699,22 @@ public partial class RCGIManager : Node
 					waiting++;
 					continue;
 				}
-				// Characters' re-merges (mostly easing their smoothed light in) have their own budget.
-				bool character = CharacterWork(b);
-				if (character && charMerges > 0 && charMerges + b.Cost > charBudget)
+				// Skeleton meshes' re-merges (mostly easing their smoothed light in) have their own budget.
+				bool skelMesh = SkeletonMeshWork(b);
+				if (skelMesh && skelMerges > 0 && skelMerges + b.Cost > skelBudget)
 				{
 					b.MergeWait++;
-					charWaiting++; // not in MergesWaiting (Warm): it never empties while they move
+					skelWaiting++; // not in MergesWaiting (Warm): it never empties while they move
 					continue;
 				}
-				if (character)
-					charMerges += b.Cost;
+				if (skelMesh)
+					skelMerges += b.Cost;
 				any = true;
 				b.MergeWait = 0;
 				merges += b.Cost;
 				int gen = b.MergeGen;
 				b.MergeGen = 0;
-				b.CharSource = character;
+				b.SkelSource = skelMesh;
 				b.OtherWork = false; // consumed by this re-merge
 				merged[b.Entry].Add(b);
 				Propagate(b, gen, traced: false);
@@ -2723,7 +2723,7 @@ public partial class RCGIManager : Node
 		}
 		RaysMergedPerFrame = merges;
 		MergesWaiting = waiting;
-		_characterMergesWaiting = charWaiting;
+		_skeletonMeshMergesWaiting = skelWaiting;
 	}
 
 	// ---------------------------------------------------------------- GPU (render thread)
@@ -3219,7 +3219,7 @@ public partial class RCGIManager : Node
 	/// light, or its Hysteresis catching up - so it and the bricks that see it get SettleGenerations more
 	/// bounce generations. All still-moving bricks advance together, one batch per readback: a brick
 	/// kept updating on its own just followed its neighbours' stale light, looked settled and stopped
-	/// early. Characters' and smoothed changes (moving lights) are left to their own settling.
+	/// early. Skeleton meshes' and smoothed changes (moving lights) are left to their own settling.
 	private void ReadBrickChanges()
 	{
 		BrickChangeData read = Interlocked.Exchange(ref _brickChanges, null);
@@ -3231,10 +3231,10 @@ public partial class RCGIManager : Node
 		for (int i = 0; i < n; i++)
 		{
 			Brick b = _level0Bricks[i];
-			// Characters' (and smoothed) changes are left to their own settling: an animating one keeps
+			// Skeleton meshes' (and smoothed) changes are left to their own settling: an animating one keeps
 			// its light changing, and waking around it would keep the whole neighbourhood re-tracing.
 			if (BinaryPrimitives.ReadUInt32LittleEndian(read.Data.AsSpan(i * 4)) > limit && b.SmoothUntil < _frame
-				&& b.CharFrame + CharacterSettleFrames < read.From)
+				&& b.SkelFrame + SkeletonMeshSettleFrames < read.From)
 				WakeForBounce(b, SettleGenerations);
 		}
 	}
@@ -3242,9 +3242,9 @@ public partial class RCGIManager : Node
 	/// Bounce generations per readback for a brick still converging. 1: more (2, or keeping it awake
 	/// until settled) let bricks run ahead of their neighbours and stop early with part of the old light.
 	private const int SettleGenerations = 1;
-	/// A brick a character's change reached this many frames before a readback window (or during it) is
-	/// left alone by it: its light changing is the character's doing (readbacks arrive a few frames late).
-	private const ulong CharacterSettleFrames = 8;
+	/// A brick a skeleton mesh's change reached this many frames before a readback window (or during it) is
+	/// left alone by it: its light changing is the skeleton mesh's doing (readbacks arrive a few frames late).
+	private const ulong SkeletonMeshSettleFrames = 8;
 
 	/// Blur's three atlases (blurred + two pass results, ~3x the irradiance atlas in GPU memory) exist only
 	/// while Blur > 0. Created, the blurred one starts as a copy of the unblurred light (no black frames
@@ -3592,7 +3592,7 @@ public partial class RCGIManager : Node
 		f[32] = _regions.Count;
 		f[33] = UseMergeParallax ? MergeParallaxCascades : 0;
 		f[34] = BounceFromBaseRegion ? 1 : 0;
-		f[35] = CharacterClearance;
+		f[35] = SkeletonMeshClearance;
 		f[36] = _scene.PrimitiveCount;
 		f[37] = _scene.TerrainCount;
 		f[38] = _scene.EmitterCount;

@@ -24,7 +24,7 @@ uniform float normal_scale = 1.0;
 #endif
 uniform int rcgi_mode = 0;
 uniform int rcgi_debug = 0;
-// Character occlusion (RCGIScene.UpdateCapsules, CharactersAffectGi off): 2 texels per capsule,
+// Skeleton mesh occlusion (RCGIScene.UpdateCapsules, SkeletonMeshesAffectGi off): 2 texels per capsule,
 // (end a, radius) and (end b, 0); skipped outside the bounding sphere (xyz centre, w radius).
 uniform sampler2D rcgi_capsules : filter_nearest, repeat_disable;
 uniform int rcgi_capsule_count = 0;
@@ -37,7 +37,7 @@ uniform float rcgi_capsule_strength = 1.0;
 uniform bool rcgi_contact_on = false;
 uniform sampler2D rcgi_contact_mask : filter_nearest, repeat_disable, hint_default_white;
 uniform vec4 rcgi_contact_lights[4];
-uniform bool rcgi_capsule_receive = true; // false on characters' own materials // 1 = show only the GI (indirect) light; 2 = RC region map (colour = region share)
+uniform bool rcgi_capsule_receive = true; // false on skeleton meshes' own materials // 1 = show only the GI (indirect) light; 2 = RC region map (colour = region share)
 
 #include "res://addons/rcgi/rc/rc_sample.gdshaderinc"
 

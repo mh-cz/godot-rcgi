@@ -74,7 +74,7 @@ void main() {
 	float best;
 	bool inside;
 	uint hit;
-	geo_dynamic_min_t = params.misc2.w * c_spacing(c); // CharacterClearance
+	geo_dynamic_min_t = params.misc2.w * c_spacing(c); // SkeletonMeshClearance
 	if (mode == MODE_FULL) {
 		hit = closest_in_interval(o, dir, t0, t1, best, inside);
 		hit_cache[out_index] = hit;

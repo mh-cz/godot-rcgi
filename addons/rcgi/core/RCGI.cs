@@ -8,7 +8,7 @@ using System.Linq;
 /// Radiance Cascades (RCGIManager) itself; its settings drive both.
 ///
 /// Tracks every MeshInstance3D under LevelPath, or under a node in the "rcgi" group, with StandardMaterial3D
-/// or ORMMaterial3D materials - at start and whenever one enters or leaves the tree (spawned characters,
+/// or ORMMaterial3D materials - at start and whenever one enters or leaves the tree (spawned skeleton meshes,
 /// props) - and switches them to rcgi_surface (albedo texture, transparency and culling carried over):
 /// BoxMesh instances are traced as oriented boxes, any other triangle mesh as mesh instances (one per
 /// surface, with a BVH per mesh surface built the first time that surface is seen). Skinned surfaces
@@ -36,7 +36,7 @@ public partial class RCGI : Node
 	public const int ModeRc = 1; // Radiance Cascades
 
 	private bool _giEnabled = true;
-	private bool _charactersAffectGi = true;
+	private bool _skeletonMeshesAffectGi = true;
 	private float _emissionScale = 1f;
 	private QualityLevel _quality = QualityLevel.High;
 
@@ -86,27 +86,27 @@ public partial class RCGI : Node
 				m.Material?.SetShaderParameter(RCGISN.emission_energy, m.EmissionEnergy * _emissionScale);
 		}
 	}
-	/// Characters (skinned meshes) block and bounce light into the probes. Off = they only receive GI:
+	/// Skeleton meshes block and bounce light into the probes. Off = they only receive GI:
 	/// the probes never see them, so nothing flickers around them as they move (a probe's few rays
 	/// switch between wall and limb in single steps) and animating them costs no GI updates; their
 	/// direct shadows still come from the engine's shadow maps. Can be switched at runtime.
 	[Export]
-	public bool CharactersAffectGi
+	public bool SkeletonMeshesAffectGi
 	{
-		get => _charactersAffectGi;
+		get => _skeletonMeshesAffectGi;
 		set
 		{
-			if (_charactersAffectGi == value)
+			if (_skeletonMeshesAffectGi == value)
 				return;
-			_charactersAffectGi = value;
+			_skeletonMeshesAffectGi = value;
 			_structureChanged = true; // the traced set changes
 			_snapFrame = ulong.MaxValue;
 		}
 	}
-	/// With CharactersAffectGi off: how strongly characters darken the GI on nearby surfaces (feet on the
+	/// With SkeletonMeshesAffectGi off: how strongly skeleton meshes darken the GI on nearby surfaces (feet on the
 	/// floor, a shoulder against a wall). Each traced bone piece acts as a capsule whose analytic
 	/// occlusion is applied in the material shader, so it moves smoothly with the pose. 0 = none.
-	[Export(PropertyHint.Range, "0,1.5,0.05")] public float CharacterOcclusion = 1f;
+	[Export(PropertyHint.Range, "0,1.5,0.05")] public float SkeletonMeshOcclusion = 1f;
 
 	public enum VolumeSetupMode { RoomVolumes, CameraVolume }
 	public enum ProbesInGeometryMode { Push, TurnOff }
@@ -276,7 +276,7 @@ public partial class RCGI : Node
 	/// cell: a blocky halo around the light, which comes and goes with where the probe grid happens to fall.
 	[Export(PropertyHint.Range, "0,0.49")] public float EmissiveClearance = 0.35f;
 	/// Exception to FarFromSurface: open-air probes up to this height (m) above the surface straight below them
-	/// stay enabled, so moving objects (characters) have probes around them anywhere they can walk.
+	/// stay enabled, so moving objects (skeleton meshes) have probes around them anywhere they can walk.
 	/// 0 = disable all open-air probes.
 	[Export] public float KeepAboveFloor = 2.5f;
 	[ExportSubgroup("Probe placement")]
@@ -285,15 +285,15 @@ public partial class RCGI : Node
 	/// their grid; the neighbours cover the gap). Applies when the scene starts and when probes are placed
 	/// again around something that moved.
 	[Export] public ProbesInGeometryMode ProbesInGeometry = ProbesInGeometryMode.Push;
-	/// While static geometry moves (doors, objects, glass, glowing things - not characters), the probes
+	/// While static geometry moves (doors, objects, glass, glowing things - not skeleton meshes), the probes
 	/// around it are placed again at most this often (s), so they follow it as it moves; the first change
 	/// after a quiet spell is picked up right away. Longer = less work while things move; 0 = every frame
 	/// (as fast as the placement worker keeps up).
 	[Export(PropertyHint.Range, "0,5,0.05,or_greater,suffix:s")] public float ProbeUpdateInterval = 0.25f;
-	[ExportSubgroup("Characters")]
+	[ExportSubgroup("Skeleton meshes")]
 	/// Skinned meshes are traced as one rigid piece per bone. Bones whose piece is smaller than this (m,
 	/// longest side, at load) are merged into their parent when the parent has geometry of its own in the
-	/// same mesh - fingers into the hand, face bones into the head - so a character needs far fewer
+	/// same mesh - fingers into the hand, face bones into the head - so a skeleton mesh needs far fewer
 	/// pieces. 0 = one piece per weighted bone.
 	[Export] public float MinBonePieceSize = 0.3f;
 	/// Also merge every leaf bone (no child bones: finger tips, toes, eyes, lips, twist bones like
@@ -302,43 +302,43 @@ public partial class RCGI : Node
 	[Export] public bool MergeLeafBones = false;
 	/// Skinned pieces take their bone poses every this many frames (1 = every frame). Everything traced -
 	/// GPU geometry, RC change detection, the debug view - uses the same paced transforms, so an
-	/// animated character wakes the GI a third as often at 3; the indirect shadow lags slightly in fast
+	/// animated skeleton mesh wakes the GI a third as often at 3; the indirect shadow lags slightly in fast
 	/// motion.
 	[Export(PropertyHint.Range, "1,15")] public int SkinnedUpdateInterval = 3;
 	/// Capsule radius as a fraction of a bone piece's box (the boxes bound the limb loosely).
-	[Export(PropertyHint.Range, "0.3,1.2,0.05")] public float CharacterOcclusionRadius = 0.75f;
-	/// Hysteresis for probes that only characters (skinned meshes) disturbed. Their rigid pieces cross
+	[Export(PropertyHint.Range, "0.3,1.2,0.05")] public float SkeletonMeshOcclusionRadius = 0.75f;
+	/// Hysteresis for probes that only skeleton meshes disturbed. Their rigid pieces cross
 	/// the few rays of nearby probes in steps, which flickers the walls around them; this smooths that
 	/// while doors, lights and settings still update instantly. Smoothed probes keep being re-merged
 	/// until they have converged (to 2%), so nothing freezes halfway: about 38 frames at 0.9, 77 at
-	/// 0.95. 0 = off (characters use Hysteresis like everything else).
-	[Export(PropertyHint.Range, "0,0.99")] public float CharacterHysteresis = 0.9f;
-	/// Probe rays ignore character (skinned mesh) hits closer than this, in probe spacings. A probe a few
+	/// 0.95. 0 = off (skeleton meshes use Hysteresis like everything else).
+	[Export(PropertyHint.Range, "0,0.99")] public float SkeletonMeshHysteresis = 0.9f;
+	/// Probe rays ignore skeleton mesh hits closer than this, in probe spacings. A probe a few
 	/// cm from a sunlit hand sees mostly skin and would paint that colour over its whole cell of wall,
 	/// blinking as the hand passes from probe to probe. Farther hits still block and bounce light.
-	/// 0 = characters count at any distance; 1 = they only affect probes a full spacing away.
-	[Export(PropertyHint.Range, "0,1.5,0.05")] public float CharacterClearance = 0.5f;
-	/// Characters (skinned meshes) only update bricks within this distance (m) of where they moved, for
+	/// 0 = skeleton meshes count at any distance; 1 = they only affect probes a full spacing away.
+	[Export(PropertyHint.Range, "0,1.5,0.05")] public float SkeletonMeshClearance = 0.5f;
+	/// Skeleton meshes only update bricks within this distance (m) of where they moved, for
 	/// their own change and their shadows. A person changes the light of nearby walls and floor, not of a
 	/// room 20 m away; a larger reach keeps far more of the level awake while they animate.
-	[Export(PropertyHint.Range, "0.5,30,0.5,or_greater")] public float CharacterReach = 4f;
-	/// Probes stay on within this distance (m) of characters (skinned meshes) wherever they are - also in
+	[Export(PropertyHint.Range, "0.5,30,0.5,or_greater")] public float SkeletonMeshReach = 4f;
+	/// Probes stay on within this distance (m) of skeleton meshes wherever they are - also in
 	/// open air past KeepAboveFloor (jumping, climbing, flying) - so they keep their own volume's light
 	/// instead of falling back to a coarser one. The kept area follows them in steps of about this size.
 	/// 0 = off.
-	[Export(PropertyHint.Range, "0,3,0.1,or_greater,suffix:m")] public float CharacterProbeMargin = 1f;
-	/// Most rays re-traced per frame for characters (skinned meshes), within RayBudget. An animating
-	/// character changes the GI around it every few frames; its updates beyond this wait (farther ones
+	[Export(PropertyHint.Range, "0,3,0.1,or_greater,suffix:m")] public float SkeletonMeshProbeMargin = 1f;
+	/// Most rays re-traced per frame for skeleton meshes, within RayBudget. An animating
+	/// skeleton mesh changes the GI around it every few frames; its updates beyond this wait (farther ones
 	/// move up the longer they wait), so it costs at most this. Doors, lamps and other changes aren't
 	/// limited by it.
-	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int CharacterRayBudget = 150_000;
-	/// Most probe directions re-merged per frame for characters, within MergeBudget (their changes
-	/// re-merging into the levels below, and with CharacterHysteresis their light easing into the new
+	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int SkeletonMeshRayBudget = 150_000;
+	/// Most probe directions re-merged per frame for skeleton meshes, within MergeBudget (their changes
+	/// re-merging into the levels below, and with SkeletonMeshHysteresis their light easing into the new
 	/// pose); beyond this they take more frames instead.
-	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int CharacterMergeBudget = 150_000;
-	/// SettleUpdates for changes that only come from characters or moving lights. 1 = only the bricks they
+	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int SkeletonMeshMergeBudget = 150_000;
+	/// SettleUpdates for changes that only come from skeleton meshes or moving lights. 1 = only the bricks they
 	/// marked update; each step more also re-lights the bricks within BounceWakeDistance of the last ones,
-	/// so with 4 an animating character kept the whole level re-tracing for a small indirect effect.
+	/// so with 4 an animating skeleton mesh kept the whole level re-tracing for a small indirect effect.
 	[Export(PropertyHint.Range, "1,16")] public int SmoothedSettleUpdates = 1;
 	/// Moving objects smaller than this (m, longest side of the area they moved through) only wake bricks
 	/// within SmallObjectReach x their size, for their own change and their shadows. A person barely
@@ -410,7 +410,7 @@ public partial class RCGI : Node
 	/// still updates everything it reaches. Spot lights (flagged or not) only update around their cone.
 	[Export(PropertyHint.Range, "0.5,30,0.5,or_greater")] public float DynamicLightReach = 6f;
 	/// Hysteresis for bricks that only a moving light changed, so its bounce light blends along instead of
-	/// popping as the beam sweeps (smoothed probes keep updating until converged, like CharacterHysteresis).
+	/// popping as the beam sweeps (smoothed probes keep updating until converged, like SkeletonMeshHysteresis).
 	/// 0 = no smoothing.
 	[Export(PropertyHint.Range, "0,0.99")] public float DynamicLightHysteresis = 0.8f;
 	[ExportSubgroup("Leak prevention")]
@@ -442,7 +442,7 @@ public partial class RCGI : Node
 	/// bricks near a change (box, lamp, sun) first, then the most overdue ones.
 	[Export(PropertyHint.Range, "50000,4000000,50000,or_greater")] public int RayBudget = 1_000_000;
 	/// Probe directions re-merged per frame without re-tracing (levels below updated bricks, and probes
-	/// converging under CharacterHysteresis). A top-level update re-merges its whole region; this
+	/// converging under SkeletonMeshHysteresis). A top-level update re-merges its whole region; this
 	/// spreads that over a few frames.
 	[Export(PropertyHint.Range, "50000,4000000,50000,or_greater")] public int MergeBudget = 500_000;
 	/// RayBudget cost of a cached-hit update relative to a full trace (BVH traversal + shading):
@@ -612,7 +612,7 @@ public partial class RCGI : Node
 	/// Probe placement's view of the static level (boxes, meshes, glowing parts, glass) from where things
 	/// are now: at load, after an origin shift, and when the GI re-places probes around something that
 	/// moved (RCGIManager.RePlace). New lists replace the old ones (a background layout may be reading
-	/// those). Characters are left out (they don't move probes).
+	/// those). Skeleton meshes are left out (they don't move probes).
 	public void RefreshPlacementGeometry()
 	{
 		var boxes = new List<Obb>();
@@ -1248,7 +1248,7 @@ public partial class RCGI : Node
 		return new Aabb(lo, hi - lo);
 	}
 
-	/// World bounds of the static meshes in and under `node` (characters - meshes under a Skeleton3D - and
+	/// World bounds of the static meshes in and under `node` (skeleton meshes - meshes under a Skeleton3D - and
 	/// "rcgi_ignore" subtrees left out); null if there are none.
 	private Aabb? VolumeBounds(Node node)
 	{
@@ -1275,7 +1275,7 @@ public partial class RCGI : Node
 		return null;
 	}
 
-	/// World bounds of the static traced geometry (boxes and rigid meshes; characters left out), as at load.
+	/// World bounds of the static traced geometry (boxes and rigid meshes; skeleton meshes left out), as at load.
 	public Aabb StaticBounds()
 	{
 		Snapshot();
@@ -1898,7 +1898,7 @@ public partial class RCGI : Node
 		}
 	}
 
-	// ---------------------------------------------------------------- character occlusion capsules
+	// ---------------------------------------------------------------- skeleton mesh occlusion capsules
 
 	private const int MaxCapsules = 64;
 	private readonly float[] _capsules = new float[MaxCapsules * 8], _capsulesUploaded = new float[MaxCapsules * 8];
@@ -1907,14 +1907,14 @@ public partial class RCGI : Node
 	private Vector4 _capsuleBounds;
 	private float _capsuleStrength = -1f;
 
-	/// Capsules for the material's character occlusion (rcgi_surface: rcgi_capsules, 2 texels each:
+	/// Capsules for the material's skeleton mesh occlusion (rcgi_surface: rcgi_capsules, 2 texels each:
 	/// end a + radius, end b), from the skinned pieces' boxes at their current pose. Only while
-	/// CharactersAffectGi is off (otherwise the probes already see the characters).
+	/// SkeletonMeshesAffectGi is off (otherwise the probes already see the skeleton meshes).
 	private void UpdateCapsules()
 	{
 		int n = 0;
 		Vector3 lo = Vector3.Inf, hi = -Vector3.Inf;
-		if (!_charactersAffectGi && CharacterOcclusion > 0f)
+		if (!_skeletonMeshesAffectGi && SkeletonMeshOcclusion > 0f)
 		{
 			int boxes = _boxes.Count;
 			for (int i = 0; i < _meshes.Count && n < MaxCapsules; i++)
@@ -1932,7 +1932,7 @@ public partial class RCGI : Node
 				if (lx >= ly && lx >= lz) { axis = ax; len = lx; r = 0.5f * (ly + lz); }
 				else if (ly >= lz) { axis = ay; len = ly; r = 0.5f * (lx + lz); }
 				else { axis = az; len = lz; r = 0.5f * (lx + ly); }
-				r *= CharacterOcclusionRadius;
+				r *= SkeletonMeshOcclusionRadius;
 				Vector3 dir = len > 1e-5f ? axis / len : Vector3.Up;
 				float half = Mathf.Max(len - r, 0f);
 				Vector3 a = c - dir * half, b = c + dir * half;
@@ -1960,10 +1960,10 @@ public partial class RCGI : Node
 			_capsuleBounds = bounds;
 			SetMaterialParam(RCGISN.rcgi_capsule_bounds, bounds);
 		}
-		if (CharacterOcclusion != _capsuleStrength)
+		if (SkeletonMeshOcclusion != _capsuleStrength)
 		{
-			_capsuleStrength = CharacterOcclusion;
-			SetMaterialParam(RCGISN.rcgi_capsule_strength, CharacterOcclusion);
+			_capsuleStrength = SkeletonMeshOcclusion;
+			SetMaterialParam(RCGISN.rcgi_capsule_strength, SkeletonMeshOcclusion);
 		}
 		if (_capsuleTexture != null && _capsules.AsSpan(0, n * 8).SequenceEqual(_capsulesUploaded.AsSpan(0, n * 8)))
 			return;
@@ -2185,11 +2185,11 @@ public partial class RCGI : Node
 			ShaderMaterial sm = Convert(src);
 			UseGiMaterial(mi, surface, sm);
 			if (IsSkinned(mi.Mesh, surface))
-				sm.SetShaderParameter(RCGISN.rcgi_capsule_receive, false); // characters: no capsule self-occlusion (SSAO's job)
+				sm.SetShaderParameter(RCGISN.rcgi_capsule_receive, false); // skeleton meshes: no capsule self-occlusion (SSAO's job)
 			bool transparent = src.Transparency != BaseMaterial3D.TransparencyEnum.Disabled;
 			if (transparent && IsSkinned(mi.Mesh, surface))
 			{
-				// Hair cards, eyelashes on characters: lit, not traced.
+				// Hair cards, eyelashes on skeleton meshes: lit, not traced.
 				if (_initialCollect)
 					_untracedTransparent++;
 				continue;
@@ -2974,11 +2974,11 @@ public partial class RCGI : Node
 		emission = _primEmission[_boxes.Count + i];
 	}
 
-	/// Whether mesh instance i is traced: alive, and not a character while CharactersAffectGi is off.
+	/// Whether mesh instance i is traced: alive, and not a skeleton mesh while SkeletonMeshesAffectGi is off.
 	public bool MeshTraced(int i)
 	{
 		MeshSource m = _meshes[i];
-		return m.Alive && IsInstanceValid(m.Node) && (_charactersAffectGi || m.Skeleton == null);
+		return m.Alive && IsInstanceValid(m.Node) && (_skeletonMeshesAffectGi || m.Skeleton == null);
 	}
 
 	/// Box i's node transform this frame (alive boxes only).
@@ -3192,7 +3192,7 @@ public partial class RCGI : Node
 		}
 	}
 
-	/// Skinned pieces (characters): they don't affect RC's merge masks and visibility maps (MESH_DYNAMIC).
+	/// Skinned pieces (skeleton meshes): they don't affect RC's merge masks and visibility maps (MESH_DYNAMIC).
 	public bool IsSkinnedNode(Node node)
 	{
 		foreach (MeshSource m in _meshes)
@@ -3254,7 +3254,7 @@ public partial class RCGI : Node
 		}
 
 		// What changed since the last pack: only those primitives are re-packed, and the top-level BVH is
-		// refitted (not rebuilt) when the same primitives just moved - every few frames while a character
+		// refitted (not rebuilt) when the same primitives just moved - every few frames while a skeleton mesh
 		// animates. Exact comparisons: a static node recomputes the identical transform.
 		_dirtyPrims.Clear();
 		bool moved = structural, aliveChanged = false;
@@ -3408,7 +3408,7 @@ public partial class RCGI : Node
 	}
 
 	/// Refits in a row before a full rebuild: a refitted tree loosens as things move away from where it
-	/// was built (a character crossing a room stretches the nodes it started in).
+	/// was built (a skeleton mesh crossing a room stretches the nodes it started in).
 	private const int BvhRefitsBeforeRebuild = 30;
 	private int _bvhRefits;
 	private bool _bvhBuilt;
