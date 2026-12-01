@@ -307,12 +307,6 @@ public partial class RCGI : Node
 	[Export(PropertyHint.Range, "1,15")] public int SkinnedUpdateInterval = 3;
 	/// Capsule radius as a fraction of a bone piece's box (the boxes bound the limb loosely).
 	[Export(PropertyHint.Range, "0.3,1.2,0.05")] public float SkeletonMeshOcclusionRadius = 0.75f;
-	/// Hysteresis for probes that only skeleton meshes disturbed. Their rigid pieces cross
-	/// the few rays of nearby probes in steps, which flickers the walls around them; this smooths that
-	/// while doors, lights and settings still update instantly. Smoothed probes keep being re-merged
-	/// until they have converged (to 2%), so nothing freezes halfway: about 38 frames at 0.9, 77 at
-	/// 0.95. 0 = off (skeleton meshes use Hysteresis like everything else).
-	[Export(PropertyHint.Range, "0,0.99")] public float SkeletonMeshHysteresis = 0.9f;
 	/// Probe rays ignore skeleton mesh hits closer than this, in probe spacings. A probe a few
 	/// cm from a sunlit hand sees mostly skin and would paint that colour over its whole cell of wall,
 	/// blinking as the hand passes from probe to probe. Farther hits still block and bounce light.
@@ -333,8 +327,7 @@ public partial class RCGI : Node
 	/// limited by it.
 	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int SkeletonMeshRayBudget = 150_000;
 	/// Most probe directions re-merged per frame for skeleton meshes, within MergeBudget (their changes
-	/// re-merging into the levels below, and with SkeletonMeshHysteresis their light easing into the new
-	/// pose); beyond this they take more frames instead.
+	/// re-merging into the levels below); beyond this they take more frames instead.
 	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int SkeletonMeshMergeBudget = 150_000;
 	/// SettleUpdates for changes that only come from skeleton meshes or moving lights. 1 = only the bricks they
 	/// marked update; each step more also re-lights the bricks within BounceWakeDistance of the last ones,
@@ -410,7 +403,7 @@ public partial class RCGI : Node
 	/// still updates everything it reaches. Spot lights (flagged or not) only update around their cone.
 	[Export(PropertyHint.Range, "0.5,30,0.5,or_greater")] public float DynamicLightReach = 6f;
 	/// Hysteresis for bricks that only a moving light changed, so its bounce light blends along instead of
-	/// popping as the beam sweeps (smoothed probes keep updating until converged, like SkeletonMeshHysteresis).
+	/// popping as the beam sweeps (smoothed probes keep being re-merged until they have converged to 2%).
 	/// 0 = no smoothing.
 	[Export(PropertyHint.Range, "0,0.99")] public float DynamicLightHysteresis = 0.8f;
 	[ExportSubgroup("Leak prevention")]
@@ -442,7 +435,7 @@ public partial class RCGI : Node
 	/// bricks near a change (box, lamp, sun) first, then the most overdue ones.
 	[Export(PropertyHint.Range, "50000,4000000,50000,or_greater")] public int RayBudget = 1_000_000;
 	/// Probe directions re-merged per frame without re-tracing (levels below updated bricks, and probes
-	/// converging under SkeletonMeshHysteresis). A top-level update re-merges its whole region; this
+	/// converging under DynamicLightHysteresis). A top-level update re-merges its whole region; this
 	/// spreads that over a few frames.
 	[Export(PropertyHint.Range, "50000,4000000,50000,or_greater")] public int MergeBudget = 500_000;
 	/// RayBudget cost of a cached-hit update relative to a full trace (BVH traversal + shading):

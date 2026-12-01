@@ -69,7 +69,7 @@ void main() {
 	int entry = int(flat_group()) * IRR_PROBES + slot;
 	int c = pc.job.x;
 	// Merge-list entry: probe index in the low 24 bits, this update's hysteresis x 255 in the top 8
-	// (RCGIManager: the global Hysteresis, or SkeletonMeshHysteresis where only skeleton meshes changed things).
+	// (RCGIManager: the global Hysteresis, or DynamicLightHysteresis where only moving lights changed things).
 	int item = entry < pc.job.z ? work_list[pc.job.y + entry] : 0;
 	int probe = item & 0x7FFFFF;
 	bool relit = ((item >> 23) & 1) != 0; // direct light changed: emitter light redone

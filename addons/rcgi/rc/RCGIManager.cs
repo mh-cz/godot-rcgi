@@ -81,7 +81,6 @@ public partial class RCGIManager : Node
 	public int SmoothedSettleUpdates { get => Scene?.SmoothedSettleUpdates ?? 1; set { if (Scene != null) Scene.SmoothedSettleUpdates = value; } }
 	public float DynamicLightReach { get => Scene?.DynamicLightReach ?? 6f; set { if (Scene != null) Scene.DynamicLightReach = value; } }
 	public float DynamicLightHysteresis { get => Scene?.DynamicLightHysteresis ?? 0.8f; set { if (Scene != null) Scene.DynamicLightHysteresis = value; } }
-	public float SkeletonMeshHysteresis { get => Scene?.SkeletonMeshHysteresis ?? 0.9f; set { if (Scene != null) Scene.SkeletonMeshHysteresis = value; } }
 	public float VisibilityRange { get => Scene?.VisibilityRange ?? 2f; set { if (Scene != null) Scene.VisibilityRange = value; } }
 	public int VisibilityProbesPerFrame { get => Scene?.VisibilityProbesPerFrame ?? 8192; set { if (Scene != null) Scene.VisibilityProbesPerFrame = value; } }
 	public int[] UpdateIntervals { get => Scene?.UpdateIntervals ?? new[] { 1, 2, 4, 8 }; set { if (Scene != null) Scene.UpdateIntervals = value; } }
@@ -257,7 +256,7 @@ public partial class RCGIManager : Node
 		public Brick[] Wakes; // level 0: bricks a bounce change here wakes (built lazily, see WakeForBounce)
 		public float CamDist;
 		public int Stamp; // de-duplication in hash queries
-		// Skeleton mesh smoothing (SkeletonMeshHysteresis): until SmoothUntil, this brick's updates are smoothed
+		// Moving-light smoothing (DynamicLightHysteresis): until SmoothUntil, this brick's updates are smoothed
 		// and (level 0) it keeps being re-merged. A static change (door, lamp) makes its next update
 		// instant: StaticChange (marked) -> InstantNow (picked this frame) / ForceInstant (from above).
 		public ulong SmoothUntil;
@@ -1515,10 +1514,9 @@ public partial class RCGIManager : Node
 			}
 			bool skinned = _skinnedByNode.GetValueOrDefault(node);
 			float reach = skinned ? Mathf.Max(SkeletonMeshReach, 0.5f) : ChangeReach(changed);
-			float smooth = skinned ? SkeletonMeshHysteresis : 0f;
 			_markingSkeletonMesh = skinned;
-			MarkChanged(changed, ModeFull, reach, smooth);
-			MarkShadowsChanged(changed, reach, smooth);
+			MarkChanged(changed, ModeFull, reach);
+			MarkShadowsChanged(changed, reach);
 			_markingSkeletonMesh = false;
 		}
 		foreach (Aabb changed in _recolouredByNode.Values)
@@ -2235,7 +2233,7 @@ public partial class RCGIManager : Node
 		if (smooth > 0f)
 			AddSmoothing(b, smooth, _frame + (ulong)SmoothFrames(smooth));
 		else if (!_markingSkeletonMesh)
-			b.StaticChange = true; // instant (a skeleton mesh with SkeletonMeshHysteresis 0 is still a skeleton mesh)
+			b.StaticChange = true; // instant (a skeleton mesh's change isn't static: SkeletonMeshWork)
 	}
 
 	private bool _markingSkeletonMesh; // MarkBrick calls come from a skeleton mesh (DetectGeometryChanges)
