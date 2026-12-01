@@ -1,13 +1,13 @@
 using Godot;
 using System;
 
-/// Debug view of the traced mesh geometry: each mesh instance RCGIScene traces (for skinned meshes, one
+/// Debug view of the traced mesh geometry: each mesh instance RCGI traces (for skinned meshes, one
 /// rigid piece per bone) drawn as a wireframe of its mesh-space bounding box at its current transform,
 /// i.e. exactly where the GI tracer thinks it is. Colour per bone (per surface for rigid meshes).
 /// Drawn on top of everything.
 public partial class RCGIMeshDebug : MeshInstance3D
 {
-	public RCGIScene Scene;
+	public RCGI Scene;
 
 	private readonly ImmediateMesh _mesh = new();
 
@@ -33,7 +33,7 @@ public partial class RCGIMeshDebug : MeshInstance3D
 		_mesh.SurfaceBegin(Mesh.PrimitiveType.Lines);
 		for (int i = 0; i < Scene.Meshes.Count; i++)
 		{
-			RCGIScene.MeshSource m = Scene.Meshes[i];
+			RCGI.MeshSource m = Scene.Meshes[i];
 			if (!m.Alive || !IsInstanceValid(m.Node) || !m.Node.IsVisibleInTree())
 				continue;
 			Transform3D xf = Scene.MeshTransform(i);

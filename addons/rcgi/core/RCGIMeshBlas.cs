@@ -13,14 +13,14 @@ public sealed class RCGIMeshBlas
 	/// AABB padding (m) so float error in the slab test never culls a grazing hit on a flat triangle.
 	private const float Pad = 1e-4f;
 
-	public int NodeBase; // first node in the shared node buffer (moves when RCGIScene compacts the buffers)
+	public int NodeBase; // first node in the shared node buffer (moves when RCGI compacts the buffers)
 	public int TriBase; // first triangle in the shared triangle buffer (likewise)
 	public int NodeCount;
 	public int TriCount;
-	/// Live traced pieces using this BVH (RCGIScene); at 0 its space can be reclaimed.
+	/// Live traced pieces using this BVH (RCGI); at 0 its space can be reclaimed.
 	public int Users;
 	public Vector3 Lo, Hi; // mesh-space bounds
-	public float Area; // mesh-space surface area (glowing meshes: RCGIScene.PackEmitters)
+	public float Area; // mesh-space surface area (glowing meshes: RCGI.PackEmitters)
 	/// Hash of the triangles (disk cache key; null without the cache): identifies the shape in cache keys.
 	public string Key;
 	/// Glowing meshes: compact boxes covering the triangles (EmitterParts), computed on first use.
@@ -342,7 +342,7 @@ public sealed class RCGIMeshBlas
 		BinaryPrimitives.WriteSingleLittleEndian(s.Slice(12), 0f);
 	}
 
-	/// Glowing meshes as area lights (RCGIScene.PackEmitters): boxes that hug the triangles. A box is split
+	/// Glowing meshes as area lights (RCGI.PackEmitters): boxes that hug the triangles. A box is split
 	/// at the median along its longest side while it is elongated (longest > 2x the middle side) or mostly
 	/// empty (its triangles' area under 40% of half its surface), up to 16 parts: a long or bent glowing
 	/// mesh then lights from where it is instead of from one box around all of it. `tris` = the shared

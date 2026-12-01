@@ -6,10 +6,10 @@ public static class RCGISN
 {
 	// ---------------------------------------------------------------- groups
 
-	/// Group that makes a subtree tracked outside RCGIScene.LevelPath (e.g. a spawned character).
+	/// Group that makes a subtree tracked outside RCGI.LevelPath (e.g. a spawned character).
 	public static StringName rcgi = "rcgi";
 	/// Group (or bool metadata of the same name) that marks a light as moving: flashlights, lamps carried
-	/// or swinging. See RCGIScene.DynamicLightReach / DynamicLightHysteresis.
+	/// or swinging. See RCGI.DynamicLightReach / DynamicLightHysteresis.
 	public static StringName rcgi_dynamic = "rcgi_dynamic";
 	/// Group that keeps a subtree out of the GI (not traced, materials untouched): HUD props, view models.
 	public static StringName rcgi_ignore = "rcgi_ignore";
@@ -24,17 +24,13 @@ public static class RCGISN
 
 	public static StringName rcgi_terrain_cell = "rcgi_terrain_cell";
 	public static StringName rcgi_two_sided = "rcgi_two_sided";
-	/// Marks RCGIScene's editor preview copies; engine-side, survives C# reloads.
+	/// Marks RCGI's editor preview copies; engine-side, survives C# reloads.
 	public static StringName rcgi_preview_copy = "rcgi_preview_copy";
 	// On the main loop (survive C# reloads in the editor):
 	public static StringName rcgi_editor_preview = "rcgi_editor_preview";
 	public static StringName rcgi_show_volumes = "rcgi_show_volumes";
 	public static StringName rcgi_low_processor = "rcgi_low_processor";
 	public static StringName shadow_tuner_lamps = "shadow_tuner_lamps";
-
-	// ---------------------------------------------------------------- node names
-
-	public static StringName RCGIVolumes = "RCGIVolumes";
 
 	// ---------------------------------------------------------------- level material (rcgi_surface)
 

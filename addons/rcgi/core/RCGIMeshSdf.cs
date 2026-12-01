@@ -3,7 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
-/// Distance queries against the mesh pieces present at load (probe placement: RCGIScene.SceneDistance /
+/// Distance queries against the mesh pieces present at load (probe placement: RCGI.SceneDistance /
 /// DistanceBelow), on their bottom-level BVHs (RCGIMeshBlas). A frozen snapshot: arrays are never changed
 /// after construction, so worker threads (streaming layouts) can query it while the scene goes on.
 ///

@@ -57,7 +57,7 @@ public partial class RCGIVolume : Node3D
 		}
 	}
 
-	/// With RCGIScene.LoadDistance (large worlds): keep this volume loaded wherever the camera is, e.g.
+	/// With RCGI.LoadDistance (large worlds): keep this volume loaded wherever the camera is, e.g.
 	/// a coarse volume over the whole map that the finer room volumes fall back to.
 	[Export] public bool AlwaysLoaded;
 
@@ -108,7 +108,7 @@ public partial class RCGIVolume : Node3D
 	}
 
 	/// Drawn in the editor right now: volumes shown, or this one selected.
-	/// Made by RCGIScene's Large World settings at start (not saved, not drawn in the editor).
+	/// Made by RCGI's Large World settings at start (not saved, not drawn in the editor).
 	public bool Generated;
 
 	public bool EditorDrawn()

@@ -6,7 +6,7 @@ Real-time global illumination for Redot / Godot 4 (C#, Forward+ or Mobile render
 
 | Folder    | Contents |
 |-----------|----------|
-| `core/`   | `RCGIScene` (collects geometry, lights and materials; holds the runtime settings), BVH and triangle tracing (`RCGIBoxBvh`, `RCGIMeshBlas`, `rcgi_geometry.comp`), the GI material shader (`rcgi_surface.*`), `RCGIMeshDebug`, `RCGIEditorDocs` (inspector tooltips), `RCGIPaths` |
+| `core/`   | `RCGI` (the one node: collects geometry, lights and materials, holds the settings, manages Godot's shadows - `RCGI.Shadows.cs`; its RCGIVolumes are its children), BVH and triangle tracing (`RCGIBoxBvh`, `RCGIMeshBlas`, `rcgi_geometry.comp`), the GI material shader (`rcgi_surface.*`), `RCGIMeshDebug`, `RCGIEditorDocs` (inspector tooltips), `RCGIPaths` |
 | `rc/`     | Radiance Cascades: `RCGIManager`, `RCGIVolume`, compute shaders, `rc_sample.gdshaderinc` |
 | `editor/` | Editor plugin: `RCGIVolume` outline gizmo with resize handles |
 
@@ -14,16 +14,17 @@ Real-time global illumination for Redot / Godot 4 (C#, Forward+ or Mobile render
 
 1. Copy `addons/rcgi` into the project, build the C# solution, and enable **Radiance Cascades GI** in
    Project Settings > Plugins (for the volume gizmos).
-2. Add a **RCGIScene** node (Add Node > RCGIScene) next to your level. That's all that's required:
-   - the level is RCGIScene's parent (everything next to and below it), the sun is the first
+2. Add a **RCGI** node (Add Node > RCGI) next to your level. That's all that's required:
+   - the level is RCGI's parent (everything next to and below it), the sun is the first
      DirectionalLight3D, the sky comes from the first WorldEnvironment (override them under *Scene*);
    - with no RCGIVolume in the scene, one volume covers the whole level automatically;
    - Radiance Cascades starts by itself (no manager node, no node order to keep).
 3. Pick a **Quality** (Low / Medium / High / Ultra). Everything else is under *Advanced*; the inspector
-   tooltips explain each setting.
-4. Optional, for denser probes where it matters: press **Generate GI volumes** on RCGIScene. It creates one
-   RCGIVolume per room (each child of the level with geometry) under a `RCGIVolumes` node, sized to the room
-   and spaced for the Quality's probe budget, with smaller rooms (corridors) winning at doorways. Edit or
+   tooltips explain each setting. *Shadows* tunes Godot's own shadows (atlas, filtering, per-lamp
+   overrides, how many lamps cast them); the GI doesn't use them.
+4. Optional, for denser probes where it matters: press **Generate GI volumes** on RCGI. It creates one
+   RCGIVolume per room (each child of the level with geometry) as children of the RCGI node, sized to the
+   room and spaced for the Quality's probe budget, with smaller rooms (corridors) winning at doorways. Edit or
    add volumes freely; Ctrl+Z undoes the generation.
 
 Editing volumes in the 3D view (plugin enabled):
@@ -37,11 +38,11 @@ Editing volumes in the 3D view (plugin enabled):
 GI in the editor: the **RCGI preview** toggle in the 3D toolbar runs the GI in the editor viewport, live -
 move lights, boxes or doors and the light follows; changing volumes or probe-layout settings rebuilds it
 after you stop editing (~0.5 s). Nothing is written into the scene (the GI materials are set on the
-renderer only). While it's on, the editor redraws continuously. It runs in a hidden copy of RCGIScene
+renderer only). While it's on, the editor redraws continuously. It runs in a hidden copy of RCGI
 that is stopped before every C# rebuild.
 
 Building the level:
-- Meshes need `StandardMaterial3D` / `ORMMaterial3D`; RCGIScene swaps them for the GI material at start.
+- Meshes need `StandardMaterial3D` / `ORMMaterial3D`; RCGI swaps them for the GI material at start.
   `BoxMesh` instances are traced as exact boxes (cheapest), any other mesh as triangles.
 - Groups: `rcgi` traces a subtree outside the level, `rcgi_ignore` leaves one out (view models, HUD props),
   `rcgi_dynamic` on a light marks it as moving (flashlights).
@@ -59,7 +60,7 @@ Building the level:
 - Characters (skinned meshes) receive GI; `CharactersAffectGi` decides whether they also block and
   bounce it (off = no flicker around them, capsule contact shadows instead).
 
-Choosing the setup (RCGIScene's **Volumes** group; the inspector only shows what applies):
+Choosing the setup (RCGI's **Volumes** group; the inspector only shows what applies):
 - **Volume Setup = Room Volumes** (default): placed RCGIVolume nodes (**Generate GI volumes** makes one
   per room), or one automatic volume over the whole level when none are placed. Indoor levels.
 - **Volume Setup = Camera Volume**: one volume follows the camera (size, spacing, step); placed
@@ -82,15 +83,15 @@ probe spacing and a low priority; placed room volumes still win where they exist
 
 Very large worlds (kilometres): float precision drops far from the origin. Move the whole world back
 toward the origin now and then (every node, volumes and camera included) and call
-`RCGIScene.ShiftOrigin(offset)` with the same offset: the GI keeps showing its lighting on the moved
+`RCGI.ShiftOrigin(offset)` with the same offset: the GI keeps showing its lighting on the moved
 world and rebuilds at the new coordinates in the background.
 
 Load-time results (mesh BVHs, probe placement) are cached in `user://rcgi_cache` (**Use Disk Cache** on
-RCGIScene): an unchanged level starts much faster, and streaming rebuilds reuse placements of volumes
+RCGI): an unchanged level starts much faster, and streaming rebuilds reuse placements of volumes
 seen before. Entries are keyed by everything they depend on, so edits simply miss; delete the folder to
 clear it.
 
-Scripts reach the Radiance Cascades manager (stats, debug toggles) through `RCGIScene.Rc`; with Load
+Scripts reach the Radiance Cascades manager (stats, debug toggles) through `RCGI.Rc`; with Load
 Distance set it is replaced when the loaded volumes change, so read it each time rather than keeping it. Scenes made
 before this version, with an `RCGIManager` node, keep working.
 

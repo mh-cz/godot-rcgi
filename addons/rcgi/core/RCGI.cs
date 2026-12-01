@@ -4,7 +4,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Linq;
 
-/// The GI node: add one next to the level (Add Node > RCGIScene). It collects the traced scene and starts
+/// The GI node: add one next to the level (Add Node > RCGI). It collects the traced scene and starts
 /// Radiance Cascades (RCGIManager) itself; its settings drive both.
 ///
 /// Tracks every MeshInstance3D under LevelPath, or under a node in the "rcgi" group, with StandardMaterial3D
@@ -17,8 +17,8 @@ using System.Linq;
 /// so moving boxes and meshes work. It also collects every OmniLight3D/SpotLight3D in the scene.
 /// RCGIManager switches the materials to its GI (Mode) once its probe layout is ready.
 [Tool]
-[GlobalClass] // Add Node > RCGIScene
-public partial class RCGIScene : Node
+[GlobalClass] // Add Node > RCGI
+public partial class RCGI : Node
 {
 #if TOOLS
 	/// Inspector tooltips from the /// comments above each setting (see RCGIEditorDocs).
@@ -111,6 +111,11 @@ public partial class RCGIScene : Node
 	public enum VolumeSetupMode { RoomVolumes, CameraVolume }
 	public enum ProbesInGeometryMode { Push, TurnOff }
 	public enum ShowBricksMode { Off, Level0, AllLevels }
+	// Shadows: own copies of the engine enums without their "Max" entry, which the inspector would offer
+	// as a choice and the engine then rejects. Same values, so they cast straight across.
+	public enum ShadowFilterQuality { Hard, SoftVeryLow, SoftLow, SoftMedium, SoftHigh, SoftUltra }
+	public enum ShadowAtlasSlots { Disabled, One, Four, Sixteen, SixtyFour, Slots256, Slots1024 }
+	public enum OmniShadowProjection { Keep, DualParaboloid, Cube }
 
 	[ExportGroup("Volumes")]
 	/// Where the GI's probes are (each choice shows its own options below; Load Distance and Level Volume
@@ -134,7 +139,7 @@ public partial class RCGIScene : Node
 	private VolumeSetupMode _volumeSetup = VolumeSetupMode.RoomVolumes;
 	/// Editor: one RCGIVolume per room - each child of the level node that has geometry (descending through
 	/// single-child wrappers) gets a volume fitted to its meshes, probe spacing from Quality, smaller rooms
-	/// (corridors, ducts) taking priority where they overlap. They go under a "RCGIVolumes" node, replacing
+	/// (corridors, ducts) taking priority where they overlap. They become children of this node, replacing
 	/// the previous ones; adjust them freely afterwards. Without any RCGIVolume the whole level is covered
 	/// by one automatic volume when the game starts.
 	[ExportToolButton("Generate GI volumes")]
@@ -188,6 +193,61 @@ public partial class RCGIScene : Node
 	[Export] public NodePath WorldEnvironmentPath = "";
 	/// Omni/spot lights feed GI unless their light_bake_mode is Disabled.
 	[Export] public bool IncludeLocalLights = true;
+
+	[ExportGroup("Shadows")]
+	/// Godot's own (direct-light) shadows, which the GI doesn't use (it traces its own): shadow atlas size
+	/// and layout, filter quality, per-lamp blur / bias / opacity overrides, and a limit on how many lamps
+	/// cast shadows at once (the nearest keep them). Live: edit while the game runs (Remote scene tree) to
+	/// compare. Also in the editor (its 3D viewports). Lamps whose shadows are off in the scene never get
+	/// any; lamp overrides are undone before the scene is saved, so it keeps its own values (a lamp
+	/// property edited while overridden becomes that lamp's own value).
+	/// Off = everything goes back to the scene's / project's settings.
+	[Export] public bool OverrideShadows = true;
+	[ExportSubgroup("Omni / spot shadow atlas")]
+	/// Size (px) of the texture all omni and spot shadows share (project default 4096). Bigger = sharper
+	/// lamp shadows, more VRAM (8192 = 256 MB at 32 bits, half that at 16).
+	[Export(PropertyHint.Enum, "1024:1024,2048:2048,4096:4096,8192:8192,16384:16384")] public int ShadowAtlasSize = 8192;
+	/// 16-bit depth for the atlas: half the memory and bandwidth, slightly more shadow acne.
+	[Export] public bool ShadowAtlas16Bits = true;
+	/// The atlas is split into 4 quadrants, each into this many equal slots. Lamps covering the most
+	/// screen take the biggest free slot, so few slots in quadrant 0 means big, sharp shadows for the
+	/// nearest lamps; the many-slot quadrants hold the far ones. Godot's default is 2 / 4 / 16 / 64.
+	[Export] public ShadowAtlasSlots ShadowAtlasQuadrant0 = ShadowAtlasSlots.One;
+	[Export] public ShadowAtlasSlots ShadowAtlasQuadrant1 = ShadowAtlasSlots.Four;
+	[Export] public ShadowAtlasSlots ShadowAtlasQuadrant2 = ShadowAtlasSlots.Sixteen;
+	[Export] public ShadowAtlasSlots ShadowAtlasQuadrant3 = ShadowAtlasSlots.SixtyFour;
+	/// Edge filtering of omni / spot shadows. Hard = pixelated edges; higher soft levels hide the atlas
+	/// resolution and take more samples (GPU cost).
+	[Export] public ShadowFilterQuality LampShadowFilter = ShadowFilterQuality.SoftMedium;
+	[ExportSubgroup("Sun shadows")]
+	/// Size (px) of the sun's shadow map (project default 4096).
+	[Export(PropertyHint.Enum, "1024:1024,2048:2048,4096:4096,8192:8192,16384:16384")] public int SunShadowSize = 4096;
+	/// Edge filtering of the sun's shadows.
+	[Export] public ShadowFilterQuality SunShadowFilter = ShadowFilterQuality.SoftMedium;
+	[ExportSubgroup("Lamps")]
+	/// The omni / spot lights to manage: everything below this node. Empty = every light in the scene.
+	[Export] public NodePath ShadowLampsPath = "../Lights";
+	/// Master switch for lamp shadows (quick A/B). The sun is not affected.
+	[Export] public bool LampShadows = true;
+	/// At most this many lamps cast shadows at once: the ones nearest the camera (distance to the edge of
+	/// their range, so lamps whose light reaches the camera come first). Fewer shadowed lamps = bigger
+	/// atlas slots each. 0 = no limit.
+	[Export(PropertyHint.Range, "0,64")] public int MaxShadowedLamps = 0;
+	/// Seconds between re-picking the nearest lamps (and picking up lamps added at runtime).
+	[Export(PropertyHint.Range, "0.05,2,0.05")] public float ShadowUpdateInterval = 0.25f;
+	/// Softens lamp shadow edges (Godot's shadow_blur; 1 = default). -1 = keep each lamp's own value.
+	[Export(PropertyHint.Range, "-1,8,0.1")] public float ShadowBlur = -1f;
+	/// Depth bias: higher removes shadow acne (striped self-shadowing) but detaches shadows from contact
+	/// points (peter-panning). -1 = keep each lamp's own value.
+	[Export(PropertyHint.Range, "-1,2,0.005")] public float ShadowBias = -1f;
+	/// Bias along the surface normal: higher removes acne on slopes, too high leaves gaps near edges.
+	/// -1 = keep each lamp's own value.
+	[Export(PropertyHint.Range, "-1,10,0.05")] public float ShadowNormalBias = -1f;
+	/// How dark lamp shadows are (1 = fully dark). -1 = keep each lamp's own value.
+	[Export(PropertyHint.Range, "-1,1,0.01")] public float ShadowOpacity = -1f;
+	/// Omni shadow projection. Cube is sharper and handles all directions evenly; dual paraboloid is
+	/// cheaper but distorts and can show a seam. Keep = each lamp's own setting.
+	[Export] public OmniShadowProjection OmniShadowMode = OmniShadowProjection.Keep;
 
 	[ExportGroup("Advanced")]
 	// Everything here can change while the game runs, except "Probe layout" (read when the scene starts).
@@ -1087,27 +1147,18 @@ public partial class RCGIScene : Node
 		if (bySize == null)
 			return;
 
-		Node parent = GetParent() ?? sceneRoot;
-		Node container = parent.GetNodeOrNull("RCGIVolumes");
+		// The volumes are this node's children: the previous ones (saved with the scene - not the ones
+		// Camera / Level Volume generate at runtime, which have no owner) are replaced.
 		EditorUndoRedoManager ur = EditorInterface.Singleton.GetEditorUndoRedo();
 		ur.CreateAction("Generate GI volumes");
-		if (container == null)
+		foreach (Node old in GetChildren())
 		{
-			container = new Node { Name = "RCGIVolumes" };
-			ur.AddDoMethod(parent, Node.MethodName.AddChild, container, true);
-			ur.AddDoProperty(container, Node.PropertyName.Owner, sceneRoot);
-			ur.AddDoReference(container);
-			ur.AddUndoMethod(parent, Node.MethodName.RemoveChild, container);
-		}
-		else
-		{
-			foreach (Node old in container.GetChildren())
-			{
-				ur.AddDoMethod(container, Node.MethodName.RemoveChild, old);
-				ur.AddUndoMethod(container, Node.MethodName.AddChild, old, true);
-				ur.AddUndoProperty(old, Node.PropertyName.Owner, sceneRoot);
-				ur.AddUndoReference(old);
-			}
+			if (old is not RCGIVolume || old.Owner != sceneRoot)
+				continue;
+			ur.AddDoMethod(this, Node.MethodName.RemoveChild, old);
+			ur.AddUndoMethod(this, Node.MethodName.AddChild, old, true);
+			ur.AddUndoProperty(old, Node.PropertyName.Owner, sceneRoot);
+			ur.AddUndoReference(old);
 		}
 		for (int i = 0; i < bySize.Count; i++)
 		{
@@ -1121,13 +1172,13 @@ public partial class RCGIScene : Node
 				Priority = i + 1,
 				BlendDistance = VolumeMargin,
 			};
-			ur.AddDoMethod(container, Node.MethodName.AddChild, v, true);
+			ur.AddDoMethod(this, Node.MethodName.AddChild, v, true);
 			ur.AddDoProperty(v, Node.PropertyName.Owner, sceneRoot);
 			ur.AddDoReference(v);
-			ur.AddUndoMethod(container, Node.MethodName.RemoveChild, v);
+			ur.AddUndoMethod(this, Node.MethodName.RemoveChild, v);
 		}
 		ur.CommitAction();
-		GD.Print($"GI: {bySize.Count} volumes under {parent.Name}/RCGIVolumes, probe spacing {spacing:0.##} m " +
+		GD.Print($"GI: {bySize.Count} volumes under {Name}, probe spacing {spacing:0.##} m " +
 			$"(~{total / (spacing * spacing * spacing):0} level-0 probes for AutoProbeBudget {AutoProbeBudget}).");
 #endif
 	}
@@ -1201,7 +1252,7 @@ public partial class RCGIScene : Node
 	/// "rcgi_ignore" subtrees left out); null if there are none.
 	private Aabb? VolumeBounds(Node node)
 	{
-		if (node == this || node.IsInGroup(RCGISN.rcgi_ignore) || node is Skeleton3D || node.Name == RCGISN.RCGIVolumes)
+		if (node == this || node.IsInGroup(RCGISN.rcgi_ignore) || node is Skeleton3D)
 			return null;
 		Aabb? b = null;
 		if (node is MeshInstance3D mi && mi.Mesh != null)
@@ -1447,6 +1498,8 @@ public partial class RCGIScene : Node
 
 	public override void _ExitTree()
 	{
+		if (!_isPreview)
+			ReleaseShadows();
 		if (Engine.IsEditorHint() && !_isPreview)
 		{
 			StopPreview(); // the scene closes, or this node is deleted
@@ -1471,12 +1524,12 @@ public partial class RCGIScene : Node
 
 	private bool _isPreview; // this node is the hidden editor preview copy
 	private Node _previewRoot; // preview: the edited scene's root
-	private RCGIScene _preview; // editor: the running preview copy of this node
+	private RCGI _preview; // editor: the running preview copy of this node
 	private string _previewLayout = "";
 	private ulong _restartAt;
 	private int _reapplyFrame, _syncFrame;
 	private readonly List<(MeshInstance3D Mi, int Surface, ShaderMaterial Sm)> _rsOverrides = [];
-	private static readonly HashSet<RCGIScene> PreviewOwners = [];
+	private static readonly HashSet<RCGI> PreviewOwners = [];
 	/// False in a freshly loaded assembly: set by the first editor frame after a C# reload (see ManagePreview).
 	private static bool _assemblyFresh;
 
@@ -1535,7 +1588,7 @@ public partial class RCGIScene : Node
 		_rsOverrides.Clear();
 	}
 
-	/// Editor, on the RCGIScene in the edited scene: runs, restarts and stops the hidden preview copy.
+	/// Editor, on the RCGI in the edited scene: runs, restarts and stops the hidden preview copy.
 	private void ManagePreview()
 	{
 #if TOOLS
@@ -1547,7 +1600,7 @@ public partial class RCGIScene : Node
 			_assemblyFresh = true;
 			_preview = null;
 			foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
-				if (n is RCGIScene old && old.HasMeta(RCGISN.rcgi_preview_copy) && IsInstanceValid(old))
+				if (n is RCGI old && old.HasMeta(RCGISN.rcgi_preview_copy) && IsInstanceValid(old))
 				{
 					old.GetParent()?.RemoveChild(old);
 					old.QueueFree();
@@ -1588,7 +1641,7 @@ public partial class RCGIScene : Node
 
 	private void StartPreview(Node root)
 	{
-		var p = new RCGIScene { Name = "RCGIEditorPreview", _isPreview = true, _previewRoot = root };
+		var p = new RCGI { Name = "RCGIEditorPreview", _isPreview = true, _previewRoot = root };
 		p.SetMeta(RCGISN.rcgi_preview_copy, true);
 		CopySettings(this, p);
 		// Paths resolved against this node, made absolute for the copy (it sits one level lower).
@@ -1608,7 +1661,7 @@ public partial class RCGIScene : Node
 	{
 		PreviewOwners.Remove(this);
 		_restartAt = 0;
-		RCGIScene p = _preview;
+		RCGI p = _preview;
 		_preview = null;
 		if (p == null || !IsInstanceValid(p))
 			return;
@@ -1626,7 +1679,7 @@ public partial class RCGIScene : Node
 	/// Before a C# assembly reload (RCGIPlugin): stop every preview and free everything immediately.
 	public static void StopAllPreviews()
 	{
-		foreach (RCGIScene owner in new List<RCGIScene>(PreviewOwners))
+		foreach (RCGI owner in new List<RCGI>(PreviewOwners))
 			if (IsInstanceValid(owner))
 				owner.StopPreview(now: true);
 		PreviewOwners.Clear();
@@ -1634,7 +1687,7 @@ public partial class RCGIScene : Node
 
 	/// Copies this node's settings (every saved script property but Quality and the scene paths) to the
 	/// preview, only where they differ (several setters do work).
-	private static void CopySettings(RCGIScene from, RCGIScene to)
+	private static void CopySettings(RCGI from, RCGI to)
 	{
 		foreach (Godot.Collections.Dictionary prop in from.GetPropertyList())
 		{
@@ -1681,12 +1734,14 @@ public partial class RCGIScene : Node
 		}
 	}
 
-	/// Runs before the GI managers (RCGIScene comes first in the tree): registers last frame's arrivals and
+	/// Runs before the GI managers (RCGI comes first in the tree): registers last frame's arrivals and
 	/// drops nodes that were freed without leaving the tree first.
 	public override void _Process(double delta)
 	{
 		if (Engine.IsEditorHint() && HasMeta(RCGISN.rcgi_preview_copy) && !_assemblyFresh)
 			return; // a preview copy from before a C# reload: its owner removes it (ManagePreview)
+		if (!_isPreview)
+			UpdateShadows(delta); // Godot's own shadows (Shadows group), in the game and the editor
 		if (Engine.IsEditorHint() && !_isPreview)
 		{
 			ManagePreview();

@@ -159,7 +159,7 @@ public sealed class RCGITerrain
 			MinY = MaxY = 0f;
 	}
 
-	/// Floating origin (RCGIScene.ShiftOrigin): the terrain moved by offset with the rest of the world.
+	/// Floating origin (RCGI.ShiftOrigin): the terrain moved by offset with the rest of the world.
 	public void Shift(Vector3 offset)
 	{
 		Origin += new Vector2(offset.X, offset.Z);

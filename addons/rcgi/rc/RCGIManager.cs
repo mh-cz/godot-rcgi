@@ -10,7 +10,7 @@ using System.Threading.Tasks;
 using RDUniforms = Godot.Collections.Array<Godot.RDUniform>;
 
 /// World-space 3D Radiance Cascades over any number of RCGIVolume regions. Boxes, lights and level
-/// materials come from the RCGIScene node.
+/// materials come from the RCGI node.
 ///
 /// Each region has its own cascade stack: level l has cell-centred probes with spacing
 /// region.ProbeSpacing * 2^l and (DirectionResolution * 2^l)^2 directions (octahedral), rays over
@@ -33,7 +33,7 @@ using RDUniforms = Godot.Collections.Array<Godot.RDUniform>;
 ///     start is behind a wall from this ray's end (parallax). Both are cached masks, computed at start
 ///     (spread over frames) and recomputed only near boxes that moved.
 /// Region layout is fixed after _Ready; box transforms, lights and emission are live.
-[Tool] // runs in the editor for RCGIScene's editor preview; does nothing until RCGIScene attaches it
+[Tool] // runs in the editor for RCGI's editor preview; does nothing until RCGI attaches it
 public partial class RCGIManager : Node
 {
 	private const int ProbeDataWidth = 1024; // must match RC_PROBE_DATA_WIDTH in rc_sample.gdshaderinc
@@ -43,7 +43,7 @@ public partial class RCGIManager : Node
 	private const int BrickSize = 4;
 	private const float TopRayLength = 10000f; // "infinite" interval end of each region's top level
 
-	// All settings live on RCGIScene (the one node users add; it starts this manager). The probe layout
+	// All settings live on RCGI (the one node users add; it starts this manager). The probe layout
 	// is copied once at start: buffers and shaders are built for it.
 	public int Cascades { get; private set; }
 	public int DirectionResolution { get; private set; }
@@ -55,12 +55,12 @@ public partial class RCGIManager : Node
 	public int VisibilityResolution { get; private set; }
 	public float Clearance { get; private set; }
 	public float MaxRelocation { get; private set; }
-	public RCGIScene.ProbesInGeometryMode ProbesInGeometry { get; private set; }
+	public RCGI.ProbesInGeometryMode ProbesInGeometry { get; private set; }
 	public float FarFromSurface { get; private set; }
 	public float KeepAboveFloor { get; private set; }
 	public float EmissiveClearance { get; private set; }
 
-	// Runtime settings live on RCGIScene (Radiance Cascades group); these forward to it.
+	// Runtime settings live on RCGI (Radiance Cascades group); these forward to it.
 	public bool UseVisibility { get => Scene?.UseVisibility ?? true; set { if (Scene != null) Scene.UseVisibility = value; } }
 	public bool SmoothVisibility { get => Scene?.SmoothVisibility ?? true; set { if (Scene != null) Scene.SmoothVisibility = value; } }
 	public bool UseMergeLinks { get => Scene?.UseMergeLinks ?? true; set { if (Scene != null) Scene.UseMergeLinks = value; } }
@@ -98,14 +98,14 @@ public partial class RCGIManager : Node
 
 	private bool _enabled = true;
 	/// Radiance Cascades on/off at runtime (debug HUD). Off = the materials fall back to the engine's
-	/// ambient light. RCGIScene.GiEnabled is the user-facing switch.
+	/// ambient light. RCGI.GiEnabled is the user-facing switch.
 	public bool Enabled
 	{
 		get => _enabled;
 		set { _enabled = value; ApplyMode(); }
 	}
 
-	/// Streaming (RCGIScene.LoadDistance, RCGIVolume.FollowCamera): the volumes this manager builds and
+	/// Streaming (RCGI.LoadDistance, RCGIVolume.FollowCamera): the volumes this manager builds and
 	/// the box each one covers; null = every volume at its own box.
 	public Dictionary<RCGIVolume, Aabb> Layout;
 	/// The volumes it was built with.
@@ -124,7 +124,7 @@ public partial class RCGIManager : Node
 
 	private bool _frozen;
 
-	/// Origin shift (RCGIScene.ShiftOrigin): stops updating and moves what the materials sample by
+	/// Origin shift (RCGI.ShiftOrigin): stops updating and moves what the materials sample by
 	/// `offset`, so the lighting stays on the moved world until a manager built at the new coordinates
 	/// takes over.
 	public void FreezeShifted(Vector3 offset)
@@ -274,7 +274,7 @@ public partial class RCGIManager : Node
 	private const int ModeBounce = 2; // only bounce changed: cached hit + cached direct + bounce
 	private const int ModeCount = 3;
 
-	private RCGIScene _scene;
+	private RCGI _scene;
 	private readonly List<RegionInfo> _regions = [];
 	private Entry[] _entries = [];
 	private int _tilesPerRow = 1, _rows = 1; // irradiance / visibility atlas layout (active probes only)
@@ -309,7 +309,7 @@ public partial class RCGIManager : Node
 	private float _wakeListDistance = -1f; // BounceWakeDistance the wake lists were built for
 
 	private readonly Texture2Drd _irradianceTexture = new();
-	private readonly Texture2Drd _irradianceBlurTexture = new(); // RCGIScene.Blur: what the materials sample (rc_blur)
+	private readonly Texture2Drd _irradianceBlurTexture = new(); // RCGI.Blur: what the materials sample (rc_blur)
 	private readonly Texture2Drd _visibilityTexture = new();
 	private ImageTexture _probeDataTexture;
 	private float[] _regionTable = []; // vec4 array uniform, sent as a PackedFloat32Array (a PackedColorArray gets colour-converted)
@@ -353,11 +353,11 @@ public partial class RCGIManager : Node
 	private bool _gpuReady;
 
 	/// Also used before _Ready (the HUD may read the forwarded settings first).
-	private RCGIScene Scene => _scene;
+	private RCGI Scene => _scene;
 	private bool _started;
 
-	/// Called by RCGIScene once it has collected the scene (before or after this node's _Ready).
-	public void Attach(RCGIScene scene)
+	/// Called by RCGI once it has collected the scene (before or after this node's _Ready).
+	public void Attach(RCGI scene)
 	{
 		_scene = scene;
 		if (IsInsideTree() && IsNodeReady())
@@ -454,7 +454,7 @@ public partial class RCGIManager : Node
 	private void FinishStart()
 	{
 		_probeDataTexture = ImageTexture.CreateFromImage(Image.CreateFromData(
-			ProbeDataWidth, _probeData.Length / 4 / ProbeDataWidth, false, Image.Format.Rgbaf, RCGIScene.ToBytes(_probeData)));
+			ProbeDataWidth, _probeData.Length / 4 / ProbeDataWidth, false, Image.Format.Rgbaf, RCGI.ToBytes(_probeData)));
 		float[] regionTexels = PackRegionTexture();
 		_regionTable = new float[MaxRegions * 16];
 		Array.Copy(regionTexels, _regionTable, Math.Min(regionTexels.Length, _regionTable.Length));
@@ -482,9 +482,9 @@ public partial class RCGIManager : Node
 		});
 		if (nodes.Count == 0 && Layout == null)
 		{
-			// No RCGIVolume: one around the level, probe spacing from RCGIScene.AutoProbeBudget.
+			// No RCGIVolume: one around the level, probe spacing from RCGI.AutoProbeBudget.
 			Aabb bounds = _scene.StaticBounds().Grow(0.25f);
-			float spacing = RCGIScene.SpacingForBudget(bounds.Size.X * bounds.Size.Y * bounds.Size.Z, _scene.AutoProbeBudget);
+			float spacing = RCGI.SpacingForBudget(bounds.Size.X * bounds.Size.Y * bounds.Size.Z, _scene.AutoProbeBudget);
 			var auto = new RCGIVolume { Name = "AutoVolume", Size = bounds.Size, ProbeSpacing = spacing };
 			AddChild(auto);
 			auto.GlobalPosition = bounds.GetCenter();
@@ -627,7 +627,7 @@ public partial class RCGIManager : Node
 	private readonly struct PlacementParams
 	{
 		public readonly float Spacing, Clearance, FarLimit, QueryRange, Step, EmClear, KeepAboveFloor;
-		public readonly bool Push; // RCGIScene.ProbesInGeometry
+		public readonly bool Push; // RCGI.ProbesInGeometry
 		public readonly Aabb[] Zones; // character zones: probes in them stay on (UpdateCharacterZones)
 
 		public PlacementParams(RCGIManager m, Entry e0)
@@ -640,7 +640,7 @@ public partial class RCGIManager : Node
 			Step = Spacing * m.MaxRelocation / 2f;
 			EmClear = Mathf.Min(m.EmissiveClearance * Spacing, 1f);
 			KeepAboveFloor = m.KeepAboveFloor;
-			Push = m.ProbesInGeometry == RCGIScene.ProbesInGeometryMode.Push;
+			Push = m.ProbesInGeometry == RCGI.ProbesInGeometryMode.Push;
 			Zones = m._characterZoneSnapshot;
 		}
 
@@ -1188,9 +1188,9 @@ public partial class RCGIManager : Node
 		if (_scene == null || !Active)
 			return;
 		if (_enabled && _layoutOk)
-			_scene.Mode = RCGIScene.ModeRc;
-		else if (_scene.Mode == RCGIScene.ModeRc)
-			_scene.Mode = RCGIScene.ModeOff;
+			_scene.Mode = RCGI.ModeRc;
+		else if (_scene.Mode == RCGI.ModeRc)
+			_scene.Mode = RCGI.ModeOff;
 	}
 
 	/// 4 texels per region for the materials: [min, blend], [max, 0], [level-0 origin, spacing],
@@ -1203,10 +1203,10 @@ public partial class RCGIManager : Node
 			RegionInfo region = _regions[r];
 			Entry e0 = _entries[region.FirstEntry];
 			int o = r * 16;
-			RCGIScene.PutVec4(f, o + 0, region.Min, region.Blend);
-			RCGIScene.PutVec4(f, o + 4, region.Max, 0);
-			RCGIScene.PutVec4(f, o + 8, e0.Origin, e0.Spacing);
-			RCGIScene.PutVec4(f, o + 12, new Vector3(e0.Counts.X, e0.Counts.Y, e0.Counts.Z), e0.PdOffset);
+			RCGI.PutVec4(f, o + 0, region.Min, region.Blend);
+			RCGI.PutVec4(f, o + 4, region.Max, 0);
+			RCGI.PutVec4(f, o + 8, e0.Origin, e0.Spacing);
+			RCGI.PutVec4(f, o + 12, new Vector3(e0.Counts.X, e0.Counts.Y, e0.Counts.Z), e0.PdOffset);
 		}
 		return f;
 	}
@@ -1217,8 +1217,8 @@ public partial class RCGIManager : Node
 		var f = new float[Math.Max(_regions.Count, 1) * 8];
 		for (int r = 0; r < _regions.Count; r++)
 		{
-			RCGIScene.PutVec4(f, r * 8 + 0, _regions[r].Min, _regions[r].Blend);
-			RCGIScene.PutVec4(f, r * 8 + 4, _regions[r].Max, _regions[r].FirstEntry);
+			RCGI.PutVec4(f, r * 8 + 0, _regions[r].Min, _regions[r].Blend);
+			RCGI.PutVec4(f, r * 8 + 4, _regions[r].Max, _regions[r].FirstEntry);
 		}
 		return f;
 	}
@@ -1243,7 +1243,7 @@ public partial class RCGIManager : Node
 	}
 
 	/// Applies Energy / biases / the visibility toggle to the materials now. Optional: _Process applies
-	/// them whenever they change (RCGIScene inspector, HUD, code).
+	/// them whenever they change (RCGI inspector, HUD, code).
 	public void ApplyTuning()
 	{
 		UpdateMaterialParams();
@@ -1389,8 +1389,8 @@ public partial class RCGIManager : Node
 		_slidingByNode.Clear();
 		_slidingNow.Clear();
 		_skinnedByNode.Clear();
-		IReadOnlyList<RCGIScene.BoxSource> boxes = _scene.Boxes;
-		IReadOnlyList<RCGIScene.MeshSource> meshes = _scene.Meshes;
+		IReadOnlyList<RCGI.BoxSource> boxes = _scene.Boxes;
+		IReadOnlyList<RCGI.MeshSource> meshes = _scene.Meshes;
 		bool first = _prevBoxTransform == null;
 		long clock = _scene.GeometryClock;
 		// Per-primitive state, boxes at even and mesh pieces at odd indices (both grow without limit).
@@ -1556,7 +1556,7 @@ public partial class RCGIManager : Node
 	private List<(Aabb Box, bool Geometry)> _replaceChanged;
 	private List<RePlaceJob> _replaceJobs;
 
-	/// Probe placement around static geometry that moved (at most every RCGIScene.ProbeUpdateInterval while it moves),
+	/// Probe placement around static geometry that moved (at most every RCGI.ProbeUpdateInterval while it moves),
 	/// computed on a worker from the current geometry; ApplyRePlace takes the result a frame or two later.
 	private void StartRePlace(List<(Aabb Box, bool Geometry)> changed)
 	{
@@ -1712,7 +1712,7 @@ public partial class RCGIManager : Node
 	/// Probe data changed (RePlace): to the GPU buffer and the materials' texture.
 	private void UploadProbeData()
 	{
-		byte[] bytes = RCGIScene.ToBytes(_probeData);
+		byte[] bytes = RCGI.ToBytes(_probeData);
 		Rid buffer = _probeDataBuffer;
 		RenderingServer.CallOnRenderThread(Callable.From(() =>
 		{
@@ -1745,7 +1745,7 @@ public partial class RCGIManager : Node
 		_placementDirty.Add((area, geometry));
 	}
 
-	// Character zones (RCGIScene.CharacterProbeMargin): probes stay on in a box around each character,
+	// Character zones (RCGI.CharacterProbeMargin): probes stay on in a box around each character,
 	// wherever it is. The box is grown by twice the margin and only moves (re-placing probes around the
 	// old and new box) once the character comes within the margin of its edge.
 	private readonly Dictionary<Node, Aabb> _characterNow = []; // this frame's character bounds (per skeleton)
@@ -1767,7 +1767,7 @@ public partial class RCGIManager : Node
 		_characterMeshes.Clear();
 		if (margin > 0f)
 		{
-			IReadOnlyList<RCGIScene.MeshSource> meshes = _scene.Meshes;
+			IReadOnlyList<RCGI.MeshSource> meshes = _scene.Meshes;
 			// Which mesh slots are characters: rescanned when the list changes and once a second (respawns
 			// reuse slots), not every frame - a level can have thousands of static meshes.
 			if (meshes.Count != _characterScanCount || _frame % 60 == 0)
@@ -1782,7 +1782,7 @@ public partial class RCGIManager : Node
 			{
 				if (i >= meshes.Count)
 					continue;
-				RCGIScene.MeshSource ms = meshes[i];
+				RCGI.MeshSource ms = meshes[i];
 				if (ms.Skeleton == null || !ms.Alive || !IsInstanceValid(ms.Node) || !IsInstanceValid(ms.Skeleton)
 					|| !_characterMeshes.Add(ms.Node) || !ms.Node.IsVisibleInTree())
 					continue;
@@ -1816,7 +1816,7 @@ public partial class RCGIManager : Node
 		if (changed || _goneCharacters.Count > 0)
 			_characterZoneSnapshot = [.. _characterZones.Values];
 	}
-	private ulong _lastRePlaceMs; // when the last RePlace started (RCGIScene.ProbeUpdateInterval counts from here)
+	private ulong _lastRePlaceMs; // when the last RePlace started (RCGI.ProbeUpdateInterval counts from here)
 	private static bool Glows(Color emission) => emission.R + emission.G + emission.B > 0f;
 
 	/// A glowing object moved / changed / came / went: the emitter light the irradiance pass caches per
@@ -1956,7 +1956,7 @@ public partial class RCGIManager : Node
 			MarkSwept(changed, -_scene.SunDirection, Mathf.Min(_levelExtent, maxReach), ModeRelight, maxReach, smooth);
 		if (_prevLightSig == null)
 			return;
-		for (int o = 0; o + RCGIScene.LightFloats <= _prevLightSig.Length; o += RCGIScene.LightFloats)
+		for (int o = 0; o + RCGI.LightFloats <= _prevLightSig.Length; o += RCGI.LightFloats)
 		{
 			if (_prevLightSig[o + 15] < 0.5f)
 				continue; // not contributing
@@ -2077,9 +2077,9 @@ public partial class RCGIManager : Node
 		{
 			for (int i = 0; i < lights.Count; i++)
 			{
-				int o = i * RCGIScene.LightFloats;
+				int o = i * RCGI.LightFloats;
 				bool moved = false, switched = false;
-				for (int k = 0; k < RCGIScene.LightFloats; k++)
+				for (int k = 0; k < RCGI.LightFloats; k++)
 				{
 					if (Mathf.IsEqualApprox(sig[o + k], _prevLightSig[o + k]))
 						continue;
@@ -2183,7 +2183,7 @@ public partial class RCGIManager : Node
 			|| (light.HasMeta(RCGISN.rcgi_dynamic) && light.GetMeta(RCGISN.rcgi_dynamic).AsBool()));
 	}
 
-	/// The space a packed light (RCGIScene.WriteLight layout at f[o]) can light: its range cube, or for a
+	/// The space a packed light (RCGI.WriteLight layout at f[o]) can light: its range cube, or for a
 	/// spot light the bounding box of its cone (apex, the cap's rim, and the range sphere wherever a
 	/// world axis points into the cone).
 	private static Aabb LightRegion(float[] f, int o)
@@ -2842,26 +2842,26 @@ public partial class RCGIManager : Node
 		_visPipeline = _rd.ComputePipelineCreate(_visShader);
 
 		_paramsBuffer = _rd.UniformBufferCreate(ParamsFloats * 4);
-		byte[] cascadeBytes = RCGIScene.ToBytes(PackEntries());
+		byte[] cascadeBytes = RCGI.ToBytes(PackEntries());
 		_cascadeBuffer = _rd.StorageBufferCreate((uint)cascadeBytes.Length, cascadeBytes);
-		byte[] regionBytes = RCGIScene.ToBytes(PackRegionBuffer());
+		byte[] regionBytes = RCGI.ToBytes(PackRegionBuffer());
 		_regionBuffer = _rd.StorageBufferCreate((uint)regionBytes.Length, regionBytes);
-		byte[] probeBytes = RCGIScene.ToBytes(_probeData);
+		byte[] probeBytes = RCGI.ToBytes(_probeData);
 		_probeDataBuffer = _rd.StorageBufferCreate((uint)probeBytes.Length, probeBytes);
 		// Scene geometry and lights: sized by their data, grown by Dispatch when it outgrows them (Grow).
 		// The first upload is complete: the scene's versions start ahead of ours.
 		_geoCaps = new uint[GeoBuffers];
-		Grow(ref _boxBuffer, ref _geoCaps[0], RCGIScene.BoxStride * 64);
+		Grow(ref _boxBuffer, ref _geoCaps[0], RCGI.BoxStride * 64);
 		Grow(ref _bvhBuffer, ref _geoCaps[1], RCGIBoxBvh.NodeStride * 128);
 		Grow(ref _bvhPrimBuffer, ref _geoCaps[2], 4 * 128);
-		Grow(ref _instanceBuffer, ref _geoCaps[3], RCGIScene.InstanceStride * 64);
+		Grow(ref _instanceBuffer, ref _geoCaps[3], RCGI.InstanceStride * 64);
 		Grow(ref _blasBuffer, ref _geoCaps[4], RCGIBoxBvh.NodeStride * 1024);
 		Grow(ref _triBuffer, ref _geoCaps[5], RCGIMeshBlas.TriangleStride * 1024);
-		Grow(ref _lightBuffer, ref _geoCaps[6], RCGIScene.LightFloats * 4 * 16);
+		Grow(ref _lightBuffer, ref _geoCaps[6], RCGI.LightFloats * 4 * 16);
 		Grow(ref _hitPageBuffer, ref _geoCaps[7], 1024);
 		Grow(ref _terrainBuffer, ref _geoCaps[8], RCGITerrain.InfoStride * 4);
 		Grow(ref _terrainHeightBuffer, ref _geoCaps[9], 1024);
-		Grow(ref _emitterBuffer, ref _geoCaps[10], RCGIScene.EmitterStride * 16);
+		Grow(ref _emitterBuffer, ref _geoCaps[10], RCGI.EmitterStride * 16);
 		Grow(ref _tbvhBuffer, ref _geoCaps[11], RCGIBoxBvh.NodeStride * 16);
 		Grow(ref _tbvhPrimBuffer, ref _geoCaps[12], 4 * 16);
 		// Ray storage is a growable pool: bricks that appear later (probes coming on where none were at load,
@@ -2973,8 +2973,8 @@ public partial class RCGIManager : Node
 		{
 			Entry e = _entries[i];
 			int o = i * 16;
-			RCGIScene.PutVec4(f, o + 0, e.Origin, e.Spacing);
-			RCGIScene.PutVec4(f, o + 4, new Vector3(e.Counts.X, e.Counts.Y, e.Counts.Z), e.DirRes);
+			RCGI.PutVec4(f, o + 0, e.Origin, e.Spacing);
+			RCGI.PutVec4(f, o + 4, new Vector3(e.Counts.X, e.Counts.Y, e.Counts.Z), e.DirRes);
 			f[o + 8] = e.TStart;
 			f[o + 9] = e.TEnd;
 			f[o + 10] = ExactInt(e.BrickOffset); // first brick in the brick ray table
@@ -3474,7 +3474,7 @@ public partial class RCGIManager : Node
 			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts, blurOffsets, blurCounts, blurOn)));
 	}
 
-	// ---------------------------------------------------------------- debug view (RCGIScene.ShowBricks)
+	// ---------------------------------------------------------------- debug view (RCGI.ShowBricks)
 
 	private MultiMeshInstance3D _brickDebug;
 	private float[] _brickDebugBuffer = [];
@@ -3484,8 +3484,8 @@ public partial class RCGIManager : Node
 	/// included); coarser levels' probes are bigger cubes.
 	private void UpdateBrickDebug()
 	{
-		RCGIScene.ShowBricksMode mode = Active ? _scene.ShowBricks : RCGIScene.ShowBricksMode.Off;
-		if (mode == RCGIScene.ShowBricksMode.Off)
+		RCGI.ShowBricksMode mode = Active ? _scene.ShowBricks : RCGI.ShowBricksMode.Off;
+		if (mode == RCGI.ShowBricksMode.Off)
 		{
 			if (_brickDebug != null)
 				_brickDebug.Visible = false;
@@ -3521,7 +3521,7 @@ public partial class RCGIManager : Node
 			return;
 		int count = 0;
 		foreach (Brick b in _bricks)
-			if (mode == RCGIScene.ShowBricksMode.AllLevels || _entries[b.Entry].Level == 0)
+			if (mode == RCGI.ShowBricksMode.AllLevels || _entries[b.Entry].Level == 0)
 				count += b.Probes.Length;
 		const int Stride = 16; // 3x4 transform + colour
 		if (_brickDebugBuffer.Length != count * Stride)
@@ -3531,7 +3531,7 @@ public partial class RCGIManager : Node
 		foreach (Brick b in _bricks)
 		{
 			Entry e = _entries[b.Entry];
-			if (mode != RCGIScene.ShowBricksMode.AllLevels && e.Level != 0)
+			if (mode != RCGI.ShowBricksMode.AllLevels && e.Level != 0)
 				continue;
 			Color c;
 			if (e.Level > 0)
@@ -3575,12 +3575,12 @@ public partial class RCGIManager : Node
 		f[1] = lightCount;
 		f[2] = _entries.Length;
 		f[3] = _tilesPerRow;
-		RCGIScene.PutVec4(f, 4, _scene.SunDirection, _scene.SunOn ? 1 : 0);
-		RCGIScene.PutColor(f, 8, _scene.SunColor, 1);
+		RCGI.PutVec4(f, 4, _scene.SunDirection, _scene.SunOn ? 1 : 0);
+		RCGI.PutColor(f, 8, _scene.SunColor, 1);
 		_scene.GetSky(out Color top, out Color horizon, out Color ground);
-		RCGIScene.PutColor(f, 12, top, 1);
-		RCGIScene.PutColor(f, 16, horizon, 1);
-		RCGIScene.PutColor(f, 20, ground, 1);
+		RCGI.PutColor(f, 12, top, 1);
+		RCGI.PutColor(f, 16, horizon, 1);
+		RCGI.PutColor(f, 20, ground, 1);
 		f[24] = NormalBias;
 		f[25] = ViewBias;
 		f[26] = BounceEnergy;
@@ -3600,7 +3600,7 @@ public partial class RCGIManager : Node
 		f[40] = Mathf.Clamp(_scene.BlurMaxDifference, 0.01f, 1f);
 		f[42] = Mathf.Clamp(_scene.Blur, 0f, 1f);
 		f[43] = Mathf.Clamp(_scene.BlurRadius, 1, 4);
-		return RCGIScene.ToBytes(f);
+		return RCGI.ToBytes(f);
 	}
 
 	// ---------------------------------------------------------------- teardown

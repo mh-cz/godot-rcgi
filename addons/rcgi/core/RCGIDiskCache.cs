@@ -3,7 +3,7 @@ using System;
 using System.IO;
 using System.Security.Cryptography;
 
-/// Load-time results kept on disk between runs (RCGIScene.UseDiskCache): mesh BVHs and probe placement.
+/// Load-time results kept on disk between runs (RCGI.UseDiskCache): mesh BVHs and probe placement.
 /// Each entry is a file named by a hash of everything its result depends on, so a changed mesh, level or
 /// setting simply misses and is rebuilt; stale files are never read. Lives in user://rcgi_cache (delete
 /// the folder to clear it). Thread-safe: probe layouts are built on worker threads.

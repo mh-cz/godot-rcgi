@@ -1,14 +1,14 @@
 using Godot;
 using System;
 
-/// Contact shadows (RCGIScene.ContactShadows): a compositor effect that runs after Godot's depth prepass,
+/// Contact shadows (RCGI.ContactShadows): a compositor effect that runs after Godot's depth prepass,
 /// before the opaque pass, and ray-marches each pixel a short way towards up to 4 lights through the
 /// depth buffer (rcgi_contact.comp). The result is a screen mask, one channel per light, that the level
 /// materials multiply each light's direct light with (rcgi_surface light()).
 ///
 /// Done here and not in the materials: a material that reads the depth texture is moved out of the
 /// opaque pass by the engine, and then the depth buffer it reads doesn't contain the level.
-/// RCGIScene attaches it to the camera(s) and feeds it the lights each frame.
+/// RCGI attaches it to the camera(s) and feeds it the lights each frame.
 [Tool]
 public partial class RCGIContactShadows : CompositorEffect
 {
@@ -17,7 +17,7 @@ public partial class RCGIContactShadows : CompositorEffect
 	/// The mask exists: the materials may be given Mask (with no texture behind it they fail to draw).
 	public bool Ready => _maskTex.IsValid;
 
-	// Set by RCGIScene on the main thread: world-space lights (xyz position or direction to the light,
+	// Set by RCGI on the main thread: world-space lights (xyz position or direction to the light,
 	// w = 1 point / spot, 2 directional, 0 unused), march lengths, strength, thickness.
 	private volatile float[] _lights = new float[16];
 	private volatile float[] _ranges = new float[4];

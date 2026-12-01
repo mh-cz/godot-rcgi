@@ -3,7 +3,7 @@ using Godot;
 
 /// Registers the RCGIVolume gizmo (Project Settings > Plugins > "Radiance Cascades GI") and two toggles in
 /// the 3D viewport toolbar: "RCGI Volumes" (click volume faces to select them, or not) and "RCGI preview"
-/// (run the GI in the editor viewport; see RCGIScene's editor preview).
+/// (run the GI in the editor viewport; see RCGI's editor preview).
 [Tool]
 public partial class RCGIPlugin : EditorPlugin
 {
@@ -29,7 +29,7 @@ public partial class RCGIPlugin : EditorPlugin
 		{
 			Text = "RCGI preview",
 			ToggleMode = true,
-			ButtonPressed = RCGIScene.EditorPreviewEnabled,
+			ButtonPressed = RCGI.EditorPreviewEnabled,
 			Flat = true,
 			TooltipText = "Run the Radiance Cascades GI in the editor viewport (live: lights, objects, volumes).\n" +
 				"Nothing is saved into the scene. While on, the editor redraws continuously.",
@@ -38,12 +38,12 @@ public partial class RCGIPlugin : EditorPlugin
 		AddControlToContainer(CustomControlContainer.SpatialEditorMenu, _previewToggle);
 		// Before the editor reloads C# (after every build), stop previews and free their GPU resources:
 		// nothing of the old assembly may stay referenced. Static method, so no plugin instance is held.
-		System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(typeof(RCGIScene).Assembly)!.Unloading += OnAssemblyUnloading;
+		System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(typeof(RCGI).Assembly)!.Unloading += OnAssemblyUnloading;
 		_testDir = OS.GetEnvironment("RCGI_EDITOR_TEST");
 		SetProcess(!string.IsNullOrEmpty(_testDir));
 		if (OS.GetEnvironment("RCGI_EDITOR_PREVIEW") == "1") // tests: start with the preview on
 			_previewToggle.ButtonPressed = true;
-		else if (RCGIScene.EditorPreviewEnabled)
+		else if (RCGI.EditorPreviewEnabled)
 			OnPreviewToggled(true); // still on from before a reload: keep the editor redrawing
 		// Selecting a volume shows its tinted faces: redraw volumes when the selection changes.
 		Callable onSelection = new(this, MethodName.OnSelectionChanged);
@@ -81,8 +81,8 @@ public partial class RCGIPlugin : EditorPlugin
 			_previewToggle.QueueFree();
 			_previewToggle = null;
 		}
-		System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(typeof(RCGIScene).Assembly)!.Unloading -= OnAssemblyUnloading;
-		OnPreviewToggled(false); // plugin disabled: previews stop (RCGIScene sees the flag)
+		System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(typeof(RCGI).Assembly)!.Unloading -= OnAssemblyUnloading;
+		OnPreviewToggled(false); // plugin disabled: previews stop (RCGI sees the flag)
 		if (_gizmo != null)
 			RemoveNode3DGizmoPlugin(_gizmo);
 		_gizmo = null;
@@ -103,8 +103,8 @@ public partial class RCGIPlugin : EditorPlugin
 	/// preview runs it redraws continuously (like Editor Settings > Update Continuously).
 	private void OnPreviewToggled(bool on)
 	{
-		bool was = RCGIScene.EditorPreviewEnabled;
-		RCGIScene.EditorPreviewEnabled = on;
+		bool was = RCGI.EditorPreviewEnabled;
+		RCGI.EditorPreviewEnabled = on;
 		if (on && !Engine.GetMainLoop().HasMeta(RCGISN.rcgi_low_processor))
 		{
 			Engine.GetMainLoop().SetMeta(RCGISN.rcgi_low_processor, OS.LowProcessorUsageMode);
@@ -171,7 +171,7 @@ public partial class RCGIPlugin : EditorPlugin
 		}
 	}
 
-	private static void OnAssemblyUnloading(System.Runtime.Loader.AssemblyLoadContext context) => RCGIScene.StopAllPreviews();
+	private static void OnAssemblyUnloading(System.Runtime.Loader.AssemblyLoadContext context) => RCGI.StopAllPreviews();
 
 	private void RefreshVolumes() => UpdateVolumes(quiet: false);
 
