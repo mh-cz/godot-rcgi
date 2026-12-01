@@ -18,7 +18,7 @@ layout(set = 0, binding = 0, std140) uniform Params {
 	vec4 sky_top;
 	vec4 sky_horizon;
 	vec4 sky_ground;
-	vec4 bias; // x normal bias, y view bias (fractions of the region's level-0 spacing), z bounce energy, w irradiance hysteresis
+	vec4 bias; // x normal bias, y view bias (fractions of the region's level-0 spacing), z bounce energy, w unused
 	vec4 misc; // x backface ratio for "probe inside geometry", y visibility range (fraction of level-0 spacing),
 	           // z use visibility test (debug toggle), w use merge line-of-sight (debug toggle)
 	vec4 misc2; // x region count, y parallax check applies to merges into levels < y,

@@ -75,12 +75,10 @@ public partial class RCGIManager : Node
 	public float BounceEnergy { get => Scene?.BounceEnergy ?? 2f; set { if (Scene != null) Scene.BounceEnergy = value; } }
 	public float NormalBias { get => Scene?.NormalBias ?? 0.25f; set { if (Scene != null) Scene.NormalBias = value; } }
 	public float ViewBias { get => Scene?.ViewBias ?? 0.25f; set { if (Scene != null) Scene.ViewBias = value; } }
-	public float Hysteresis { get => Scene?.Hysteresis ?? 0f; set { if (Scene != null) Scene.Hysteresis = value; } }
 	public float SkeletonMeshClearance { get => Scene?.SkeletonMeshClearance ?? 0.5f; set { if (Scene != null) Scene.SkeletonMeshClearance = value; } }
 	public float SkeletonMeshReach { get => Scene?.SkeletonMeshReach ?? 4f; set { if (Scene != null) Scene.SkeletonMeshReach = value; } }
-	public int SmoothedSettleUpdates { get => Scene?.SmoothedSettleUpdates ?? 1; set { if (Scene != null) Scene.SmoothedSettleUpdates = value; } }
+	public int MovingSettleUpdates { get => Scene?.MovingSettleUpdates ?? 1; set { if (Scene != null) Scene.MovingSettleUpdates = value; } }
 	public float DynamicLightReach { get => Scene?.DynamicLightReach ?? 6f; set { if (Scene != null) Scene.DynamicLightReach = value; } }
-	public float DynamicLightHysteresis { get => Scene?.DynamicLightHysteresis ?? 0.8f; set { if (Scene != null) Scene.DynamicLightHysteresis = value; } }
 	public float VisibilityRange { get => Scene?.VisibilityRange ?? 2f; set { if (Scene != null) Scene.VisibilityRange = value; } }
 	public int VisibilityProbesPerFrame { get => Scene?.VisibilityProbesPerFrame ?? 8192; set { if (Scene != null) Scene.VisibilityProbesPerFrame = value; } }
 	public int[] UpdateIntervals { get => Scene?.UpdateIntervals ?? new[] { 1, 2, 4, 8 }; set { if (Scene != null) Scene.UpdateIntervals = value; } }
@@ -230,7 +228,6 @@ public partial class RCGIManager : Node
 		public int Entry;
 		public Vector3I Coord; // position in its entry's brick grid
 		public ulong RelitFrame = ulong.MaxValue; // last frame traced in ModeFull / ModeRelight (emitter light redone)
-		public bool ResetHistory; // level 0: a probe in it came on in a reused atlas slot: no hysteresis next merge
 		public bool EmitterDirty; // level 0: emitter light to recompute at its next merge (MarkEmitterChanged)
 		public int MergeWait; // frames a flagged re-merge has been waiting for MergeBudget (ScheduleMerges)
 		public int[] Probes;
@@ -243,8 +240,9 @@ public partial class RCGIManager : Node
 		// such updates; cleared when that update runs); SkelSource = its last update was skeleton mesh work
 		// only, so the wakes and merges it causes are too.
 		public bool OtherWork = true, SkelSource;
-		public bool SkelChanged; // Changed by a skeleton mesh (settles in SmoothedSettleUpdates unless also StaticChange)
-		public ulong SkelFrame; // last frame a skeleton mesh's change reached it (marked, merged from, woken by): ReadBrickChanges
+		public bool SkelChanged; // Changed by a skeleton mesh (settles in MovingSettleUpdates unless also StaticChange)
+		public bool MovingChanged; // Changed by a moving light (rcgi_dynamic): settles in MovingSettleUpdates too
+		public ulong MovingFrame; // last frame a skeleton mesh's change reached it (marked, merged from, woken by): ReadBrickChanges
 		public bool Changed; // something near it changed: update first
 		public int Pending; // bounce generations still to run (0 = asleep, when SleepWhenSettled)
 		public int Level0Slot = -1; // level 0: index in _level0Bricks / the brick change buffer
@@ -256,13 +254,7 @@ public partial class RCGIManager : Node
 		public Brick[] Wakes; // level 0: bricks a bounce change here wakes (built lazily, see WakeForBounce)
 		public float CamDist;
 		public int Stamp; // de-duplication in hash queries
-		// Moving-light smoothing (DynamicLightHysteresis): until SmoothUntil, this brick's updates are smoothed
-		// and (level 0) it keeps being re-merged. A static change (door, lamp) makes its next update
-		// instant: StaticChange (marked) -> InstantNow (picked this frame) / ForceInstant (from above).
-		public ulong SmoothUntil;
-		public float SmoothH; // hysteresis of the smoothed change(s) in effect until SmoothUntil
-		public bool StaticChange, InstantNow, ForceInstant;
-		public float H; // level 0: hysteresis of this frame's irradiance update
+		public bool StaticChange; // changed by something static (door, lamp, setting): full SettleUpdates
 	}
 
 	private const float BrickHashCell = 4f; // m
@@ -1007,7 +999,6 @@ public partial class RCGIManager : Node
 			Bounds = BrickBounds(e, coord),
 			Changed = true,
 			Mode = ModeFull,
-			ResetHistory = true,
 			Added = true,
 		};
 		Vector3I nb = e.BrickCounts;
@@ -1642,7 +1633,6 @@ public partial class RCGIManager : Node
 					list.Sort();
 					b.Probes = list.ToArray();
 					b.Cost = (long)b.Probes.Length * e0.Dirs;
-					b.ResetHistory = true;
 					_brickOfProbe[e][i] = b;
 					touched.Add(b);
 					onCount++;
@@ -1948,10 +1938,10 @@ public partial class RCGIManager : Node
 	/// Geometry inside `changed` moved: direct light changes wherever its shadows fall too, not just where
 	/// rays see it. Relight (cheap, no re-trace) the sun's shadow sweep and the range of every lamp that
 	/// reaches it.
-	private void MarkShadowsChanged(Aabb changed, float maxReach, float smooth = 0f)
+	private void MarkShadowsChanged(Aabb changed, float maxReach, bool moving = false)
 	{
 		if (_scene.SunOn) // shadows fall away from the sun
-			MarkSwept(changed, -_scene.SunDirection, Mathf.Min(_levelExtent, maxReach), ModeRelight, maxReach, smooth);
+			MarkSwept(changed, -_scene.SunDirection, Mathf.Min(_levelExtent, maxReach), ModeRelight, maxReach, moving);
 		if (_prevLightSig == null)
 			return;
 		for (int o = 0; o + RCGI.LightFloats <= _prevLightSig.Length; o += RCGI.LightFloats)
@@ -1974,14 +1964,14 @@ public partial class RCGIManager : Node
 					shadow = shadow.Expand(p + d / len * r);
 			}
 			if (shadow.Intersects(range))
-				MarkChanged(shadow.Intersection(range), ModeRelight, maxReach, smooth);
+				MarkChanged(shadow.Intersection(range), ModeRelight, maxReach, moving);
 		}
 	}
 
 	/// Like MarkChanged for the region swept by moving `box` along unit `dir` for `length` (a sun shadow):
 	/// a brick (grown by its rays' reach) is hit if the segment from the box centre meets it grown by the
 	/// box's half size. Exact for the prism, unlike the bounding box of the sweep.
-	private void MarkSwept(Aabb box, Vector3 dir, float length, int mode, float maxReach, float smooth = 0f)
+	private void MarkSwept(Aabb box, Vector3 dir, float length, int mode, float maxReach, bool moving = false)
 	{
 		Vector3 centre = box.GetCenter(), half = box.Size * 0.5f;
 		for (int ei = 0; ei < _entries.Length; ei++)
@@ -1994,7 +1984,7 @@ public partial class RCGIManager : Node
 				Aabb target = b.Bounds.Grow(reach);
 				target = new Aabb(target.Position - half, target.Size + half * 2f);
 				if (SegmentHitsAabb(centre, dir, length, target))
-					MarkBrick(b, mode, smooth);
+					MarkBrick(b, mode, moving);
 			}
 		}
 	}
@@ -2094,12 +2084,12 @@ public partial class RCGIManager : Node
 				// one on / off or changing its colour stays an instant, full-reach update.
 				bool dynamic = !switched && IsDynamicLight(lights[i]);
 				float maxReach = dynamic ? Mathf.Max(DynamicLightReach, 0.5f) : float.PositiveInfinity;
-				float smooth = dynamic ? DynamicLightHysteresis : 0f;
+				bool moving = dynamic;
 				foreach (float[] f in new[] { _prevLightSig, sig })
 				{
 					if (f[o + 15] < 0.5f)
 						continue; // light was/is not contributing
-					MarkChanged(LightRegion(f, o), ModeRelight, maxReach, smooth);
+					MarkChanged(LightRegion(f, o), ModeRelight, maxReach, moving);
 				}
 			}
 		}
@@ -2109,7 +2099,7 @@ public partial class RCGIManager : Node
 	/// Marks bricks whose rays could be affected by a change inside `region` (an entry's rays reach t_end,
 	/// capped at maxReach). `mode` = the trace mode that change needs (ModeFull for geometry, ModeRelight
 	/// for lighting).
-	private void MarkChanged(Aabb region, int mode, float maxReach = float.PositiveInfinity, float smooth = 0f)
+	private void MarkChanged(Aabb region, int mode, float maxReach = float.PositiveInfinity, bool moving = false)
 	{
 		if (float.IsFinite(maxReach))
 		{
@@ -2129,7 +2119,7 @@ public partial class RCGIManager : Node
 						if (b.Stamp == stamp)
 							continue;
 						b.Stamp = stamp;
-						MarkIfReached(b, region, mode, maxReach, smooth);
+						MarkIfReached(b, region, mode, maxReach, moving);
 					}
 				});
 				return;
@@ -2140,7 +2130,7 @@ public partial class RCGIManager : Node
 			if (_entries[ei].TStart > Mathf.Min(_entries[ei].TEnd, maxReach))
 				continue;
 			foreach (Brick b in _bricksByEntry[ei])
-				MarkIfReached(b, region, mode, maxReach, smooth);
+				MarkIfReached(b, region, mode, maxReach, moving);
 		}
 	}
 
@@ -2150,7 +2140,7 @@ public partial class RCGIManager : Node
 	/// Marks b if a change inside `region` can reach its rays. A probe sees the change only at distances
 	/// inside its ray interval [TStart, TEnd] (and within maxReach): coarse levels start far out, so nearby
 	/// changes often can't reach them at all. Plain floats: this runs for many bricks per change.
-	private void MarkIfReached(Brick b, Aabb region, int mode, float maxReach, float smooth)
+	private void MarkIfReached(Brick b, Aabb region, int mode, float maxReach, bool moving)
 	{
 		ref readonly Entry e = ref _entries[b.Entry];
 		float tStart = e.TStart, far = MathF.Min(e.TEnd, maxReach);
@@ -2161,7 +2151,7 @@ public partial class RCGIManager : Node
 			|| p.X + sz.X <= rlo.X - far || p.Y + sz.Y <= rlo.Y - far || p.Z + sz.Z <= rlo.Z - far)
 			return;
 		if (tStart <= 0f || MaxDistance(b.Bounds, region) >= tStart)
-			MarkBrick(b, mode, smooth);
+			MarkBrick(b, mode, moving);
 	}
 
 	/// Largest distance between a point of a and a point of b.
@@ -2216,79 +2206,38 @@ public partial class RCGIManager : Node
 			MarkBrick(b, mode);
 	}
 
-	/// smooth > 0: the change only comes from something that should blend in rather than pop (a skeleton mesh,
-	/// a moving light), so the brick's updates use this hysteresis for a while. 0: any other change, which
-	/// makes the brick's next update instant.
-	private void MarkBrick(Brick b, int mode, float smooth = 0f)
+	/// What changed it decides how far its bounce settles: a skeleton mesh (_markingSkeletonMesh) or a
+	/// moving light (`moving`) MovingSettleUpdates, anything else (static) SettleUpdates.
+	private void MarkBrick(Brick b, int mode, bool moving = false)
 	{
-		if (!_markingSkeletonMesh)
-			b.OtherWork = true;
-		else
+		if (_markingSkeletonMesh)
 		{
 			b.SkelChanged = true;
-			b.SkelFrame = _frame;
+			b.MovingFrame = _frame;
+		}
+		else
+		{
+			b.OtherWork = true;
+			if (moving)
+			{
+				b.MovingChanged = true;
+				b.MovingFrame = _frame;
+			}
+			else
+				b.StaticChange = true;
 		}
 		b.Changed = true;
 		b.Mode = Math.Min(b.Mode, mode); // lower mode = more work, covers the cheaper ones
-		if (smooth > 0f)
-			AddSmoothing(b, smooth, _frame + (ulong)SmoothFrames(smooth));
-		else if (!_markingSkeletonMesh)
-			b.StaticChange = true; // instant (a skeleton mesh's change isn't static: SkeletonMeshWork)
 	}
 
 	private bool _markingSkeletonMesh; // MarkBrick calls come from a skeleton mesh (DetectGeometryChanges)
 
 	/// b's pending work only comes from skeleton meshes (nothing static mixed in): it falls under
 	/// SkeletonMeshRayBudget / SkeletonMeshMergeBudget.
-	private static bool SkeletonMeshWork(Brick b) => !b.StaticChange && !b.InstantNow && !b.ForceInstant && !b.EmitterDirty
+	private static bool SkeletonMeshWork(Brick b) => !b.StaticChange && !b.EmitterDirty
 		// A changed brick: what changed it decides (bounce work also pending rides along, the same trace
 		// refreshes it). Otherwise (bounce wake / re-merge only): where that came from.
 		&& (b.Changed ? b.SkelChanged : !b.OtherWork);
-
-	/// Updates hysteresis h needs to converge to 2%.
-	private static int SmoothFrames(float h)
-	{
-		h = Mathf.Clamp(h, 0f, 0.99f);
-		return h <= 0f ? 0 : Math.Clamp(Mathf.CeilToInt(Mathf.Log(0.02f) / Mathf.Log(h)), 1, 600);
-	}
-
-	/// Smooth b's updates with hysteresis h until `until` (the strongest smoothing in effect wins).
-	private void AddSmoothing(Brick b, float h, ulong until)
-	{
-		if (h <= 0f)
-			return;
-		if (b.SmoothUntil < _frame)
-			b.SmoothH = 0f; // the previous smoothing has run out
-		b.SmoothH = Mathf.Max(b.SmoothH, h);
-		b.SmoothUntil = Math.Max(b.SmoothUntil, until);
-	}
-
-	/// After brick b was traced / merged this frame: hands its smoothing state to what it feeds (the
-	/// level below, or at level 0 its own irradiance update) and keeps smoothed level-0 bricks re-merging
-	/// until they converged.
-	private void SettleSmoothing(Brick b, bool traced)
-	{
-		bool instant = b.ForceInstant || (traced && b.InstantNow);
-		b.ForceInstant = b.InstantNow = false;
-		bool smoothing = !instant && b.SmoothUntil >= _frame && b.SmoothH > 0f;
-		if (_entries[b.Entry].Level > 0)
-		{
-			foreach (Brick lower in b.Below)
-			{
-				if (instant)
-					lower.ForceInstant = true;
-				else if (smoothing)
-					AddSmoothing(lower, b.SmoothH, b.SmoothUntil);
-			}
-			return;
-		}
-		b.H = smoothing ? Mathf.Max(Hysteresis, b.SmoothH) : Hysteresis;
-		if (smoothing && b.SmoothUntil > _frame)
-		{
-			b.MergeGen = Math.Max(b.MergeGen, 1); // converge: re-merge (no trace) next frame
-			_mergePending = true;
-		}
-	}
 
 	private static float AabbDistance(Aabb a, Aabb b)
 	{
@@ -2309,17 +2258,13 @@ public partial class RCGIManager : Node
 			_wakeListDistance = reach;
 		}
 		source.Wakes ??= BuildWakeList(source, reach);
-		// A smoothed change (skeleton mesh, moving light): its bounce wake-ups are smoothed too.
-		bool smoothing = !(source.InstantNow || source.ForceInstant) && source.SmoothUntil >= _frame && source.SmoothH > 0f;
 		foreach (Brick b in source.Wakes)
 		{
 			if (!source.SkelSource)
 				b.OtherWork = true;
 			else
-				b.SkelFrame = _frame;
+				b.MovingFrame = _frame;
 			b.Pending = Math.Max(b.Pending, gen);
-			if (smoothing)
-				AddSmoothing(b, source.SmoothH, source.SmoothUntil);
 		}
 	}
 
@@ -2353,7 +2298,7 @@ public partial class RCGIManager : Node
 				if (!b.SkelSource)
 					lower.OtherWork = true;
 				else
-					lower.SkelFrame = _frame;
+					lower.MovingFrame = _frame;
 				lower.MergeGen = Math.Max(lower.MergeGen, Math.Max(gen, 1));
 				_mergePending = true;
 			}
@@ -2483,10 +2428,9 @@ public partial class RCGIManager : Node
 			b.SkelSource = skelMesh;
 			b.OtherWork = false; // its pending work is consumed by this update (traced bricks also merge now)
 			// The change's own source decides how far its bounce settles, whatever else was pending here.
-			int settle = !b.StaticChange && (b.SkelChanged || b.SmoothUntil >= _frame) ? SmoothedSettleUpdates : SettleUpdates;
-			b.SkelChanged = false;
+			int settle = !b.StaticChange && (b.SkelChanged || b.MovingChanged) ? MovingSettleUpdates : SettleUpdates;
+			b.SkelChanged = b.MovingChanged = false;
 			b.UpdateGen = b.Changed ? Math.Max(settle, b.Pending) : b.Pending;
-			b.InstantNow = b.StaticChange;
 			b.StaticChange = false;
 			b.Pending = 0;
 			b.Changed = false;
@@ -2521,7 +2465,6 @@ public partial class RCGIManager : Node
 					merged[e].AddRange(traced[mode * n + e]);
 			foreach (Brick b in _bricks)
 				if (b.TracedFrame == _frame)
-					SettleSmoothing(b, traced: true);
 			RaysMergedPerFrame = 0;
 			MergesWaiting = 0;
 		}
@@ -2607,12 +2550,10 @@ public partial class RCGIManager : Node
 			{
 				if (level0)
 				{
-					// Level-0 merge lists feed the irradiance pass: top 8 bits = the update's hysteresis, bit 23 =
-					// direct light changed (its emitter light is recomputed, else read from the emitter atlas).
-					int q = (b.ResetHistory ? 0 : Math.Clamp(Mathf.RoundToInt(b.H * 255f), 0, 255) << 24)
-						| (b.RelitFrame == _frame || b.EmitterDirty ? 1 << 23 : 0);
+					// Level-0 merge lists feed the irradiance pass: bit 23 = direct light changed (its emitter
+					// light is recomputed, else read from the emitter atlas).
+					int q = b.RelitFrame == _frame || b.EmitterDirty ? 1 << 23 : 0;
 					b.EmitterDirty = false;
-					b.ResetHistory = false;
 					foreach (int p in b.Probes)
 						dst[pos++] = p | q;
 				}
@@ -2672,7 +2613,6 @@ public partial class RCGIManager : Node
 						b.MergeWait = 0;
 						merged[b.Entry].Add(b);
 						Propagate(b, gen, traced: true);
-						SettleSmoothing(b, traced: true);
 					}
 					else if (b.MergeGen > 0)
 					{
@@ -2716,7 +2656,6 @@ public partial class RCGIManager : Node
 				b.OtherWork = false; // consumed by this re-merge
 				merged[b.Entry].Add(b);
 				Propagate(b, gen, traced: false);
-				SettleSmoothing(b, traced: false);
 			}
 		}
 		RaysMergedPerFrame = merges;
@@ -3214,10 +3153,10 @@ public partial class RCGIManager : Node
 
 	/// Settling past SettleUpdates: a level-0 brick whose light still moved by more than SettleThreshold
 	/// in an update (read back from rc_irradiance, a few frames late) is still converging - its bounce
-	/// light, or its Hysteresis catching up - so it and the bricks that see it get SettleGenerations more
+	/// light - so it and the bricks that see it get SettleGenerations more
 	/// bounce generations. All still-moving bricks advance together, one batch per readback: a brick
 	/// kept updating on its own just followed its neighbours' stale light, looked settled and stopped
-	/// early. Skeleton meshes' and smoothed changes (moving lights) are left to their own settling.
+	/// early. Bricks skeleton meshes or moving lights changed are left alone (MovingFrame).
 	private void ReadBrickChanges()
 	{
 		BrickChangeData read = Interlocked.Exchange(ref _brickChanges, null);
@@ -3231,8 +3170,7 @@ public partial class RCGIManager : Node
 			Brick b = _level0Bricks[i];
 			// Skeleton meshes' (and smoothed) changes are left to their own settling: an animating one keeps
 			// its light changing, and waking around it would keep the whole neighbourhood re-tracing.
-			if (BinaryPrimitives.ReadUInt32LittleEndian(read.Data.AsSpan(i * 4)) > limit && b.SmoothUntil < _frame
-				&& b.SkelFrame + SkeletonMeshSettleFrames < read.From)
+			if (BinaryPrimitives.ReadUInt32LittleEndian(read.Data.AsSpan(i * 4)) > limit && b.MovingFrame + MovingSettleFrames < read.From)
 				WakeForBounce(b, SettleGenerations);
 		}
 	}
@@ -3242,7 +3180,7 @@ public partial class RCGIManager : Node
 	private const int SettleGenerations = 1;
 	/// A brick a skeleton mesh's change reached this many frames before a readback window (or during it) is
 	/// left alone by it: its light changing is the skeleton mesh's doing (readbacks arrive a few frames late).
-	private const ulong SkeletonMeshSettleFrames = 8;
+	private const ulong MovingSettleFrames = 8;
 
 	/// Blur's three atlases (blurred + two pass results, ~3x the irradiance atlas in GPU memory) exist only
 	/// while Blur > 0. Created, the blurred one starts as a copy of the unblurred light (no black frames
@@ -3582,7 +3520,7 @@ public partial class RCGIManager : Node
 		f[24] = NormalBias;
 		f[25] = ViewBias;
 		f[26] = BounceEnergy;
-		f[27] = Hysteresis;
+		f[27] = 0f; // unused
 		f[28] = BackfaceThreshold;
 		f[29] = VisibilityRange;
 		f[30] = UseVisibility ? 1 : 0;

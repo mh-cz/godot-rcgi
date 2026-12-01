@@ -332,7 +332,7 @@ public partial class RCGI : Node
 	/// SettleUpdates for changes that only come from skeleton meshes or moving lights. 1 = only the bricks they
 	/// marked update; each step more also re-lights the bricks within BounceWakeDistance of the last ones,
 	/// so with 4 an animating skeleton mesh kept the whole level re-tracing for a small indirect effect.
-	[Export(PropertyHint.Range, "1,16")] public int SmoothedSettleUpdates = 1;
+	[Export(PropertyHint.Range, "1,16")] public int MovingSettleUpdates = 1;
 	/// Moving objects smaller than this (m, longest side of the area they moved through) only wake bricks
 	/// within SmallObjectReach x their size, for their own change and their shadows. A person barely
 	/// changes what a probe 30 m away sees, and the coarse levels' unlimited reach would otherwise wake
@@ -369,12 +369,7 @@ public partial class RCGI : Node
 	/// multi-bounce loop is the same everywhere and overlapping fine regions don't come out brighter.
 	/// Off = from the highest-priority region (more detail in bounces, but regions can disagree).
 	[Export] public bool BounceFromBaseRegion = true;
-	[ExportSubgroup("Smoothing")]
-	/// Temporal smoothing of RC's irradiance: each time a probe is updated it keeps this fraction of its
-	/// old value (0 = none; RC is deterministic, so it only smooths sudden changes). Counted per update,
-	/// not per second. Bricks keep updating until the old light has faded (SettleThreshold), so higher
-	/// values only make changes take more updates to settle.
-	[Export(PropertyHint.Range, "0,0.99")] public float Hysteresis = 0f;
+	[ExportSubgroup("Settling")]
 	/// Settled RC bricks sleep: they are re-traced only when something near them changes, and then for
 	/// SettleUpdates bounce generations that spread the change outward, one hop per update - and after
 	/// that for as long as their light still changes by more than SettleThreshold per update. Levels below
@@ -382,12 +377,11 @@ public partial class RCGI : Node
 	/// Off = every brick is refreshed on its UpdateIntervals period forever.
 	[Export] public bool SleepWhenSettled = true;
 	/// Bounce generations after a change: a changed brick wakes the bricks that see its probes with one
-	/// generation less, and so on. Higher = multi-bounce light travels further after a change (and
-	/// Hysteresis has more updates to converge in).
+	/// generation less, and so on. Higher = multi-bounce light travels further after a change.
 	[Export(PropertyHint.Range, "1,16")] public int SettleUpdates = 4;
 	/// With SleepWhenSettled: a brick whose stored light is still further than this fraction from what
 	/// its latest update computed stays awake, with the bricks that see it (they bounce its light), so
-	/// multi-bounce light and Hysteresis converge fully before it sleeps (else a big change - hiding a
+	/// multi-bounce light converges fully before it sleeps (else a big change - hiding a
 	/// coloured glass block in front of a lamp - left part of the old light behind). Lower = more exact,
 	/// more updates after a change (below ~0.003 the 16-bit irradiance never quite settles); 0 = off (only
 	/// the fixed SettleUpdates generations: fast, but large changes stop part-way).
@@ -402,10 +396,6 @@ public partial class RCGI : Node
 	/// the whole region relighting every frame. Switching one on / off or changing its colour or energy
 	/// still updates everything it reaches. Spot lights (flagged or not) only update around their cone.
 	[Export(PropertyHint.Range, "0.5,30,0.5,or_greater")] public float DynamicLightReach = 6f;
-	/// Hysteresis for bricks that only a moving light changed, so its bounce light blends along instead of
-	/// popping as the beam sweeps (smoothed probes keep being re-merged until they have converged to 2%).
-	/// 0 = no smoothing.
-	[Export(PropertyHint.Range, "0,0.99")] public float DynamicLightHysteresis = 0.8f;
 	[ExportSubgroup("Leak prevention")]
 	/// Per-probe visibility test at shading (rejects probes behind walls).
 	[Export] public bool UseVisibility = true;
@@ -434,8 +424,7 @@ public partial class RCGI : Node
 	/// Rays traced per frame. Probes are updated in 4x4x4 bricks picked by priority until this is used up:
 	/// bricks near a change (box, lamp, sun) first, then the most overdue ones.
 	[Export(PropertyHint.Range, "50000,4000000,50000,or_greater")] public int RayBudget = 1_000_000;
-	/// Probe directions re-merged per frame without re-tracing (levels below updated bricks, and probes
-	/// converging under DynamicLightHysteresis). A top-level update re-merges its whole region; this
+	/// Probe directions re-merged per frame without re-tracing (levels below updated bricks). A top-level update re-merges its whole region; this
 	/// spreads that over a few frames.
 	[Export(PropertyHint.Range, "50000,4000000,50000,or_greater")] public int MergeBudget = 500_000;
 	/// RayBudget cost of a cached-hit update relative to a full trace (BVH traversal + shading):

@@ -9,7 +9,7 @@ public static class RCGISN
 	/// Group that makes a subtree tracked outside RCGI.LevelPath (e.g. a spawned skeleton mesh).
 	public static StringName rcgi = "rcgi";
 	/// Group (or bool metadata of the same name) that marks a light as moving: flashlights, lamps carried
-	/// or swinging. See RCGI.DynamicLightReach / DynamicLightHysteresis.
+	/// or swinging. See RCGI.DynamicLightReach.
 	public static StringName rcgi_dynamic = "rcgi_dynamic";
 	/// Group that keeps a subtree out of the GI (not traced, materials untouched): HUD props, view models.
 	public static StringName rcgi_ignore = "rcgi_ignore";
