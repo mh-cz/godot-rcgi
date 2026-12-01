@@ -3405,13 +3405,12 @@ public partial class RCGIManager : Node
 
 	// ---------------------------------------------------------------- debug view (RCGIScene.ShowBricks)
 
-	private MeshInstance3D _brickDebug;
-	private readonly ArrayMesh _brickDebugMesh = new();
-	private Vector3[] _brickDebugVerts = [];
-	private Color[] _brickDebugColors = [];
+	private MultiMeshInstance3D _brickDebug;
+	private float[] _brickDebugBuffer = [];
 
-	/// Wireframe boxes of the bricks with storage, coloured by state. Rebuilt as one array mesh every
-	/// few frames (an ImmediateMesh's per-vertex calls cost milliseconds for thousands of bricks).
+	/// Every probe of the bricks with storage as a small solid cube in its brick's state colour (one
+	/// MultiMesh, rebuilt every few frames). Level-0 probes sit where they were placed (relocation
+	/// included); coarser levels' probes are bigger cubes.
 	private void UpdateBrickDebug()
 	{
 		RCGIScene.ShowBricksMode mode = Active ? _scene.ShowBricks : RCGIScene.ShowBricksMode.Off;
@@ -3423,42 +3422,49 @@ public partial class RCGIManager : Node
 		}
 		if (_brickDebug == null)
 		{
-			_brickDebug = new MeshInstance3D
+			_brickDebug = new MultiMeshInstance3D
 			{
 				Name = "BrickDebug",
-				Mesh = _brickDebugMesh,
 				CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
-				MaterialOverride = new StandardMaterial3D
+				Multimesh = new MultiMesh
 				{
-					ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
-					VertexColorUseAsAlbedo = true,
-					Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+					TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
+					UseColors = true,
+					Mesh = new BoxMesh
+					{
+						Size = Vector3.One,
+						Material = new StandardMaterial3D
+						{
+							ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+							VertexColorUseAsAlbedo = true,
+							VertexColorIsSrgb = true, // the state colours are picked as seen on screen
+						},
+					},
 				},
 			};
 			AddChild(_brickDebug);
 		}
 		_brickDebug.Visible = true;
-		if (_frame % 4 != 0 && _brickDebugMesh.GetSurfaceCount() > 0)
+		MultiMesh mm = _brickDebug.Multimesh;
+		if (_frame % 4 != 0 && mm.InstanceCount > 0)
 			return;
 		int count = 0;
 		foreach (Brick b in _bricks)
 			if (mode == RCGIScene.ShowBricksMode.AllLevels || _entries[b.Entry].Level == 0)
-				count++;
-		int verts = count * 24;
-		if (_brickDebugVerts.Length != verts)
-		{
-			_brickDebugVerts = new Vector3[verts];
-			_brickDebugColors = new Color[verts];
-		}
-		int v = 0;
+				count += b.Probes.Length;
+		const int Stride = 16; // 3x4 transform + colour
+		if (_brickDebugBuffer.Length != count * Stride)
+			_brickDebugBuffer = new float[count * Stride];
+		float[] buf = _brickDebugBuffer;
+		int k = 0;
 		foreach (Brick b in _bricks)
 		{
-			int level = _entries[b.Entry].Level;
-			if (mode != RCGIScene.ShowBricksMode.AllLevels && level != 0)
+			Entry e = _entries[b.Entry];
+			if (mode != RCGIScene.ShowBricksMode.AllLevels && e.Level != 0)
 				continue;
 			Color c;
-			if (level > 0)
-				c = new Color(0.25f, 0.45f, 1f, 0.9f).Darkened(0.2f * (level - 1));
+			if (e.Level > 0)
+				c = new Color(0.25f, 0.45f, 1f).Darkened(0.2f * (e.Level - 1));
 			else if (_frame - b.LastUpdate <= 4 && b.LastUpdate != 0)
 				c = new Color(1f, 1f, 1f);
 			else if (b.Changed || b.Pending > 0 || b.MergeGen > 0)
@@ -3466,29 +3472,28 @@ public partial class RCGIManager : Node
 			else if (b.Added)
 				c = new Color(1f, 0.2f, 0.9f);
 			else
-				c = new Color(0.2f, 0.85f, 0.3f, 0.6f);
-			// Inset (coarser levels more) so neighbouring and nested boxes do not draw over each other.
-			Aabb box = b.Bounds.Grow(-b.Bounds.Size.X * 0.04f * (level + 1));
-			Vector3 lo = box.Position, hi = box.End;
-			for (int k = 0; k < 8; k++)
-				for (int axis = 1; axis < 8; axis <<= 1)
-					if ((k & axis) == 0)
-					{
-						int k2 = k | axis;
-						_brickDebugVerts[v] = new Vector3((k & 1) != 0 ? hi.X : lo.X, (k & 2) != 0 ? hi.Y : lo.Y, (k & 4) != 0 ? hi.Z : lo.Z);
-						_brickDebugColors[v++] = c;
-						_brickDebugVerts[v] = new Vector3((k2 & 1) != 0 ? hi.X : lo.X, (k2 & 2) != 0 ? hi.Y : lo.Y, (k2 & 4) != 0 ? hi.Z : lo.Z);
-						_brickDebugColors[v++] = c;
-					}
+				c = new Color(0.2f, 0.85f, 0.3f);
+			// Sized by the region's level-0 spacing: coarser levels a little bigger, not by their own spacing.
+			float size = _entries[b.Entry - e.Level].Spacing * 0.12f * (1f + 0.25f * e.Level);
+			foreach (int i in b.Probes)
+			{
+				var p = e.Origin + new Vector3(i % e.Counts.X, i / e.Counts.X % e.Counts.Y, i / (e.Counts.X * e.Counts.Y)) * e.Spacing;
+				if (e.Level == 0)
+				{
+					int gp = (e.PdOffset + i) * 4;
+					p += new Vector3(_probeData[gp], _probeData[gp + 1], _probeData[gp + 2]);
+				}
+				int o = k++ * Stride;
+				buf[o] = size; buf[o + 1] = 0f; buf[o + 2] = 0f; buf[o + 3] = p.X;
+				buf[o + 4] = 0f; buf[o + 5] = size; buf[o + 6] = 0f; buf[o + 7] = p.Y;
+				buf[o + 8] = 0f; buf[o + 9] = 0f; buf[o + 10] = size; buf[o + 11] = p.Z;
+				buf[o + 12] = c.R; buf[o + 13] = c.G; buf[o + 14] = c.B; buf[o + 15] = 1f;
+			}
 		}
-		_brickDebugMesh.ClearSurfaces();
-		if (verts == 0)
-			return;
-		var arrays = new Godot.Collections.Array();
-		arrays.Resize((int)Mesh.ArrayType.Max);
-		arrays[(int)Mesh.ArrayType.Vertex] = _brickDebugVerts;
-		arrays[(int)Mesh.ArrayType.Color] = _brickDebugColors;
-		_brickDebugMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Lines, arrays);
+		if (mm.InstanceCount != count)
+			mm.InstanceCount = count;
+		if (count > 0)
+			mm.Buffer = buf;
 	}
 
 	/// Params UBO; layout documented in rc_common.comp.

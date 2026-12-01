@@ -398,11 +398,11 @@ public partial class RCGIScene : Node
 	/// go beyond it is lit but not traced.
 	[Export] public int TriangleCapacity = 4_194_304;
 	[ExportSubgroup("Debug")]
-	/// Draws the probe bricks that have storage (4x4x4 probes each) as wireframe boxes, in the game and in
-	/// the editor preview: level 0 only, or every cascade level (coarser levels nested inside).
+	/// Draws every probe of the bricks that have storage (4x4x4 probes each) as a small solid cube in its
+	/// brick's state colour, in the game and in the editor preview: level 0 only, or every cascade level.
 	/// Level 0: green = asleep, orange = awake (waiting for updates), white = updated just now,
-	/// magenta = added while running (probes came on where none were at load). Coarser levels: blue, darker
-	/// the coarser.
+	/// magenta = added while running (probes came on where none were at load). Coarser levels: smaller
+	/// blue cubes, darker the coarser.
 	[Export] public ShowBricksMode ShowBricks = ShowBricksMode.Off;
 	[ExportGroup("")] // ends the groups above
 
