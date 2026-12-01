@@ -10,8 +10,9 @@ uniform sampler2D rc_visibility : filter_nearest, repeat_disable;
 // w = atlas slot + 1 (0 = disabled). Only active probes have tiles in rc_irradiance / rc_visibility.
 uniform sampler2D rc_probe_data : filter_nearest, repeat_disable;
 // Region table, 4 vec4 per region, sorted by priority (RCGIManager.PackRegionTexture; RCGIManager.MaxRegions):
-//   [0] xyz min, w blend distance   [1] xyz max   [2] xyz level-0 origin, w spacing
-//   [3] xyz level-0 probe counts, w first global level-0 probe
+//   [0] xyz min, w blend distance   [1] xyz max, w level-0 wrap in bricks (x + 256 y + 65536 z)
+//   [2] xyz level-0 origin, w spacing   [3] xyz level-0 probe counts, w first global level-0 probe
+// Probe data is stored wrapped (camera-following regions scroll): storage = (logical + wrap) mod counts.
 // A uniform array, not a texture: every pixel tests every region, and uniform reads are nearly free.
 uniform vec4 rc_region_table[64];
 uniform int rc_region_count = 0;
@@ -25,6 +26,7 @@ uniform bool rc_smooth_visibility = true; // RCGIScene.SmoothVisibility: 2x2 fil
 group_uniforms;
 
 const int RC_PROBE_DATA_WIDTH = 1024; // must match RCGIManager.ProbeDataWidth
+const float RC_PROBE_PENDING = 4194304.0; // rc_common PROBE_PENDING: on, but no light yet
 
 vec2 rc_sign_nz(vec2 v) {
 	return vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
@@ -106,6 +108,8 @@ vec4 rc_sample_region(int r, vec3 P, vec3 N, vec3 S, vec3 V) {
 	float spacing = r2.w;
 	ivec3 counts = ivec3(r3.xyz + 0.5);
 	int first = int(r3.w + 0.5);
+	int wrap_packed = int(rc_region(r, 1).w + 0.5);
+	ivec3 wrap = ivec3(wrap_packed & 255, (wrap_packed >> 8) & 255, wrap_packed >> 16) * 4;
 	float range = rc_vis_range * spacing;
 
 	vec3 Pb = P + N * (rc_normal_bias * spacing) + V * (rc_view_bias * spacing);
@@ -122,10 +126,11 @@ vec4 rc_sample_region(int r, vec3 P, vec3 N, vec3 S, vec3 V) {
 	for (int i = 0; i < 8; i++) {
 		ivec3 off = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
 		ivec3 pc = base + off;
-		int gp = first + pc.x + counts.x * (pc.y + counts.y * pc.z);
+		ivec3 sc = (pc + wrap) % counts;
+		int gp = first + sc.x + counts.x * (sc.y + counts.y * sc.z);
 		vec4 pd = rc_probe(gp);
-		if (pd.w < 0.5) {
-			continue; // disabled probe (inside geometry / unused)
+		if (pd.w < 0.5 || pd.w >= RC_PROBE_PENDING) {
+			continue; // disabled probe (inside geometry / unused), or not lit yet
 		}
 		int slot = int(pd.w + 0.5) - 1;
 		vec3 pp = origin + vec3(pc) * spacing + pd.xyz;

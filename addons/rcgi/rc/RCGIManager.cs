@@ -202,6 +202,7 @@ public partial class RCGIManager : Node
 		public float Spacing;
 		public float Blend;
 		public int FirstEntry; // level-0 entry; level l is FirstEntry + l
+		public bool Scrolls; // follows the camera (RCGIVolume.FollowCamera): ScrollRegions moves it in place
 	}
 
 	/// One cascade level of one region.
@@ -217,11 +218,31 @@ public partial class RCGIManager : Node
 		public int ProbeCount;
 		public int Level, Region, Upper; // Upper = next coarser entry of the region, -1 at the top
 		public int PdOffset; // first global level-0 probe (level 0 only)
+		// Camera-following regions (RCGIVolume.FollowCamera) scroll: Origin moves in whole bricks and
+		// probe data stays where it is, at storage = (logical + Wrap) mod Counts (rc_common c_probe_index).
+		public Vector3I Wrap;
+		public Vector3I Base; // world grid coords (in this level's spacing) of logical probe (0,0,0)
+		public int ScrollEpoch; // counts scrolls: placement computed before one is stale (ApplyRePlace)
 		public int Dirs => DirRes * DirRes;
 		public Vector3I BrickCounts => new((Counts.X + BrickSize - 1) / BrickSize, (Counts.Y + BrickSize - 1) / BrickSize,
 			(Counts.Z + BrickSize - 1) / BrickSize);
 		public bool IsTop => Upper < 0;
+
+		/// Logical (position) coords of storage probe index i.
+		public Vector3I Logical(int i) => PosMod(new Vector3I(i % Counts.X, i / Counts.X % Counts.Y, i / (Counts.X * Counts.Y)) - Wrap, Counts);
+		/// Storage probe index of logical coords p (0 <= p < Counts).
+		public int Index(Vector3I p)
+		{
+			Vector3I sc = PosMod(p + Wrap, Counts);
+			return sc.X + Counts.X * (sc.Y + Counts.Y * sc.Z);
+		}
+		/// Logical brick coords of storage brick coords (and back: StorageBrick).
+		public Vector3I LogicalBrick(Vector3I storage) => PosMod(storage - Wrap / BrickSize, BrickCounts);
+		public Vector3I StorageBrick(Vector3I logical) => PosMod(logical + Wrap / BrickSize, BrickCounts);
 	}
+
+	private static Vector3I PosMod(Vector3I a, Vector3I n) =>
+		new(((a.X % n.X) + n.X) % n.X, ((a.Y % n.Y) + n.Y) % n.Y, ((a.Z % n.Z) + n.Z) % n.Z);
 
 	private sealed class Brick
 	{
@@ -234,6 +255,8 @@ public partial class RCGIManager : Node
 		public long Cost; // rays
 		public Aabb Bounds;
 		public ulong LastUpdate;
+		public ulong MergedFrame; // last frame its merge (and at level 0 its irradiance update) ran
+		public Brick[] Neighbours; // the 3x3x3 bricks around it by position (null = rebuild; NeighbourIndex)
 		public bool Added; // added while running (AddBrick), not at load
 		// Skeleton mesh work (SkeletonMeshRayBudget / SkeletonMeshMergeBudget): OtherWork = something besides
 		// skeleton meshes asked this brick for its next update (load, static changes, wakes and merges from
@@ -488,7 +511,7 @@ public partial class RCGIManager : Node
 		{
 			Aabb box = Layout != null && Layout.TryGetValue(v, out Aabb b) ? b : new Aabb(v.Min, v.Max - v.Min);
 			_regions.Add(new RegionInfo { Node = v, Name = v.Name, Priority = v.Priority, Min = box.Position, Max = box.End,
-				Spacing = v.ProbeSpacing, Blend = v.BlendDistance });
+				Spacing = v.ProbeSpacing, Blend = v.BlendDistance, Scrolls = v.FollowCamera });
 			BuiltVolumes.Add(v);
 		}
 	}
@@ -512,10 +535,23 @@ public partial class RCGIManager : Node
 					Mathf.Max(2, Mathf.CeilToInt(size.X / s)),
 					Mathf.Max(2, Mathf.CeilToInt(size.Y / s)),
 					Mathf.Max(2, Mathf.CeilToInt(size.Z / s)));
+				Vector3 origin = region.Min + Vector3.One * (0.5f * s);
+				Vector3I gridBase = Vector3I.Zero, wrap = Vector3I.Zero;
+				if (region.Scrolls)
+				{
+					// Scrolling: whole bricks (the wrap moves by bricks), and coarser levels one brick more so
+					// they still cover the level below as each snaps to its own brick grid.
+					counts = (counts + Vector3I.One * (BrickSize - 1)) / BrickSize * BrickSize + (l > 0 ? Vector3I.One * BrickSize : Vector3I.Zero);
+					gridBase = ScrollBase(region.Min + size * 0.5f, s, counts);
+					origin = (Vector3)gridBase * s;
+					wrap = PosMod(gridBase, counts);
+				}
 				bool top = l == Cascades - 1;
 				var e = new Entry
 				{
-					Origin = region.Min + Vector3.One * (0.5f * s),
+					Origin = origin,
+					Base = gridBase,
+					Wrap = wrap,
 					Spacing = s,
 					Counts = counts,
 					DirRes = DirectionResolution << l,
@@ -540,6 +576,12 @@ public partial class RCGIManager : Node
 		_entries = entries.ToArray();
 		_linkCount = Mathf.Max(linkOffset, 1);
 		ProbeCount0 = pdOffset;
+		foreach (RegionInfo region in _regions)
+			if (region.Scrolls)
+			{
+				SetScrollBounds(region);
+				_hasScrolling = true;
+			}
 
 	}
 
@@ -643,8 +685,7 @@ public partial class RCGIManager : Node
 	private void PlaceOne(Entry e0, int i, in PlacementParams pp, out Vector3 offset, out bool keep)
 	{
 		float clearance = pp.Clearance, emClear = pp.EmClear, queryRange = pp.QueryRange, step = pp.Step;
-		var p = new Vector3(i % e0.Counts.X, (i / e0.Counts.X) % e0.Counts.Y, i / (e0.Counts.X * e0.Counts.Y));
-		Vector3 basePos = e0.Origin + p * e0.Spacing;
+		Vector3 basePos = e0.Origin + (Vector3)e0.Logical(i) * e0.Spacing;
 		offset = Vector3.Zero;
 		float d = _scene.SceneDistance(basePos, queryRange);
 		// Clear = far enough from every surface, and farther still from glowing ones (EmissiveClearance).
@@ -720,7 +761,7 @@ public partial class RCGIManager : Node
 			// Disk cache: the same grid over the same static level with the same settings places the
 			// same way (offsets + keep flags; atlas slots are numbered below).
 			string key = null;
-			if (_staticSignature != null)
+			if (_staticSignature != null && !region.Scrolls) // scrolling: placed where the camera is
 			{
 				using var kb = new RCGIDiskCache.KeyBuilder("place");
 				key = kb.Add(_staticSignature).Add(e0.Origin).Add(s).Add(e0.Counts.X).Add(e0.Counts.Y).Add(e0.Counts.Z)
@@ -966,8 +1007,9 @@ public partial class RCGIManager : Node
 			action(new Vector3I(x, y, z));
 	}
 
+	/// World box of the brick at storage brick coords `coord` (where its logical position puts it now).
 	private static Aabb BrickBounds(Entry e, Vector3I coord) =>
-		new(e.Origin + (Vector3)(coord * BrickSize) * e.Spacing - Vector3.One * (0.5f * e.Spacing), Vector3.One * (BrickSize * e.Spacing));
+		new(e.Origin + (Vector3)(e.LogicalBrick(coord) * BrickSize) * e.Spacing - Vector3.One * (0.5f * e.Spacing), Vector3.One * (BrickSize * e.Spacing));
 
 	// ---------------------------------------------------------------- growable brick pool
 
@@ -1007,6 +1049,9 @@ public partial class RCGIManager : Node
 		_bricks.Add(b);
 		_bricksByEntry[ei].Add(b);
 		_brickAt[ei][coord] = b;
+		foreach (Brick n in Neighbours(b))
+			if (n != null)
+				n.Neighbours = null; // they gain a neighbour
 		foreach (int p in b.Probes)
 			_brickOfProbe[ei][p] = b;
 		ForHashCells(b.Bounds, cell =>
@@ -1042,7 +1087,7 @@ public partial class RCGIManager : Node
 		for (int y = lo.Y; y <= hi.Y; y++)
 		for (int x = lo.X; x <= hi.X; x++)
 		{
-			var c = new Vector3I(x, y, z);
+			var c = u.StorageBrick(new Vector3I(x, y, z));
 			if (!BrickBounds(u, c).Intersects(reach))
 				continue;
 			if (!_brickAt[ui].TryGetValue(c, out Brick up))
@@ -1194,7 +1239,8 @@ public partial class RCGIManager : Node
 			Entry e0 = _entries[region.FirstEntry];
 			int o = r * 16;
 			RCGI.PutVec4(f, o + 0, region.Min, region.Blend);
-			RCGI.PutVec4(f, o + 4, region.Max, 0);
+			Vector3I wb = e0.Wrap / BrickSize; // whole bricks, 8 bits each (rc_sample)
+			RCGI.PutVec4(f, o + 4, region.Max, wb.X + 256 * wb.Y + 65536 * wb.Z);
 			RCGI.PutVec4(f, o + 8, e0.Origin, e0.Spacing);
 			RCGI.PutVec4(f, o + 12, new Vector3(e0.Counts.X, e0.Counts.Y, e0.Counts.Z), e0.PdOffset);
 		}
@@ -1294,7 +1340,7 @@ public partial class RCGIManager : Node
 		for (int z = z0; z <= z1; z++)
 		for (int y = y0; y <= y1; y++)
 		for (int x = x0; x <= x1; x++)
-			action(x + e.Counts.X * (y + e.Counts.Y * z));
+			action(e.Index(new Vector3I(x, y, z)));
 	}
 
 	// ---------------------------------------------------------------- merge masks
@@ -1539,6 +1585,7 @@ public partial class RCGIManager : Node
 		public int[] Probes;
 		public (Vector3 Offset, bool Keep)[] Results;
 		public PlacementParams Params; // made on the main thread (skeleton mesh zones snapshot)
+		public int Epoch; // the entry's ScrollEpoch when started
 	}
 
 	private System.Threading.Tasks.Task _replaceTask;
@@ -1568,7 +1615,8 @@ public partial class RCGIManager : Node
 			{
 				int[] list = [.. probes];
 				Array.Sort(list);
-				jobs.Add(new RePlaceJob { Entry = region.FirstEntry, Probes = list, Results = new (Vector3, bool)[list.Length], Params = pp });
+				jobs.Add(new RePlaceJob { Entry = region.FirstEntry, Probes = list, Results = new (Vector3, bool)[list.Length], Params = pp,
+					Epoch = e0.ScrollEpoch });
 			}
 		}
 		_replaceChanged = changed;
@@ -1593,17 +1641,31 @@ public partial class RCGIManager : Node
 	/// with new visibility maps and merge masks; probes coming on take a spare atlas slot (the atlas grows
 	/// when none is left) and, in a brick that was empty, get the brick added (AddBrick); probes going off
 	/// free theirs. Only past the hard limits (atlas texture size, ray count) is the GI rebuilt instead.
+	private static (List<int> On, HashSet<int> Off) ProbeEdits(Dictionary<Brick, (List<int> On, HashSet<int> Off)> edits, Brick b)
+	{
+		if (!edits.TryGetValue(b, out var e))
+			edits[b] = e = ([], []);
+		return e;
+	}
+
 	private void ApplyRePlace(List<(Aabb Box, bool Geometry)> changed, List<RePlaceJob> jobs)
 	{
 		bool rebuild = false;
 		int movedCount = 0, onCount = 0, offCount = 0;
 		var created = new List<Brick>();
 		var touched = new HashSet<Brick>(); // bricks whose probes moved, came on or went off
+		var probeEdits = new Dictionary<Brick, (List<int> On, HashSet<int> Off)>();
 		var changedProbes = new List<(int Entry, int Probe)>();
+		bool stale = false;
 		foreach (RePlaceJob job in jobs)
 		{
 			int e = job.Entry;
 			Entry e0 = _entries[e];
+			if (job.Epoch != e0.ScrollEpoch)
+			{
+				stale = true; // the region scrolled meanwhile: these indices now stand for other places
+				continue;
+			}
 			int[] probes = job.Probes;
 			var results = job.Results;
 			for (int k = 0; k < probes.Length; k++)
@@ -1628,24 +1690,22 @@ public partial class RCGIManager : Node
 						continue;
 					}
 					int slot = _freeSlots.Pop();
-					_probeData[gp * 4 + 3] = slot + 1;
-					var list = new List<int>(b.Probes) { i };
-					list.Sort();
-					b.Probes = list.ToArray();
-					b.Cost = (long)b.Probes.Length * e0.Dirs;
+					_probeData[gp * 4 + 3] = slot + 1 + ProbePending; // until it has light (UpdatePendingProbes)
+					_pendingProbes[gp] = _frame;
+					ProbeEdits(probeEdits, b).On.Add(i); // b.Probes rebuilt once per brick below
 					_brickOfProbe[e][i] = b;
 					touched.Add(b);
 					onCount++;
 				}
 				else if (!keep && wasOn)
 				{
-					_freeSlots.Push((int)(_probeData[gp * 4 + 3] + 0.5f) - 1);
+					_freeSlots.Push(SlotOf(gp));
 					_probeData[gp * 4 + 3] = 0f;
+					_pendingProbes.Remove(gp);
 					Brick b = _brickOfProbe[e][i];
 					if (b != null)
 					{
-						b.Probes = b.Probes.Where(p => p != i).ToArray();
-						b.Cost = (long)b.Probes.Length * e0.Dirs;
+						ProbeEdits(probeEdits, b).Off.Add(i);
 						touched.Add(b);
 					}
 					_brickOfProbe[e][i] = null;
@@ -1662,6 +1722,25 @@ public partial class RCGIManager : Node
 				changedProbes.Add((e, i));
 			}
 		}
+		foreach (var (b, (on, off)) in probeEdits)
+		{
+			var probes = new List<int>(b.Probes.Length + on.Count);
+			foreach (int p in b.Probes)
+				if (!off.Contains(p))
+					probes.Add(p);
+			probes.AddRange(on);
+			probes.Sort();
+			b.Probes = probes.ToArray();
+			b.Cost = (long)b.Probes.Length * _entries[b.Entry].Dirs;
+		}
+		if (stale)
+			foreach (var (area, geometry) in changed)
+				AddPlacementDirty(area, geometry); // placed again at the new positions
+		// Bricks that gained probes merge from the level above: make sure those bricks exist (in a
+		// scrolled region the level above may have moved past them).
+		foreach (Brick b in touched)
+			if (b != null && b.Probes.Length > 0 && !_entries[b.Entry].IsTop)
+				LinkUp(b, created);
 		if (created.Count > 0)
 			FinishNewBricks(created);
 		if (changedProbes.Count > 0)
@@ -1695,6 +1774,78 @@ public partial class RCGIManager : Node
 			GD.Print("RC: probes must come on past the GI's limits (atlas or ray storage): rebuilding the GI");
 			_scene.RequestRebuild();
 		}
+	}
+
+	private static int NeighbourIndex(int x, int y, int z) => (x + 1) + 3 * (y + 1) + 9 * (z + 1);
+
+	/// The bricks around b (itself in the middle; null where there is none), by logical position - in a
+	/// scrolled region the storage grid wraps around. Cached: cleared when the level scrolls
+	/// (ScrollEntry) or a brick is added next to it (AddBrick).
+	private Brick[] Neighbours(Brick b)
+	{
+		if (b.Neighbours != null)
+			return b.Neighbours;
+		Entry en = _entries[b.Entry];
+		Dictionary<Vector3I, Brick> at = _brickAt[b.Entry];
+		Vector3I nb = en.BrickCounts, l = en.LogicalBrick(b.Coord);
+		var arr = new Brick[27];
+		for (int z = -1; z <= 1; z++)
+		for (int y = -1; y <= 1; y++)
+		for (int x = -1; x <= 1; x++)
+		{
+			Vector3I q = l + new Vector3I(x, y, z);
+			if (q.X >= 0 && q.Y >= 0 && q.Z >= 0 && q.X < nb.X && q.Y < nb.Y && q.Z < nb.Z)
+				at.TryGetValue(en.StorageBrick(q), out arr[NeighbourIndex(x, y, z)]);
+		}
+		return b.Neighbours = arr;
+	}
+
+	/// probe_data w of a probe that is on but not lit yet (rc_common PROBE_PENDING): its atlas tiles still
+	/// hold whatever probe used the slot before, so sampling skips it until UpdatePendingProbes clears it.
+	private const float ProbePending = 4194304f;
+	private readonly Dictionary<int, ulong> _pendingProbes = []; // global level-0 probe -> frame it came on
+
+	/// Atlas slot of global level-0 probe gp (on: pending or not).
+	private int SlotOf(int gp)
+	{
+		float w = _probeData[gp * 4 + 3];
+		return (int)((w >= ProbePending ? w - ProbePending : w) + 0.5f) - 1;
+	}
+
+	/// Pending probes whose brick has been merged since they came on (its irradiance pass wrote their
+	/// light) and whose visibility map has been traced: ready to be sampled.
+	private void UpdatePendingProbes()
+	{
+		if (_pendingProbes.Count == 0)
+			return;
+		List<int> ready = null;
+		foreach (var (gp, since) in _pendingProbes)
+		{
+			int e = EntryOfGlobalProbe(gp);
+			Brick b = e >= 0 ? _brickOfProbe[e][gp - _entries[e].PdOffset] : null;
+			if (b != null && b.MergedFrame > since && b.MergedFrame <= _frame && !_visPending[gp])
+				(ready ??= []).Add(gp);
+		}
+		if (ready == null)
+			return;
+		foreach (int gp in ready)
+		{
+			_pendingProbes.Remove(gp);
+			if (_probeData[gp * 4 + 3] >= ProbePending)
+				_probeData[gp * 4 + 3] -= ProbePending;
+		}
+		UploadProbeData();
+	}
+
+	private int EntryOfGlobalProbe(int gp)
+	{
+		foreach (RegionInfo r in _regions)
+		{
+			Entry e0 = _entries[r.FirstEntry];
+			if (gp >= e0.PdOffset && gp < e0.PdOffset + e0.ProbeCount)
+				return r.FirstEntry;
+		}
+		return -1;
 	}
 
 	/// Probe data changed (RePlace): to the GPU buffer and the materials' texture.
@@ -2268,6 +2419,23 @@ public partial class RCGIManager : Node
 		}
 	}
 
+	private readonly List<Brick> _needWakes = [];
+
+	/// Wake lists the bounce wake-ups after this frame's traces will need, built together in parallel
+	/// (after a scroll dozens are missing at once; one by one they cost ~0.1 ms each on the main thread).
+	private void PrepareWakeLists()
+	{
+		float reach = Mathf.Max(BounceWakeDistance, 0f);
+		if (reach != _wakeListDistance)
+			return; // WakeForBounce rebuilds them all for the new distance
+		_needWakes.Clear();
+		foreach (Brick b in _bricks)
+			if (b.Wakes == null && b.TracedFrame == _frame && _entries[b.Entry].Level == 0)
+				_needWakes.Add(b);
+		if (_needWakes.Count > 1)
+			Parallel.ForEach(_needWakes, b => b.Wakes = BuildWakeList(b, reach));
+	}
+
 	private Brick[] BuildWakeList(Brick source, float reach)
 	{
 		// Surfaces within about a spacing of a probe sample it.
@@ -2364,6 +2532,8 @@ public partial class RCGIManager : Node
 		{
 			if (!b.Changed && sleep && b.Pending <= 0)
 				continue; // asleep (ScheduleMerges measures CamDist for the ones it needs)
+			if (b.Below.Length == 0 && _entries[b.Entry].Level > 0)
+				continue; // nothing merges from it (a scrolled region left it behind)
 			awake++;
 			b.CamDist = DistanceToAabb(cam, b.Bounds);
 			float period = _levelInterval[_entries[b.Entry].Level] * (1f + b.CamDist / falloff);
@@ -2454,6 +2624,7 @@ public partial class RCGIManager : Node
 		else if (sleep)
 		{
 			_mergePending = false; // set again by whatever flags a re-merge from here on
+			PrepareWakeLists();
 			ScheduleMerges(merged);
 			if (MergesWaiting > 0 || _skeletonMeshMergesWaiting > 0)
 				_mergePending = true;
@@ -2469,6 +2640,9 @@ public partial class RCGIManager : Node
 			MergesWaiting = 0;
 		}
 
+		foreach (List<Brick> list in merged)
+			foreach (Brick b in list)
+				b.MergedFrame = _frame;
 		traceOffsets = new int[ModeCount * n];
 		traceCounts = new int[ModeCount * n];
 		mergeOffsets = new int[n];
@@ -2482,7 +2656,6 @@ public partial class RCGIManager : Node
 		if (blurred.Length != 3 || blurred[0].Length != n)
 			blurred = _blurBricks = [new List<Brick>[n], new List<Brick>[n], new List<Brick>[n]];
 		bool blurOn = _scene.Blur > 0f;
-		int rb = (Math.Clamp(_scene.BlurRadius, 1, 4) + BrickSize - 1) / BrickSize;
 		for (int pass = 0; pass < 3; pass++)
 		{
 			blurOffsets[pass] = new int[n];
@@ -2494,10 +2667,10 @@ public partial class RCGIManager : Node
 				(lists[e] ??= []).Clear();
 			if (!blurOn || _entries[e].Level != 0 || merged[e].Count == 0)
 				continue;
-			Dictionary<Vector3I, Brick> at = _brickAt[e];
-			void Add(List<Brick> list, int stamp, Vector3I coord)
+			// Blur reaches at most one brick (BlurRadius <= 4 probes): the 3x3x3 bricks around (Neighbours).
+			void Add(List<Brick> list, int stamp, Brick nb)
 			{
-				if (at.TryGetValue(coord, out Brick nb) && nb.Stamp != stamp)
+				if (nb != null && nb.Stamp != stamp)
 				{
 					nb.Stamp = stamp;
 					list.Add(nb);
@@ -2505,18 +2678,24 @@ public partial class RCGIManager : Node
 			}
 			int sz = ++_stamp;
 			foreach (Brick b in merged[e])
-				for (int z = -rb; z <= rb; z++)
-				for (int y = -rb; y <= rb; y++)
-				for (int x = -rb; x <= rb; x++)
-					Add(blurred[2][e], sz, b.Coord + new Vector3I(x, y, z));
+				foreach (Brick nb in Neighbours(b))
+					Add(blurred[2][e], sz, nb);
 			int sy = ++_stamp;
 			foreach (Brick b in blurred[2][e])
-				for (int z = -rb; z <= rb; z++)
-					Add(blurred[1][e], sy, b.Coord + new Vector3I(0, 0, z));
+			{
+				Brick[] around = Neighbours(b);
+				Add(blurred[1][e], sy, around[NeighbourIndex(0, 0, -1)]);
+				Add(blurred[1][e], sy, b);
+				Add(blurred[1][e], sy, around[NeighbourIndex(0, 0, 1)]);
+			}
 			int sx = ++_stamp;
 			foreach (Brick b in blurred[1][e])
-				for (int y = -rb; y <= rb; y++)
-					Add(blurred[0][e], sx, b.Coord + new Vector3I(0, y, 0));
+			{
+				Brick[] around = Neighbours(b);
+				Add(blurred[0][e], sx, around[NeighbourIndex(0, -1, 0)]);
+				Add(blurred[0][e], sx, b);
+				Add(blurred[0][e], sx, around[NeighbourIndex(0, 1, 0)]);
+			}
 		}
 		int total = 0;
 		foreach (List<Brick> l in traced)
@@ -2902,14 +3081,16 @@ public partial class RCGIManager : Node
 	/// sees an ordinary (not denormal) float. rc_common.comp's c_exact() undoes it. Up to 2^30.
 	private static float ExactInt(long v) => BitConverter.Int32BitsToSingle((int)(0x40000000L | v));
 
-	/// 4 vec4 per entry; layout documented in rc_common.comp.
+	/// 5 vec4 per entry; layout documented in rc_common.comp.
+	private const int EntryFloats = 20;
 	private float[] PackEntries()
 	{
-		var f = new float[_entries.Length * 16];
+		var f = new float[_entries.Length * EntryFloats];
 		for (int i = 0; i < _entries.Length; i++)
 		{
 			Entry e = _entries[i];
-			int o = i * 16;
+			int o = i * EntryFloats;
+			RCGI.PutVec4(f, o + 16, new Vector3(e.Wrap.X, e.Wrap.Y, e.Wrap.Z), 0);
 			RCGI.PutVec4(f, o + 0, e.Origin, e.Spacing);
 			RCGI.PutVec4(f, o + 4, new Vector3(e.Counts.X, e.Counts.Y, e.Counts.Z), e.DirRes);
 			f[o + 8] = e.TStart;
@@ -3165,15 +3346,31 @@ public partial class RCGIManager : Node
 			return;
 		uint limit = (uint)Mathf.Clamp(threshold * 65535f, 1f, 65535f);
 		int n = Math.Min(_level0Bricks.Count, read.Data.Length / 4);
+		_settling.Clear();
 		for (int i = 0; i < n; i++)
 		{
 			Brick b = _level0Bricks[i];
 			// Skeleton meshes' (and smoothed) changes are left to their own settling: an animating one keeps
 			// its light changing, and waking around it would keep the whole neighbourhood re-tracing.
 			if (BinaryPrimitives.ReadUInt32LittleEndian(read.Data.AsSpan(i * 4)) > limit && b.MovingFrame + MovingSettleFrames < read.From)
-				WakeForBounce(b, SettleGenerations);
+				_settling.Add(b);
 		}
+		// Their wake lists first, in parallel (after a scroll hundreds are missing at once).
+		float reach = Mathf.Max(BounceWakeDistance, 0f);
+		if (reach == _wakeListDistance)
+		{
+			_needWakes.Clear();
+			foreach (Brick b in _settling)
+				if (b.Wakes == null)
+					_needWakes.Add(b);
+			if (_needWakes.Count > 1)
+				Parallel.ForEach(_needWakes, b => b.Wakes = BuildWakeList(b, reach));
+		}
+		foreach (Brick b in _settling)
+			WakeForBounce(b, SettleGenerations);
 	}
+
+	private readonly List<Brick> _settling = [];
 
 	/// Bounce generations per readback for a brick still converging. 1: more (2, or keeping it awake
 	/// until settled) let bricks run ahead of their neighbours and stop early with part of the old light.
@@ -3345,10 +3542,12 @@ public partial class RCGIManager : Node
 			_seenHitIdEpoch = _scene.HitIdEpoch;
 			MarkAllChanged(ModeFull);
 		}
+		ScrollRegions();
 		DetectGeometryChanges();
 		DetectLightChanges();
 		DetectSettingChanges();
 		ReadBrickChanges();
+		UpdatePendingProbes(); // before the visibility batch: a map traced this frame is in use next frame
 		int[] visBatch = TakeVisibilityBatch();
 		int[] maskList = TakeMaskBatch(out int[] maskOffsets, out int[] maskCounts);
 		long tDetect = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -3484,7 +3683,7 @@ public partial class RCGIManager : Node
 			float size = _entries[b.Entry - e.Level].Spacing * 0.12f * (1f + 0.25f * e.Level);
 			foreach (int i in b.Probes)
 			{
-				var p = e.Origin + new Vector3(i % e.Counts.X, i / e.Counts.X % e.Counts.Y, i / (e.Counts.X * e.Counts.Y)) * e.Spacing;
+				var p = e.Origin + (Vector3)e.Logical(i) * e.Spacing;
 				if (e.Level == 0)
 				{
 					int gp = (e.PdOffset + i) * 4;

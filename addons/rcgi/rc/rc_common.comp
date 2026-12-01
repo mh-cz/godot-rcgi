@@ -29,12 +29,16 @@ layout(set = 0, binding = 0, std140) uniform Params {
 }
 params;
 
-// Cascade entry table, 4 vec4 per entry (RCGIManager.BuildEntries):
-//   [0] xyz world position of probe (0,0,0), w spacing
+// Cascade entry table, 5 vec4 per entry (RCGIManager.PackEntries):
+//   [0] xyz world position of logical probe (0,0,0), w spacing
 //   [1] xyz probe counts, w direction resolution (octahedral, per side)
 //   [2] x interval start, y interval end, z first ray index (exact int, c_exact), w probe count
 //   [3] x first entry in the links buffer (c_exact), y level, z upper entry (-1 = top of its region),
 //       w first global level-0 probe (probe_data / atlas index base; level 0 only)
+//   [4] xyz wrap: storage coords = (logical coords + wrap) mod counts (camera-following regions scroll
+//       by changing it, in whole bricks; 0 elsewhere)
+// Probe indices everywhere (work lists, probe_data, links, ray storage) are storage indices; positions,
+// neighbours and bounds use logical coords (c_probe_coords / c_probe_index convert).
 layout(set = 0, binding = 5, std430) restrict readonly buffer Cascades {
 	vec4 cascade_data[];
 };
@@ -81,28 +85,34 @@ int region_count() {
 	return int(params.misc2.x + 0.5);
 }
 
+#define C_STRIDE 5
+
 vec3 c_origin(int c) {
-	return cascade_data[c * 4].xyz;
+	return cascade_data[c * C_STRIDE].xyz;
 }
 
 float c_spacing(int c) {
-	return cascade_data[c * 4].w;
+	return cascade_data[c * C_STRIDE].w;
 }
 
 ivec3 c_counts(int c) {
-	return ivec3(cascade_data[c * 4 + 1].xyz + 0.5);
+	return ivec3(cascade_data[c * C_STRIDE + 1].xyz + 0.5);
 }
 
 int c_dir_res(int c) {
-	return int(cascade_data[c * 4 + 1].w + 0.5);
+	return int(cascade_data[c * C_STRIDE + 1].w + 0.5);
 }
 
 float c_t_start(int c) {
-	return cascade_data[c * 4 + 2].x;
+	return cascade_data[c * C_STRIDE + 2].x;
 }
 
 float c_t_end(int c) {
-	return cascade_data[c * 4 + 2].y;
+	return cascade_data[c * C_STRIDE + 2].y;
+}
+
+ivec3 c_wrap(int c) {
+	return ivec3(cascade_data[c * C_STRIDE + 4].xyz + 0.5);
 }
 
 // Offsets are stored as exact integer bits (RCGIManager.ExactInt): floats lose precision past 16.7M.
@@ -111,37 +121,46 @@ int c_exact(float f) {
 }
 
 int c_brick_offset(int c) {
-	return c_exact(cascade_data[c * 4 + 2].z);
+	return c_exact(cascade_data[c * C_STRIDE + 2].z);
 }
 
 int c_probe_count(int c) {
-	return int(cascade_data[c * 4 + 2].w + 0.5);
+	return int(cascade_data[c * C_STRIDE + 2].w + 0.5);
 }
 
 int c_link_offset(int c) {
-	return c_exact(cascade_data[c * 4 + 3].x);
+	return c_exact(cascade_data[c * C_STRIDE + 3].x);
 }
 
 int c_level(int c) {
-	return int(cascade_data[c * 4 + 3].y + 0.5);
+	return int(cascade_data[c * C_STRIDE + 3].y + 0.5);
 }
 
 int c_upper(int c) {
-	return int(round(cascade_data[c * 4 + 3].z));
+	return int(round(cascade_data[c * C_STRIDE + 3].z));
 }
 
 int c_pd_offset(int c) {
-	return c_exact(cascade_data[c * 4 + 3].w);
+	return c_exact(cascade_data[c * C_STRIDE + 3].w);
 }
 
-ivec3 c_probe_coords(int c, int index) {
+// Storage coords of a probe index (where its data lives).
+ivec3 c_storage_coords(int c, int index) {
 	ivec3 n = c_counts(c);
 	return ivec3(index % n.x, (index / n.x) % n.y, index / (n.x * n.y));
 }
 
+// Logical (position) coords of a probe index.
+ivec3 c_probe_coords(int c, int index) {
+	ivec3 n = c_counts(c);
+	return (c_storage_coords(c, index) - c_wrap(c) + n) % n;
+}
+
+// Probe index of logical coords p (0 <= p < counts).
 int c_probe_index(int c, ivec3 p) {
 	ivec3 n = c_counts(c);
-	return p.x + n.x * (p.y + n.y * p.z);
+	ivec3 s = (p + c_wrap(c)) % n;
+	return s.x + n.x * (s.y + n.y * s.z);
 }
 
 vec3 c_probe_pos(int c, ivec3 p) {
@@ -158,9 +177,20 @@ vec3 probe_world(int c, int index) {
 	return c_level(c) == 0 ? p + probe_data[c_pd_offset(c) + index].xyz : p;
 }
 
+// probe_data w of a probe that is on but has no light / visibility map yet (RCGIManager: it just came
+// on, its atlas tiles still hold another probe's data): slot + 1 + this. Traced and merged like any
+// other, skipped where light is sampled until ready.
+#define PROBE_PENDING 4194304.0
+
 // Atlas slot of a global level-0 probe (only active probes have one).
 int probe_slot(int gp) {
-	return int(probe_data[gp].w + 0.5) - 1;
+	float w = probe_data[gp].w;
+	return int((w >= PROBE_PENDING ? w - PROBE_PENDING : w) + 0.5) - 1;
+}
+
+// Its light can be sampled (on, and not pending).
+bool probe_ready(vec4 pd) {
+	return pd.w > 0.5 && pd.w < PROBE_PENDING;
 }
 
 // The 8 upper-entry probes surrounding world position pos: base grid coords + trilinear weights.
@@ -304,7 +334,7 @@ layout(set = 0, binding = 22, std430) restrict readonly buffer BrickRays {
 };
 
 int ray_base(int c, int probe) {
-	ivec3 p = c_probe_coords(c, probe);
+	ivec3 p = c_storage_coords(c, probe); // bricks are stored by storage coords (wrap is in whole bricks)
 	ivec3 n = c_counts(c);
 	ivec3 nb = (n + 3) >> 2;
 	ivec3 b = p >> 2;

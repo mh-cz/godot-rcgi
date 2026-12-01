@@ -1021,7 +1021,9 @@ public partial class RCGI : Node
 		{
 			if (v.FollowCamera)
 			{
-				wanted[v] = FollowBox(v, cam, built != null && built.TryGetValue(v, out Aabb prev) ? prev : null);
+				// Placed around the camera once; from then on the GI scrolls it in place (RCGIManager.Scroll),
+				// so the camera moving never needs a rebuild.
+				wanted[v] = built != null && built.TryGetValue(v, out Aabb prev) ? prev : FollowBox(v, cam, null);
 				continue;
 			}
 			var own = new Aabb(v.Min, v.Max - v.Min);

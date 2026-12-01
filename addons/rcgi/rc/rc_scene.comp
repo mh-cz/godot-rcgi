@@ -74,7 +74,7 @@ vec4 sample_region(int e, vec3 P, vec3 N, vec3 V) {
 		ivec3 off = ivec3(i, i >> 1, i >> 2) & 1;
 		int gp = c_pd_offset(e) + c_probe_index(e, base + off);
 		vec4 pd = probe_data[gp];
-		if (pd.w < 0.5) {
+		if (!probe_ready(pd)) {
 			continue; // disabled probe
 		}
 		vec3 pp = c_probe_pos(e, base + off) + pd.xyz;
