@@ -86,14 +86,6 @@ public partial class RCGIScene : Node
 				m.Material?.SetShaderParameter(RCGISN.emission_energy, m.EmissionEnergy * _emissionScale);
 		}
 	}
-	/// Bounce light takes the colour of the surfaces it reflects off (a red wall tints the light around it).
-	/// Off = every surface reflects as grey of the same brightness, so bounce light keeps the colour of the
-	/// light that hit it. Only the GI changes: surfaces still render in their own colours. Emissive surfaces
-	/// keep their colour. Takes effect immediately (the GI relights).
-	[Export] public bool ColorTransfer = true;
-	/// Like ColorTransfer for characters (skinned meshes) only: off = their skin and clothes don't tint the
-	/// walls and floor around them; they still block and reflect light.
-	[Export] public bool CharacterColorTransfer = true;
 	/// Characters (skinned meshes) block and bounce light into the probes. Off = they only receive GI:
 	/// the probes never see them, so nothing flickers around them as they move (a probe's few rays
 	/// switch between wall and limb in single steps) and animating them costs no GI updates; their
@@ -1359,7 +1351,7 @@ public partial class RCGIScene : Node
 	}
 
 	/// GPU table (RCGITerrain.InfoStride bytes each, rcgi_geometry.comp Terrain) and heights + tile
-	/// maxima. The table is re-packed every frame (a few terrains; colours follow ColorTransfer).
+	/// maxima. The table is re-packed every frame (a few terrains; their colours can change).
 	private ulong _terrainPackFrame = ulong.MaxValue;
 	private void PackTerrains()
 	{
@@ -3057,8 +3049,7 @@ public partial class RCGIScene : Node
 				_primEmission[boxes + i] = new Color(0, 0, 0);
 				continue;
 			}
-			TracedColors(visible, m.Albedo, m.Emission, m.EmissionEnergy, out _primAlbedo[boxes + i], out _primEmission[boxes + i],
-				m.Skeleton != null);
+			TracedColors(visible, m.Albedo, m.Emission, m.EmissionEnergy, out _primAlbedo[boxes + i], out _primEmission[boxes + i]);
 		}
 		// Lights: like boxes, the ones that changed lately every frame, the others a quarter per frame.
 		var sig = new float[_localLights.Count * LightFloats];
@@ -3086,16 +3077,9 @@ public partial class RCGIScene : Node
 
 	private Color _skyTop, _skyHorizon, _skyGround;
 
-	private void TracedColors(bool visible, Color baseAlbedo, Color baseEmission, float energy, out Color albedo, out Color emission,
-		bool character = false)
+	private void TracedColors(bool visible, Color baseAlbedo, Color baseEmission, float energy, out Color albedo, out Color emission)
 	{
 		albedo = visible ? baseAlbedo : new Color(0, 0, 0);
-		if (!ColorTransfer || (character && !CharacterColorTransfer))
-		{
-			// Grey of the same (linear) luminance: same amount of bounce light, no tint.
-			float y = 0.2126f * albedo.R + 0.7152f * albedo.G + 0.0722f * albedo.B;
-			albedo = new Color(y, y, y, albedo.A);
-		}
 		float e = visible ? energy * _emissionScale : 0;
 		emission = new Color(baseEmission.R * e, baseEmission.G * e, baseEmission.B * e);
 	}
