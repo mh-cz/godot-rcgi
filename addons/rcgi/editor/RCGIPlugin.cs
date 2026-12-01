@@ -2,7 +2,7 @@
 using Godot;
 
 /// Registers the RCGIVolume gizmo (Project Settings > Plugins > "Radiance Cascades GI") and two toggles in
-/// the 3D viewport toolbar: "RC volumes" (click volume faces to select them, or not) and "GI preview"
+/// the 3D viewport toolbar: "RCGI Volumes" (click volume faces to select them, or not) and "RCGI preview"
 /// (run the GI in the editor viewport; see RCGIScene's editor preview).
 [Tool]
 public partial class RCGIPlugin : EditorPlugin
@@ -16,7 +16,7 @@ public partial class RCGIPlugin : EditorPlugin
 		AddNode3DGizmoPlugin(_gizmo);
 		_pickToggle = new Button
 		{
-			Text = "RC volumes",
+			Text = "RCGI Volumes",
 			ToggleMode = true,
 			ButtonPressed = RCGIVolume.EditorShowVolumes,
 			Flat = true,
@@ -27,7 +27,7 @@ public partial class RCGIPlugin : EditorPlugin
 		AddControlToContainer(CustomControlContainer.SpatialEditorMenu, _pickToggle);
 		_previewToggle = new Button
 		{
-			Text = "GI preview",
+			Text = "RCGI preview",
 			ToggleMode = true,
 			ButtonPressed = RCGIScene.EditorPreviewEnabled,
 			Flat = true,
@@ -90,7 +90,7 @@ public partial class RCGIPlugin : EditorPlugin
 
 	private void OnSceneChanged(Node sceneRoot) => RefreshVolumes();
 
-	/// "RC volumes": draw volumes (and take clicks on them), or only the selected one.
+	/// "RCGI Volumes": draw volumes (and take clicks on them), or only the selected one.
 	private void OnPickToggled(bool on)
 	{
 		RCGIVolume.EditorShowVolumes = on;
@@ -99,7 +99,7 @@ public partial class RCGIPlugin : EditorPlugin
 
 	private void OnSelectionChanged() => UpdateVolumes(quiet: true);
 
-	/// The editor normally redraws only on input, which would freeze the GI as it converges; while the
+	/// The editor normally redraws only on input, which would freeze the RCGI as it converges; while the
 	/// preview runs it redraws continuously (like Editor Settings > Update Continuously).
 	private void OnPreviewToggled(bool on)
 	{

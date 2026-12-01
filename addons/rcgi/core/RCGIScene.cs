@@ -117,6 +117,7 @@ public partial class RCGIScene : Node
 	[Export(PropertyHint.Range, "0,1.5,0.05")] public float CharacterOcclusion = 1f;
 
 	public enum VolumeSetupMode { RoomVolumes, CameraVolume }
+	public enum ProbesInGeometryMode { Push, TurnOff }
 
 	[ExportGroup("Volumes")]
 	/// Where the GI's probes are (each choice shows its own options below; Load Distance and Level Volume
@@ -225,6 +226,17 @@ public partial class RCGIScene : Node
 	/// stay enabled, so moving objects (characters) have probes around them anywhere they can walk.
 	/// 0 = disable all open-air probes.
 	[Export] public float KeepAboveFloor = 2.5f;
+	[ExportSubgroup("Probe placement")]
+	/// Probes inside geometry or closer to it than Clearance: Push = moved to the nearest clear spot within
+	/// MaxRelocation (more usable probes near walls and objects), Turn Off = just disabled (probes stay on
+	/// their grid; the neighbours cover the gap). Applies when the scene starts and when probes are placed
+	/// again around something that moved.
+	[Export] public ProbesInGeometryMode ProbesInGeometry = ProbesInGeometryMode.Push;
+	/// While static geometry moves (doors, objects, glass, glowing things - not characters), the probes
+	/// around it are placed again at most this often (s), so they follow it as it moves; the first change
+	/// after a quiet spell is picked up right away. Longer = less work while things move; 0 = every frame
+	/// (as fast as the placement worker keeps up).
+	[Export(PropertyHint.Range, "0,5,0.05,or_greater,suffix:s")] public float ProbeUpdateInterval = 0.25f;
 	[ExportSubgroup("Characters")]
 	/// Skinned meshes are traced as one rigid piece per bone. Bones whose piece is smaller than this (m,
 	/// longest side, at load) are merged into their parent when the parent has geometry of its own in the
@@ -279,6 +291,11 @@ public partial class RCGIScene : Node
 	[Export(PropertyHint.Range, "0,0.95,0.05")] public float LightBlur = 0.5f;
 	/// How far (m) from glowing objects and lamps Light Blur reaches.
 	[Export(PropertyHint.Range, "0,8,0.1,or_greater,suffix:m")] public float LightBlurRadius = 2f;
+	/// Smooths the GI everywhere: every probe blends with the neighbours it can see (no light through
+	/// walls), hiding the probe grid where light or shadows change faster than the probe spacing (e.g. the
+	/// shadows of a big glowing object's surroundings). Near lights the stronger of this and Light Blur
+	/// applies. 0 = off. Softens real detail too (contact shadows, light pooling in corners).
+	[Export(PropertyHint.Range, "0,0.95,0.05")] public float Blur = 0f;
 	/// Bounce light at ray hits comes from the base (lowest-priority) region containing the hit, so the
 	/// multi-bounce loop is the same everywhere and overlapping fine regions don't come out brighter.
 	/// Off = from the highest-priority region (more detail in bounces, but regions can disagree).
@@ -286,12 +303,12 @@ public partial class RCGIScene : Node
 	[ExportSubgroup("Smoothing")]
 	/// Temporal smoothing of RC's irradiance: each time a probe is updated it keeps this fraction of its
 	/// old value (0 = none; RC is deterministic, so it only smooths sudden changes). Counted per update,
-	/// not per second. With SleepWhenSettled a brick stops updating SettleUpdates + 1 updates after a
-	/// change, leaving Hysteresis^(SettleUpdates + 1) of the old light in place until something wakes it
-	/// again - keep it at about 0.5 or below unless you also raise SettleUpdates or turn sleeping off.
+	/// not per second. Bricks keep updating until the old light has faded (SettleThreshold), so higher
+	/// values only make changes take more updates to settle.
 	[Export(PropertyHint.Range, "0,0.99")] public float Hysteresis = 0f;
 	/// Settled RC bricks sleep: they are re-traced only when something near them changes, and then for
-	/// SettleUpdates bounce generations that spread the change outward, one hop per update. Levels below
+	/// SettleUpdates bounce generations that spread the change outward, one hop per update - and after
+	/// that for as long as their light still changes by more than SettleThreshold per update. Levels below
 	/// an updated brick are re-merged (no re-trace) within MergeBudget.
 	/// Off = every brick is refreshed on its UpdateIntervals period forever.
 	[Export] public bool SleepWhenSettled = true;
@@ -299,6 +316,13 @@ public partial class RCGIScene : Node
 	/// generation less, and so on. Higher = multi-bounce light travels further after a change (and
 	/// Hysteresis has more updates to converge in).
 	[Export(PropertyHint.Range, "1,16")] public int SettleUpdates = 4;
+	/// With SleepWhenSettled: a brick whose stored light is still further than this fraction from what
+	/// its latest update computed stays awake, with the bricks that see it (they bounce its light), so
+	/// multi-bounce light and Hysteresis converge fully before it sleeps (else a big change - hiding a
+	/// coloured glass block in front of a lamp - left part of the old light behind). Lower = more exact,
+	/// more updates after a change (below ~0.003 the 16-bit irradiance never quite settles); 0 = off (only
+	/// the fixed SettleUpdates generations: fast, but large changes stop part-way).
+	[Export(PropertyHint.Range, "0,0.05,0.0005")] public float SettleThreshold = 0.005f;
 	/// Bounce wake-ups only reach bricks this close (m) to an updated level-0 brick (and within their
 	/// level's ray reach): bounce light from a small change fades quickly with distance.
 	[Export(PropertyHint.Range, "0,32,0.5,or_greater")] public float BounceWakeDistance = 8f;
@@ -623,30 +647,46 @@ public partial class RCGIScene : Node
 		}
 	}
 	private List<Aabb> _sdfEmissiveBounds = [];
-	private Dictionary<Vector3I, List<int>> _emissiveGrid;
+	/// Glowing-box lookup: cell -> indices into Boxes (the list it was built from, kept with it so a
+	/// background placement never pairs a grid with a newer list).
+	private sealed class EmissiveGrid
+	{
+		public Dictionary<Vector3I, List<int>> Cells;
+		public List<Obb> Boxes;
+	}
+	private volatile EmissiveGrid _emissiveGrid;
 	private const float EmissiveGridCell = 1f, EmissiveGridReach = 1f; // m
 
 	/// Distance from p to the nearest glowing box (as placed at load), capped at maxDistance (at most
-	/// EmissiveGridReach). Thread-safe after the first call from the main thread (probe placement).
+	/// EmissiveGridReach). Thread-safe (the main thread may replace the geometry meanwhile).
 	public float EmissiveDistance(Vector3 p, float maxDistance)
 	{
-		_emissiveGrid ??= BuildEmissiveGrid();
+		EmissiveGrid grid = _emissiveGrid ?? BuildEmissiveGrid();
 		float best = MathF.Min(maxDistance, EmissiveGridReach);
 		var cell = new Vector3I(Mathf.FloorToInt(p.X / EmissiveGridCell), Mathf.FloorToInt(p.Y / EmissiveGridCell),
 			Mathf.FloorToInt(p.Z / EmissiveGridCell));
-		if (_emissiveGrid.TryGetValue(cell, out List<int> list))
+		if (grid.Cells.TryGetValue(cell, out List<int> list))
 			foreach (int i in list)
-				best = MathF.Min(best, ObbDistance(_sdfEmissive[i], p));
+				best = MathF.Min(best, ObbDistance(grid.Boxes[i], p));
 		return best;
 	}
 
 	/// Cell -> glowing boxes within EmissiveGridReach of it.
-	private Dictionary<Vector3I, List<int>> BuildEmissiveGrid()
+	private EmissiveGrid BuildEmissiveGrid()
 	{
-		var grid = new Dictionary<Vector3I, List<int>>();
-		for (int i = 0; i < _sdfEmissiveBounds.Count; i++)
+		List<Obb> boxes;
+		List<Aabb> bounds;
+		lock (_sdfGridLock)
 		{
-			Aabb b = _sdfEmissiveBounds[i].Grow(EmissiveGridReach);
+			if (_emissiveGrid is EmissiveGrid built)
+				return built;
+			boxes = _sdfEmissive;
+			bounds = _sdfEmissiveBounds;
+		}
+		var grid = new Dictionary<Vector3I, List<int>>();
+		for (int i = 0; i < bounds.Count; i++)
+		{
+			Aabb b = bounds[i].Grow(EmissiveGridReach);
 			Vector3I lo = (Vector3I)(b.Position / EmissiveGridCell).Floor(), hi = (Vector3I)(b.End / EmissiveGridCell).Floor();
 			for (int z = lo.Z; z <= hi.Z; z++)
 			for (int y = lo.Y; y <= hi.Y; y++)
@@ -658,7 +698,14 @@ public partial class RCGIScene : Node
 				l.Add(i);
 			}
 		}
-		return grid;
+		var result = new EmissiveGrid { Cells = grid, Boxes = boxes };
+		lock (_sdfGridLock)
+		{
+			// Keep it only if the geometry wasn't replaced while it was being built.
+			if (_emissiveGrid == null && ReferenceEquals(boxes, _sdfEmissive))
+				_emissiveGrid = result;
+		}
+		return result;
 	}
 	private readonly List<Light3D> _localLights = [];
 	private readonly List<ShaderMaterial> _levelMaterials = [];
@@ -1422,7 +1469,7 @@ public partial class RCGIScene : Node
 	private static bool _assemblyFresh;
 	private const string PreviewMeta = "rcgi_preview_copy"; // marks preview copies; engine-side, survives reloads
 
-	/// Whether the editor preview is on (RCGIPlugin's "GI preview" toggle). Kept on the main loop object, not in a C#
+	/// Whether the editor preview is on (RCGIPlugin's "RCGI preview" toggle). Kept on the main loop object, not in a C#
 	/// static, so it survives the assembly reload after a C# build.
 	public static bool EditorPreviewEnabled
 	{
@@ -1597,7 +1644,7 @@ public partial class RCGIScene : Node
 	{
 		var sb = new System.Text.StringBuilder();
 		sb.Append(Cascades).Append(DirectionResolution).Append(IntervalFactor).Append(IntervalScale)
-			.Append(VisibilityResolution).Append(Clearance).Append(MaxRelocation).Append(FarFromSurface)
+			.Append(VisibilityResolution).Append(Clearance).Append(MaxRelocation).Append(ProbesInGeometry).Append(FarFromSurface)
 			.Append(KeepAboveFloor).Append(EmissiveClearance).Append(AutoProbeBudget).Append(TriangleCapacity)
 			.Append(MinBonePieceSize).Append(MergeLeafBones).Append(LevelPath).Append(SunPath).Append(WorldEnvironmentPath)
 			.Append(VolumeSetup).Append(CameraVolumeSize).Append(CameraVolumeSpacing).Append(CameraVolumeStep)
@@ -2514,30 +2561,31 @@ public partial class RCGIScene : Node
 	/// only compares distances with clearances and the far-from-surface limit). Thread-safe.
 	public float SceneDistance(Vector3 p, float maxDistance)
 	{
-		if (_sdfGrid == null)
-			BuildSdfGrid();
-		Vector3 lo = (p - Vector3.One * maxDistance - _sdfGridMin) / SdfGridCell;
-		Vector3 hi = (p + Vector3.One * maxDistance - _sdfGridMin) / SdfGridCell;
-		int x0 = Math.Max(0, (int)Mathf.Floor(lo.X)), x1 = Math.Min(_sdfGridDims.X - 1, (int)Mathf.Floor(hi.X));
-		int y0 = Math.Max(0, (int)Mathf.Floor(lo.Y)), y1 = Math.Min(_sdfGridDims.Y - 1, (int)Mathf.Floor(hi.Y));
-		int z0 = Math.Max(0, (int)Mathf.Floor(lo.Z)), z1 = Math.Min(_sdfGridDims.Z - 1, (int)Mathf.Floor(hi.Z));
+		// One read of each: the main thread may swap in new geometry while a placement worker runs.
+		SdfGrid g = _sdfGrid ?? BuildSdfGrid();
+		Vector3 lo = (p - Vector3.One * maxDistance - g.Min) / SdfGridCell;
+		Vector3 hi = (p + Vector3.One * maxDistance - g.Min) / SdfGridCell;
+		int x0 = Math.Max(0, (int)Mathf.Floor(lo.X)), x1 = Math.Min(g.Dims.X - 1, (int)Mathf.Floor(hi.X));
+		int y0 = Math.Max(0, (int)Mathf.Floor(lo.Y)), y1 = Math.Min(g.Dims.Y - 1, (int)Mathf.Floor(hi.Y));
+		int z0 = Math.Max(0, (int)Mathf.Floor(lo.Z)), z1 = Math.Min(g.Dims.Z - 1, (int)Mathf.Floor(hi.Z));
 		float best = maxDistance;
 		foreach (TerrainSource t in _terrainSnapshot)
 			best = MathF.Min(best, t.Terrain.Distance(p));
-		best = MathF.Min(best, _meshSdf.Distance(p, best));
+		RCGIMeshSdf meshSdf = _meshSdf;
+		best = MathF.Min(best, meshSdf.Distance(p, best));
 		// Big boxes (floors, walls) sit in many cells: test each box once.
-		Span<ulong> seen = stackalloc ulong[(_sdfBoxes.Count + 63) / 64];
+		Span<ulong> seen = stackalloc ulong[(g.Boxes.Count + 63) / 64];
 		for (int z = z0; z <= z1; z++)
 		for (int y = y0; y <= y1; y++)
 		for (int x = x0; x <= x1; x++)
 		{
-			foreach (int i in _sdfGrid[x + _sdfGridDims.X * (y + _sdfGridDims.Y * z)])
+			foreach (int i in g.Cells[x + g.Dims.X * (y + g.Dims.Y * z)])
 			{
 				ulong bit = 1UL << (i & 63);
 				if ((seen[i >> 6] & bit) != 0)
 					continue;
 				seen[i >> 6] |= bit;
-				best = MathF.Min(best, ObbDistance(_sdfBoxes[i], p));
+				best = MathF.Min(best, ObbDistance(g.Boxes[i], p));
 			}
 		}
 		return best;
@@ -2557,25 +2605,32 @@ public partial class RCGIScene : Node
 	}
 
 	private const float SdfGridCell = 2f; // m
-	private int[][] _sdfGrid;
-	private Vector3 _sdfGridMin;
-	private Vector3I _sdfGridDims;
+	/// Box lookup for SceneDistance, with the box list it indexes (kept together: see EmissiveGrid).
+	private sealed class SdfGrid
+	{
+		public int[][] Cells;
+		public Vector3 Min;
+		public Vector3I Dims;
+		public List<Obb> Boxes;
+	}
+	private volatile SdfGrid _sdfGrid;
 	private readonly object _sdfGridLock = new();
 
 	/// Each box (its world AABB) is listed in every grid cell it overlaps. A box outside the cells a
 	/// query covers is farther than the query's range, so skipping it never changes the result.
-	private void BuildSdfGrid()
+	private SdfGrid BuildSdfGrid()
 	{
 		lock (_sdfGridLock)
 		{
-			if (_sdfGrid != null)
-				return;
-			var boxLo = new Vector3[_sdfBoxes.Count];
-			var boxHi = new Vector3[_sdfBoxes.Count];
+			if (_sdfGrid is SdfGrid built)
+				return built;
+			List<Obb> boxes = _sdfBoxes; // the list this grid indexes
+			var boxLo = new Vector3[boxes.Count];
+			var boxHi = new Vector3[boxes.Count];
 			Vector3 min = Vector3.Inf, max = -Vector3.Inf;
-			for (int i = 0; i < _sdfBoxes.Count; i++)
+			for (int i = 0; i < boxes.Count; i++)
 			{
-				Obb b = _sdfBoxes[i];
+				Obb b = boxes[i];
 				Basis toWorld = b.InvRotation.Transposed();
 				Vector3 half = new Vector3(
 					Mathf.Abs(toWorld.X.X) * b.Half.X + Mathf.Abs(toWorld.Y.X) * b.Half.Y + Mathf.Abs(toWorld.Z.X) * b.Half.Z,
@@ -2586,26 +2641,25 @@ public partial class RCGIScene : Node
 				min = min.Min(boxLo[i]);
 				max = max.Max(boxHi[i]);
 			}
-			if (_sdfBoxes.Count == 0)
+			if (boxes.Count == 0)
 				min = max = Vector3.Zero;
-			_sdfGridMin = min;
-			_sdfGridDims = new Vector3I(
+			var dims = new Vector3I(
 				Math.Max(1, (int)Mathf.Ceil((max.X - min.X) / SdfGridCell)),
 				Math.Max(1, (int)Mathf.Ceil((max.Y - min.Y) / SdfGridCell)),
 				Math.Max(1, (int)Mathf.Ceil((max.Z - min.Z) / SdfGridCell)));
-			var lists = new List<int>[_sdfGridDims.X * _sdfGridDims.Y * _sdfGridDims.Z];
-			for (int i = 0; i < _sdfBoxes.Count; i++)
+			var lists = new List<int>[dims.X * dims.Y * dims.Z];
+			for (int i = 0; i < boxes.Count; i++)
 			{
 				Vector3 lo = (boxLo[i] - min) / SdfGridCell, hi = (boxHi[i] - min) / SdfGridCell;
-				for (int z = Math.Max(0, (int)lo.Z); z <= Math.Min(_sdfGridDims.Z - 1, (int)hi.Z); z++)
-				for (int y = Math.Max(0, (int)lo.Y); y <= Math.Min(_sdfGridDims.Y - 1, (int)hi.Y); y++)
-				for (int x = Math.Max(0, (int)lo.X); x <= Math.Min(_sdfGridDims.X - 1, (int)hi.X); x++)
-					(lists[x + _sdfGridDims.X * (y + _sdfGridDims.Y * z)] ??= []).Add(i);
+				for (int z = Math.Max(0, (int)lo.Z); z <= Math.Min(dims.Z - 1, (int)hi.Z); z++)
+				for (int y = Math.Max(0, (int)lo.Y); y <= Math.Min(dims.Y - 1, (int)hi.Y); y++)
+				for (int x = Math.Max(0, (int)lo.X); x <= Math.Min(dims.X - 1, (int)hi.X); x++)
+					(lists[x + dims.X * (y + dims.Y * z)] ??= []).Add(i);
 			}
 			var grid = new int[lists.Length][];
 			for (int c = 0; c < lists.Length; c++)
 				grid[c] = lists[c]?.ToArray() ?? [];
-			_sdfGrid = grid;
+			return _sdfGrid = new SdfGrid { Cells = grid, Min = min, Dims = dims, Boxes = boxes };
 		}
 	}
 

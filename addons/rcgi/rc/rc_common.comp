@@ -25,7 +25,7 @@ layout(set = 0, binding = 0, std140) uniform Params {
 	            // z bounce light from the base (lowest-priority) region only,
 	            // w character clearance (fraction of the cascade's spacing; see rcgi_geometry geo_dynamic_min_t)
 	vec4 counts; // x traced primitives (boxes + mesh instances), y terrains, z emitters, w transparent primitives
-	vec4 blur; // x light blur strength (0..1), y its radius (m) around glowing objects and lamps
+	vec4 blur; // x light blur strength (0..1), y its radius (m) around glowing objects and lamps, z overall blur (0..1)
 }
 params;
 

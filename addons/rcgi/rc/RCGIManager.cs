@@ -1,6 +1,8 @@
 using Godot;
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
+using System.Threading;
 using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -53,6 +55,7 @@ public partial class RCGIManager : Node
 	public int VisibilityResolution { get; private set; }
 	public float Clearance { get; private set; }
 	public float MaxRelocation { get; private set; }
+	public RCGIScene.ProbesInGeometryMode ProbesInGeometry { get; private set; }
 	public float FarFromSurface { get; private set; }
 	public float KeepAboveFloor { get; private set; }
 	public float EmissiveClearance { get; private set; }
@@ -235,6 +238,7 @@ public partial class RCGIManager : Node
 		public ulong LastUpdate;
 		public bool Changed; // something near it changed: update first
 		public int Pending; // bounce generations still to run (0 = asleep, when SleepWhenSettled)
+		public int Level0Slot = -1; // level 0: index in _level0Bricks / the brick change buffer
 		public int Mode = ModeBounce; // cheapest trace mode that covers what changed (ModeFull/Relight/Bounce)
 		public int MergeGen; // > 0: re-merge needed (an upper level or its merge masks changed); generation
 		public int UpdateGen; // generation of this frame's trace
@@ -305,6 +309,13 @@ public partial class RCGIManager : Node
 	private RenderingDevice _rd;
 	private Rid _paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer;
 	private Rid _instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer, _emitterBuffer, _tbvhBuffer, _tbvhPrimBuffer, _rayTransBuffer, _blurCacheBuffer;
+	// Settling (ReadBrickChanges): per global level-0 probe its brick slot, per level-0 brick its change.
+	private Rid _brickOfProbeBuffer, _brickChangeBuffer;
+	private Brick[] _level0Bricks = [];
+	private BrickChangeData _brickChanges; // latest readback (render thread -> main thread, Interlocked)
+	private int _brickChangeReading; // 1 while a readback is in flight (render thread only)
+	private ulong _brickChangeFrom; // render thread: _frame the current collection window started at
+	private sealed record BrickChangeData(byte[] Data, ulong From, ulong To); // window [From, To) in _frame
 	private const int GeoBuffers = 13;
 	private uint[] _geoCaps = new uint[GeoBuffers];
 	private byte[] _sentLights;
@@ -355,6 +366,7 @@ public partial class RCGIManager : Node
 		VisibilityResolution = _scene.VisibilityResolution;
 		Clearance = _scene.Clearance;
 		MaxRelocation = _scene.MaxRelocation;
+		ProbesInGeometry = _scene.ProbesInGeometry;
 		FarFromSurface = _scene.FarFromSurface;
 		KeepAboveFloor = _scene.KeepAboveFloor;
 		EmissiveClearance = _scene.EmissiveClearance;
@@ -597,6 +609,7 @@ public partial class RCGIManager : Node
 	private readonly struct PlacementParams
 	{
 		public readonly float Spacing, Clearance, FarLimit, QueryRange, Step, EmClear, KeepAboveFloor;
+		public readonly bool Push; // RCGIScene.ProbesInGeometry
 
 		public PlacementParams(RCGIManager m, Entry e0)
 		{
@@ -608,6 +621,7 @@ public partial class RCGIManager : Node
 			Step = Spacing * m.MaxRelocation / 2f;
 			EmClear = Mathf.Min(m.EmissiveClearance * Spacing, 1f);
 			KeepAboveFloor = m.KeepAboveFloor;
+			Push = m.ProbesInGeometry == RCGIScene.ProbesInGeometryMode.Push;
 		}
 
 		/// How far a geometry change can affect placement (relocation search + clearances).
@@ -629,6 +643,11 @@ public partial class RCGIManager : Node
 
 		if (Score(basePos, d) < 1f)
 		{
+			if (!pp.Push)
+			{
+				keep = false; // Turn Off: too close to (or inside) geometry - leave it on its grid point, disabled
+				return;
+			}
 			// Closest candidate (5x5x5 within MaxRelocation) that is clear, else the clearest one.
 			float bestLenSq = float.MaxValue, fallbackScore = Score(basePos, d);
 			Vector3 bestOff = Vector3.Zero, fallbackOff = Vector3.Zero;
@@ -685,7 +704,8 @@ public partial class RCGIManager : Node
 			{
 				using var kb = new RCGIDiskCache.KeyBuilder("place");
 				key = kb.Add(_staticSignature).Add(e0.Origin).Add(s).Add(e0.Counts.X).Add(e0.Counts.Y).Add(e0.Counts.Z)
-					.Add(clearance).Add(farLimit).Add(step).Add(emClear).Add(KeepAboveFloor).Finish();
+					.Add(clearance).Add(farLimit).Add(step).Add(emClear).Add(KeepAboveFloor)
+					.Add((int)ProbesInGeometry).Finish();
 				byte[] cached = RCGIDiskCache.Load("place", key);
 				if (cached != null && cached.Length == 4 + e0.ProbeCount * 16)
 				{
@@ -1167,7 +1187,6 @@ public partial class RCGIManager : Node
 				if (_prevAlive[k] && !first && (isBox || meshes[m].Skeleton == null))
 				{
 					_placementDirty = _placementDirty?.Merge(_prevBounds[k]) ?? _prevBounds[k];
-					_placementIdle = 0;
 				}
 				_prevAlive[k] = false;
 				continue;
@@ -1227,7 +1246,6 @@ public partial class RCGIManager : Node
 					{
 						Aabb area = _prevAlive[k] ? _prevBounds[k].Merge(bounds) : bounds;
 						_placementDirty = _placementDirty?.Merge(area) ?? area;
-						_placementIdle = 0;
 					}
 				}
 				// A glowing object that changed in any way (the scene stamped it): its light at every probe
@@ -1271,8 +1289,12 @@ public partial class RCGIManager : Node
 			_replaceTask = null;
 			ApplyRePlace(zoneChanged, jobs);
 		}
-		if (_replaceTask == null && _placementDirty is Aabb dirty && ++_placementIdle >= RePlaceAfterIdleFrames)
+		// While geometry keeps moving, re-place at most every ProbeUpdateInterval (the first change after a
+		// quiet spell goes right away); whatever moved since is picked up by the next one.
+		if (_replaceTask == null && _placementDirty is Aabb dirty
+			&& Time.GetTicksMsec() - _lastRePlaceMs >= (ulong)(Mathf.Max(_scene.ProbeUpdateInterval, 0f) * 1000f))
 		{
+			_lastRePlaceMs = Time.GetTicksMsec();
 			_placementDirty = null;
 			StartRePlace(dirty);
 		}
@@ -1289,7 +1311,7 @@ public partial class RCGIManager : Node
 	private Aabb _replaceChanged;
 	private List<RePlaceJob> _replaceJobs;
 
-	/// Probe placement around static geometry that moved (once it has been still RePlaceAfterIdleFrames),
+	/// Probe placement around static geometry that moved (at most every RCGIScene.ProbeUpdateInterval while it moves),
 	/// computed on a worker from the current geometry; ApplyRePlace takes the result a frame or two later.
 	private void StartRePlace(Aabb changed)
 	{
@@ -1442,8 +1464,7 @@ public partial class RCGIManager : Node
 	private readonly Stack<int> _freeSlots = new(); // unused irradiance / visibility atlas slots
 	private Dictionary<Vector3I, Brick>[] _brickAt = []; // per entry: brick grid cell -> brick
 	private Aabb? _placementDirty; // static geometry changed here since the last RePlace
-	private int _placementIdle; // frames since it last grew
-	private const int RePlaceAfterIdleFrames = 15;
+	private ulong _lastRePlaceMs; // when the last RePlace started (RCGIScene.ProbeUpdateInterval counts from here)
 	private static bool Glows(Color emission) => emission.R + emission.G + emission.B > 0f;
 
 	/// A glowing object moved / changed / came / went: the emitter light the irradiance pass caches per
@@ -1679,9 +1700,16 @@ public partial class RCGIManager : Node
 		if (_prevClearance >= 0f && !Mathf.IsEqualApprox(CharacterClearance, _prevClearance))
 			MarkAllChanged(ModeFull);
 		_prevClearance = CharacterClearance;
+		// Blur weights and neighbour masks are cached per probe and redone when its light changes
+		// (rc_irradiance): relight everything so a new blur setting reaches every probe.
+		var blur = new Vector3(_scene.LightBlur, _scene.LightBlurRadius, _scene.Blur);
+		if (_prevBlur is Vector3 pb && !pb.IsEqualApprox(blur))
+			MarkAllChanged(ModeRelight);
+		_prevBlur = blur;
 	}
 
 	private float _prevClearance = -1f;
+	private Vector3? _prevBlur;
 
 	/// Lamps and the sun: a change relights the bricks that can see the affected area.
 	private void DetectLightChanges()
@@ -2293,6 +2321,7 @@ public partial class RCGIManager : Node
 			U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer),
 			U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer),
 			U(Ssbo, 27, _emitterBuffer), U(Img, 28, _emitTex), U(Ssbo, 8, _lightBuffer), U(Ssbo, 32, _blurCacheBuffer),
+			U(Ssbo, 33, _brickOfProbeBuffer), U(Ssbo, 34, _brickChangeBuffer),
 		], _irrShader, 0);
 	}
 
@@ -2371,6 +2400,35 @@ public partial class RCGIManager : Node
 		// Per level-0 probe: light blur weight + neighbour mask (rc_irradiance), recomputed with emitter light.
 		_blurCacheBuffer = _rd.StorageBufferCreate((uint)(Math.Max(ProbeCount0, 1) * 4));
 		_rd.BufferClear(_blurCacheBuffer, 0, (uint)(Math.Max(ProbeCount0, 1) * 4));
+		// Settling: level-0 probe -> its brick's slot in _level0Bricks (by grid cell: probes that come on
+		// later belong to the same bricks), and the bricks' change maxima the irradiance pass writes.
+		var level0 = new List<Brick>();
+		var brickOf = new uint[Math.Max(ProbeCount0, 1)];
+		Array.Fill(brickOf, 0xFFFFFFFFu);
+		for (int e = 0; e < _entries.Length; e++)
+		{
+			if (_entries[e].Level != 0)
+				continue;
+			Entry en = _entries[e];
+			for (int i = 0; i < en.ProbeCount; i++)
+			{
+				var c = new Vector3I(i % en.Counts.X, i / en.Counts.X % en.Counts.Y, i / (en.Counts.X * en.Counts.Y));
+				if (!_brickAt[e].TryGetValue(c / BrickSize, out Brick b))
+					continue;
+				if (b.Level0Slot < 0)
+				{
+					b.Level0Slot = level0.Count;
+					level0.Add(b);
+				}
+				brickOf[en.PdOffset + i] = (uint)b.Level0Slot;
+			}
+		}
+		_level0Bricks = level0.ToArray();
+		var brickOfBytes = new byte[brickOf.Length * 4];
+		Buffer.BlockCopy(brickOf, 0, brickOfBytes, 0, brickOfBytes.Length);
+		_brickOfProbeBuffer = _rd.StorageBufferCreate((uint)brickOfBytes.Length, brickOfBytes);
+		_brickChangeBuffer = _rd.StorageBufferCreate((uint)(Math.Max(_level0Bricks.Length, 1) * 4));
+		_rd.BufferClear(_brickChangeBuffer, 0, (uint)(Math.Max(_level0Bricks.Length, 1) * 4));
 		// Per ray: transmittance of transparent objects on its interval (rc_trace); written by full traces.
 		_rayTransBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
 		foreach (Rid b in new[] { _hitBuffer, _directBuffer, _rawBuffer, _mergedBuffer, _rayTransBuffer })
@@ -2517,7 +2575,7 @@ public partial class RCGIManager : Node
 		return b;
 	}
 
-	private void Dispatch(byte[] paramsData, byte[] boxData, byte[] instanceData, byte[] bvhData, byte[] bvhPrimData,
+	private void Dispatch(ulong frame, byte[] paramsData, byte[] boxData, byte[] instanceData, byte[] bvhData, byte[] bvhPrimData,
 		byte[] blasData, byte[] triData, byte[] hitPageData, byte[] terrainData, byte[] terrainHeightData, byte[] emitterData, byte[] tbvhData, byte[] tbvhPrimData, byte[] lightData, int[] visBatch,
 		int[] maskList, int[] maskOffsets, int[] maskCounts, byte[] workList, int workLength, int[] traceOffsets, int[] traceCounts,
 		int[] mergeOffsets, int[] mergeCounts)
@@ -2633,7 +2691,48 @@ public partial class RCGIManager : Node
 		}
 		_rd.ComputeListEnd();
 		_rd.CaptureTimestamp("rc_irradiance");
+		// Settling: hand this frame's brick changes to the main thread (a few KB, no stall), then start
+		// collecting the next frames'. While one readback is in flight the maxima keep accumulating.
+		if (_brickChangeReading == 0 && _level0Bricks.Length > 0)
+		{
+			_brickChangeReading = 1;
+			uint size = (uint)(_level0Bricks.Length * 4);
+			ulong from = _brickChangeFrom, to = frame + 1;
+			_brickChangeFrom = to;
+			_rd.BufferGetDataAsync(_brickChangeBuffer, Callable.From<byte[]>(data =>
+			{
+				Interlocked.Exchange(ref _brickChanges, new BrickChangeData(data, from, to));
+				_brickChangeReading = 0;
+			}), 0, size);
+			_rd.BufferClear(_brickChangeBuffer, 0, size);
+		}
 	}
+
+	/// Settling past SettleUpdates: a level-0 brick whose light still moved by more than SettleThreshold
+	/// in an update (read back from rc_irradiance, a few frames late) is still converging - its bounce
+	/// light, or its Hysteresis catching up - so it and the bricks that see it get SettleGenerations more
+	/// bounce generations. All still-moving bricks advance together, one batch per readback: a brick
+	/// kept updating on its own just followed its neighbours' stale light, looked settled and stopped
+	/// early. Smoothed changes (characters, moving lights) are left to their own settling.
+	private void ReadBrickChanges()
+	{
+		BrickChangeData read = Interlocked.Exchange(ref _brickChanges, null);
+		float threshold = _scene.SettleThreshold;
+		if (read == null || !SleepWhenSettled || threshold <= 0f)
+			return;
+		uint limit = (uint)Mathf.Clamp(threshold * 65535f, 1f, 65535f);
+		int n = Math.Min(_level0Bricks.Length, read.Data.Length / 4);
+		for (int i = 0; i < n; i++)
+		{
+			Brick b = _level0Bricks[i];
+			if (BinaryPrimitives.ReadUInt32LittleEndian(read.Data.AsSpan(i * 4)) > limit && b.SmoothUntil < _frame)
+				WakeForBounce(b, SettleGenerations);
+		}
+	}
+
+	/// Bounce generations per readback for a brick still converging. 1: more (2, or keeping it awake
+	/// until settled) let bricks run ahead of their neighbours and stop early with part of the old light.
+	private const int SettleGenerations = 1;
 
 	private void UploadInts(Rid buffer, int[] values)
 	{
@@ -2764,6 +2863,7 @@ public partial class RCGIManager : Node
 		DetectGeometryChanges();
 		DetectLightChanges();
 		DetectSettingChanges();
+		ReadBrickChanges();
 		int[] visBatch = TakeVisibilityBatch();
 		int[] maskList = TakeMaskBatch(out int[] maskOffsets, out int[] maskCounts);
 		long tDetect = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -2817,7 +2917,8 @@ public partial class RCGIManager : Node
 		CpuScheduleMs = Mathf.Lerp(CpuScheduleMs, (float)((tSchedule - tDetect) * toMs), TimingSmoothing);
 		CpuPackMs = Mathf.Lerp(CpuPackMs, (float)((tEnd - tSchedule) * toMs), TimingSmoothing);
 		CpuMs = Mathf.Lerp(CpuMs, cpuMs, TimingSmoothing);
-		RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(paramsData, boxData, instanceData, bvhData, bvhPrimData, blasData, triData, hitPageData, terrainData, terrainHeightData, emitterData, tbvhData, tbvhPrimData, lightData, visBatch,
+		ulong frame = _frame;
+		RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(frame, paramsData, boxData, instanceData, bvhData, bvhPrimData, blasData, triData, hitPageData, terrainData, terrainHeightData, emitterData, tbvhData, tbvhPrimData, lightData, visBatch,
 			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts)));
 	}
 
@@ -2853,6 +2954,7 @@ public partial class RCGIManager : Node
 		f[39] = _scene.TransparentCount;
 		f[40] = Mathf.Clamp(_scene.LightBlur, 0f, 0.95f);
 		f[41] = Mathf.Max(_scene.LightBlurRadius, 0f);
+		f[42] = Mathf.Clamp(_scene.Blur, 0f, 0.95f);
 		return RCGIScene.ToBytes(f);
 	}
 
@@ -2892,6 +2994,7 @@ public partial class RCGIManager : Node
 		_traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader,
 		_paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer,
 		_instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer, _emitterBuffer, _tbvhBuffer, _tbvhPrimBuffer, _rayTransBuffer, _blurCacheBuffer,
+		_brickOfProbeBuffer, _brickChangeBuffer,
 		_hitBuffer, _directBuffer,
 		_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer, _brickRayBuffer,
 		_irrTex, _visTex, _emitTex, _linearSampler, _nearestSampler,

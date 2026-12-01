@@ -54,6 +54,18 @@ layout(set = 0, binding = 32, std430) restrict buffer BlurCache {
 	uint blur_cache[];
 };
 
+// Settling (RCGIManager.ReadBrickChanges): per global level-0 probe its brick's slot (0xFFFFFFFF: none),
+// and per brick the largest relative difference between a probe's newest unsmoothed irradiance and
+// what it had stored (x 65535), read back by the CPU to keep bricks whose light is still converging awake.
+layout(set = 0, binding = 33, std430) restrict readonly buffer BrickOfProbe {
+	uint brick_of_probe[];
+};
+layout(set = 0, binding = 34, std430) restrict buffer BrickChange {
+	uint brick_change[];
+};
+// Irradiance below this (linear, / PI units) is dark enough that relative changes there don't matter.
+#define CHANGE_FLOOR 0.02
+
 // Lamps (rc_scene Light layout, 4 vec4 each: position + range first), for the blur's distance to lights.
 layout(set = 0, binding = 8, std430) restrict readonly buffer Lights {
 	vec4 light_data[];
@@ -166,31 +178,37 @@ void main() {
 	}
 	// Light blur: how near a light this probe is (one thread), and which face neighbours it can blend
 	// with (six threads: active, and in clear sight - no light through walls).
-	float blur_strength = params.blur.x, blur_radius = params.blur.y;
+	// Overall blur (params.blur.z) everywhere; near lights the stronger of it and the light blur.
+	float blur_strength = params.blur.x, blur_radius = params.blur.y, blur_all = params.blur.z;
+	bool light_blur = blur_strength > 0.0 && blur_radius > 0.0;
+	bool blur_on = light_blur || blur_all > 0.0;
 	int gp_self = c_pd_offset(c) + probe;
-	if (live && blur_strength > 0.0 && blur_radius > 0.0 && !relit) {
+	if (live && blur_on && !relit) {
 		// Cached: weight and neighbour mask from the last time this probe's light changed.
 		uint cached = blur_cache[gp_self];
 		if (texel == 6) {
-			s_blur[slot] = blur_strength * float(cached & 0xFFu) / 255.0;
+			s_blur[slot] = max(blur_all, blur_strength * float(cached & 0xFFu) / 255.0);
 		}
 		if (texel < 6 && ((cached >> (8u + uint(texel))) & 1u) != 0u) {
 			ivec3 dstep = ivec3(0);
 			dstep[texel >> 1] = (texel & 1) == 0 ? -1 : 1;
 			s_nb_tile[slot * 6 + texel] = probe_tile(c_pd_offset(c) + c_probe_index(c, c_probe_coords(c, probe) + dstep));
 		}
-	} else if (live && blur_strength > 0.0 && blur_radius > 0.0) {
+	} else if (live && blur_on) {
 		vec3 o = probe_world(c, probe);
 		if (texel == 6) {
-			float d = 1e30;
-			for (int k = 0; k < emitter_count(); k++) {
-				d = min(d, emitter_distance(emitters[k], o));
+			float near = 0.0;
+			if (light_blur) {
+				float d = 1e30;
+				for (int k = 0; k < emitter_count(); k++) {
+					d = min(d, emitter_distance(emitters[k], o));
+				}
+				for (int l = 0; l < light_count(); l++) {
+					d = min(d, distance(o, light_data[l * 4].xyz));
+				}
+				near = clamp(1.0 - d / blur_radius, 0.0, 1.0);
 			}
-			for (int l = 0; l < light_count(); l++) {
-				d = min(d, distance(o, light_data[l * 4].xyz));
-			}
-			float near = clamp(1.0 - d / blur_radius, 0.0, 1.0);
-			s_blur[slot] = blur_strength * near;
+			s_blur[slot] = max(blur_all, blur_strength * near);
 			atomicAnd(blur_cache[gp_self], ~0xFFu);
 			atomicOr(blur_cache[gp_self], uint(near * 255.0 + 0.5));
 		}
@@ -270,5 +288,19 @@ void main() {
 	float hysteresis = float((item >> 24) & 0xFF) / 255.0;
 	vec4 prev = imageLoad(irradiance_atlas, coord);
 	float h = prev.a > 0.0 ? hysteresis : 0.0;
-	imageStore(irradiance_atlas, coord, vec4(mix(result, prev.rgb, h), valid));
+	vec3 stored = mix(result, prev.rgb, h);
+	imageStore(irradiance_atlas, coord, vec4(stored, valid));
+	if (prev.a > 0.0 && valid > 0.0) {
+		// How far this update's (unsmoothed) result is from the light stored before it: covers both what
+		// hysteresis still holds back and bounce light still moving between bricks. Not the step taken
+		// (with hysteresis only part of it), nor the gap left after it (small without hysteresis even
+		// while the bounce light keeps changing).
+		vec3 d = abs(result - prev.rgb);
+		vec3 top = max(result, prev.rgb);
+		float rel = max(d.r, max(d.g, d.b)) / max(max(top.r, max(top.g, top.b)), CHANGE_FLOOR);
+		uint bi = brick_of_probe[gp_self];
+		if (rel > 0.002 && bi != 0xFFFFFFFFu) {
+			atomicMax(brick_change[bi], uint(min(rel, 1.0) * 65535.0));
+		}
+	}
 }

@@ -3,7 +3,7 @@ using Godot;
 using System.Collections.Generic;
 
 /// RCGIVolume gizmo:
-/// - click a volume's box (its faces or outline) in the 3D view to select it; the "RC volumes" toggle in
+/// - click a volume's box (its faces or outline) in the 3D view to select it; the "RCGI Volumes" toggle in
 ///   the 3D toolbar hides volumes (and their clicks) except the selected one;
 /// - a selected volume shows tinted faces and six face dots: drag a dot to move that face (the opposite
 ///   one stays), hold Ctrl to snap it to a 0.25 m grid; undoable.
@@ -33,7 +33,7 @@ public partial class RCGIVolumeGizmoPlugin : EditorNode3DGizmoPlugin
 	{
 		gizmo.Clear();
 		if (gizmo.GetNode3D() is not RCGIVolume v || !v.EditorDrawn())
-			return; // "RC volumes" off: only the selected volume is drawn and clickable
+			return; // "RCGI Volumes" off: only the selected volume is drawn and clickable
 
 		// The region is axis-aligned in world space and ignores node rotation/scale; gizmo geometry is in
 		// node-local space, so world offsets are mapped through the inverse basis.

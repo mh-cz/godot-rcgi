@@ -27,14 +27,14 @@ Real-time global illumination for Redot / Godot 4 (C#, Forward+ or Mobile render
    add volumes freely; Ctrl+Z undoes the generation.
 
 Editing volumes in the 3D view (plugin enabled):
-- click a volume's box to select it; the **RC volumes** toggle in the 3D toolbar hides all volumes
+- click a volume's box to select it; the **RCGI Volumes** toggle in the 3D toolbar hides all volumes
   (outlines, probe dots, clicks) except the selected one - select others in the scene tree;
 - a selected volume shows tinted faces and six dots: drag a dot to move that face, the opposite face
   stays; hold **Ctrl** to snap the face to 0.25 m. Ctrl+Z undoes.
 - **Show Probes** on a volume draws a dot at every level-0 probe position (its probe density); very
   large volumes show every n-th probe.
 
-GI in the editor: the **GI preview** toggle in the 3D toolbar runs the GI in the editor viewport, live -
+GI in the editor: the **RCGI preview** toggle in the 3D toolbar runs the GI in the editor viewport, live -
 move lights, boxes or doors and the light follows; changing volumes or probe-layout settings rebuilds it
 after you stop editing (~0.5 s). Nothing is written into the scene (the GI materials are set on the
 renderer only). While it's on, the editor redraws continuously. It runs in a hidden copy of RCGIScene
