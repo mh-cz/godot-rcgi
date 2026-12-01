@@ -993,7 +993,7 @@ public partial class RCGIManager : Node
 		if (!Active)
 			return;
 		_scene.SetMaterialParam("rc_energy", Energy);
-		_scene.SetMaterialParam("rc_irradiance", _scene.Blur > 0f ? _irradianceBlurTexture : _irradianceTexture);
+		_scene.SetMaterialParam("rc_irradiance", _scene.Blur > 0f && BlurAtlasReady ? _irradianceBlurTexture : _irradianceTexture);
 		_scene.SetMaterialParam("rc_visibility", _visibilityTexture);
 		_scene.SetMaterialParam("rc_probe_data", _probeDataTexture);
 		_scene.SetMaterialParam("rc_region_table", _regionTable);
@@ -1017,7 +1017,7 @@ public partial class RCGIManager : Node
 
 	private (float, float, float, bool, float, bool, float) _appliedTuning;
 	private (float, float, float, bool, float, bool, float) TuningSignature() =>
-		(Energy, NormalBias, ViewBias, UseVisibility, VisibilityRange, SmoothVisibility, _scene.Blur);
+		(Energy, NormalBias, ViewBias, UseVisibility, VisibilityRange, SmoothVisibility, _scene.Blur > 0f && BlurAtlasReady ? _scene.Blur : 0f);
 
 	// ---------------------------------------------------------------- visibility maps
 
@@ -2392,9 +2392,10 @@ public partial class RCGIManager : Node
 			U(Ubo, 0, _paramsBuffer), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 13, _workListBuffer),
 			U(Img, 3, _irrTex), U(Img, 36, src), U(Img, 35, dst), U(Ssbo, 32, _blurCacheBuffer),
 		], _blurShader, 0);
-		_blurSetX = BlurSet(_irrTex, _blurTmpA);
-		_blurSetY = BlurSet(_blurTmpA, _blurTmpB);
-		_blurSetZ = BlurSet(_blurTmpB, _irrBlurTex);
+		bool blurAtlases = _irrBlurTex.IsValid;
+		_blurSetX = blurAtlases ? BlurSet(_irrTex, _blurTmpA) : new Rid();
+		_blurSetY = blurAtlases ? BlurSet(_blurTmpA, _blurTmpB) : new Rid();
+		_blurSetZ = blurAtlases ? BlurSet(_blurTmpB, _irrBlurTex) : new Rid();
 	}
 
 	/// Growing buffers (scene geometry, lights): replaced by a bigger one when `bytes` doesn't fit. The
@@ -2522,13 +2523,6 @@ public partial class RCGIManager : Node
 			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
 		_irrTex = CreateAtlas(_tilesPerRow * IrradianceResolution, _rows * IrradianceResolution,
 			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
-		_irrBlurTex = CreateAtlas(_tilesPerRow * IrradianceResolution, _rows * IrradianceResolution,
-			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
-		// Blur's separable passes: x and y results (only the listed probes' tiles are meaningful).
-		_blurTmpA = CreateAtlas(_tilesPerRow * IrradianceResolution, _rows * IrradianceResolution,
-			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
-		_blurTmpB = CreateAtlas(_tilesPerRow * IrradianceResolution, _rows * IrradianceResolution,
-			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
 		// Visibility starts as "nothing within range" until each probe's map is traced.
 		_visTex = CreateAtlas(_tilesPerRow * VisibilityResolution, _rows * VisibilityResolution,
 			RenderingDevice.DataFormat.R16Sfloat, new Color(1e4f, 0, 0, 0));
@@ -2552,7 +2546,6 @@ public partial class RCGIManager : Node
 		CreateUniformSets();
 
 		_irradianceTexture.TextureRdRid = _irrTex;
-		_irradianceBlurTexture.TextureRdRid = _irrBlurTex;
 		_visibilityTexture.TextureRdRid = _visTex;
 		_gpuReady = true;
 	}
@@ -2660,13 +2653,15 @@ public partial class RCGIManager : Node
 	private void Dispatch(ulong frame, byte[] paramsData, byte[] boxData, byte[] instanceData, byte[] bvhData, byte[] bvhPrimData,
 		byte[] blasData, byte[] triData, byte[] hitPageData, byte[] terrainData, byte[] terrainHeightData, byte[] emitterData, byte[] tbvhData, byte[] tbvhPrimData, byte[] lightData, int[] visBatch,
 		int[] maskList, int[] maskOffsets, int[] maskCounts, byte[] workList, int workLength, int[] traceOffsets, int[] traceCounts,
-		int[] mergeOffsets, int[] mergeCounts, int[][] blurOffsets, int[][] blurCounts)
+		int[] mergeOffsets, int[] mergeCounts, int[][] blurOffsets, int[][] blurCounts, bool blurOn)
 	{
 		if (!_gpuReady)
 		{
 			ArrayPool<byte>.Shared.Return(workList);
 			return;
 		}
+		if (blurOn != _irrBlurTex.IsValid)
+			SetBlurAtlases(blurOn);
 
 		_rd.BufferUpdate(_paramsBuffer, 0, (uint)paramsData.Length, paramsData);
 		bool grown = false;
@@ -2774,7 +2769,7 @@ public partial class RCGIManager : Node
 		_rd.ComputeListEnd();
 		// Blur: x, y, z passes, each its own list (the next reads what it wrote).
 		Rid[] blurSets = [_blurSetX, _blurSetY, _blurSetZ];
-		for (int pass = 0; pass < 3; pass++)
+		for (int pass = 0; pass < 3 && blurOn; pass++)
 		{
 			bool any = false;
 			foreach (int count in blurCounts[pass])
@@ -2833,6 +2828,43 @@ public partial class RCGIManager : Node
 	/// Bounce generations per readback for a brick still converging. 1: more (2, or keeping it awake
 	/// until settled) let bricks run ahead of their neighbours and stop early with part of the old light.
 	private const int SettleGenerations = 1;
+
+	/// Blur's three atlases (blurred + two pass results, ~3x the irradiance atlas in GPU memory) exist only
+	/// while Blur > 0. Created, the blurred one starts as a copy of the unblurred light (no black frames
+	/// while the re-light that a Blur change starts reaches every probe); the materials switch to it once
+	/// BlurAtlasReady. Render thread.
+	private void SetBlurAtlases(bool on)
+	{
+		if (on)
+		{
+			int w = _tilesPerRow * IrradianceResolution, h = _rows * IrradianceResolution;
+			var fmt = RenderingDevice.DataFormat.R16G16B16A16Sfloat;
+			_irrBlurTex = CreateAtlas(w, h, fmt, new Color(0, 0, 0, 0));
+			_blurTmpA = CreateAtlas(w, h, fmt, new Color(0, 0, 0, 0));
+			_blurTmpB = CreateAtlas(w, h, fmt, new Color(0, 0, 0, 0));
+			_rd.TextureCopy(_irrTex, _irrBlurTex, Vector3.Zero, Vector3.Zero, new Vector3(w, h, 1), 0, 0, 0, 0);
+			_irradianceBlurTexture.TextureRdRid = _irrBlurTex;
+			CreateUniformSets();
+			BlurAtlasReady = true;
+			GD.Print($"RC: blur on ({3L * w * h * 8 / (1024 * 1024)} MB of atlases)");
+		}
+		else
+		{
+			BlurAtlasReady = false;
+			_irradianceBlurTexture.TextureRdRid = new Rid();
+			foreach (Rid set in new[] { _blurSetX, _blurSetY, _blurSetZ })
+				if (set.IsValid && _rd.UniformSetIsValid(set))
+					_rd.FreeRid(set);
+			foreach (Rid tex in new[] { _irrBlurTex, _blurTmpA, _blurTmpB })
+				if (tex.IsValid)
+					_rd.FreeRid(tex);
+			_irrBlurTex = _blurTmpA = _blurTmpB = _blurSetX = _blurSetY = _blurSetZ = new Rid();
+			GD.Print("RC: blur off (atlases freed)");
+		}
+	}
+
+	/// Blur's atlases exist (render thread sets it): the materials may sample the blurred one.
+	private volatile bool BlurAtlasReady;
 
 	private void UploadInts(Rid buffer, int[] values)
 	{
@@ -3019,8 +3051,9 @@ public partial class RCGIManager : Node
 		CpuPackMs = Mathf.Lerp(CpuPackMs, (float)((tEnd - tSchedule) * toMs), TimingSmoothing);
 		CpuMs = Mathf.Lerp(CpuMs, cpuMs, TimingSmoothing);
 		ulong frame = _frame;
+		bool blurOn = _scene.Blur > 0f;
 		RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(frame, paramsData, boxData, instanceData, bvhData, bvhPrimData, blasData, triData, hitPageData, terrainData, terrainHeightData, emitterData, tbvhData, tbvhPrimData, lightData, visBatch,
-			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts, blurOffsets, blurCounts)));
+			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts, blurOffsets, blurCounts, blurOn)));
 	}
 
 	/// Params UBO; layout documented in rc_common.comp.
