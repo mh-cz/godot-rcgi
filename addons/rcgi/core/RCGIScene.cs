@@ -284,13 +284,6 @@ public partial class RCGIScene : Node
 	/// Keep them below half the thinnest wall's thickness.
 	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.13f;
 	[Export(PropertyHint.Range, "0,0.5,0.01")] public float ViewBias = 0.25f;
-	/// Smooths the GI near glowing objects and lamps, where light changes fast from probe to probe and the
-	/// probe grid can show as blotches: each probe there blends with its neighbours (only those it can
-	/// see, so no light through walls), the most right at the light, fading out at Light Blur Radius.
-	/// 0 = off. Also softens real detail (a sharp shadow edge right under a light strip).
-	[Export(PropertyHint.Range, "0,0.95,0.05")] public float LightBlur = 0.5f;
-	/// How far (m) from glowing objects and lamps Light Blur reaches.
-	[Export(PropertyHint.Range, "0,8,0.1,or_greater,suffix:m")] public float LightBlurRadius = 2f;
 	/// Smooths the GI everywhere: the materials see each probe blended with the probes around it, out to
 	/// Blur Radius, through open space only (no light through walls). Hides the probe grid where light or
 	/// shadows change faster than the probe spacing (e.g. the shadows around a big glowing object).

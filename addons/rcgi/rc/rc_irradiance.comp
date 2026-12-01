@@ -44,12 +44,8 @@ shared uint s_inside[IRR_PROBES];
 shared vec4 s_piece[IRR_PROBES * IRR_MAX_PIECES]; // direction
 shared vec4 s_piece_rgb[IRR_PROBES * IRR_MAX_PIECES]; // emission x solid angle x transmittance
 shared uint s_pieces[IRR_PROBES];
-// Light blur (params.blur): weight per probe, and per face neighbour its tile origin (x < 0: not used).
-shared float s_blur[IRR_PROBES];
-shared ivec2 s_nb_tile[IRR_PROBES * 6];
-
-// Per level-0 probe (global index): blur weight x 255 in bits 0-7, usable face neighbours in bits 8-13.
-// Recomputed with the emitter light (relit), else reused: the visibility rays were most of the cost.
+// Per level-0 probe (global index): the face neighbours it sees (bits 8-13), which rc_blur blends with
+// (RCGIScene.Blur). Recomputed with the emitter light (relit), else kept.
 layout(set = 0, binding = 32, std430) restrict buffer BlurCache {
 	uint blur_cache[];
 };
@@ -65,22 +61,6 @@ layout(set = 0, binding = 34, std430) restrict buffer BrickChange {
 };
 // Irradiance below this (linear, / PI units) is dark enough that relative changes there don't matter.
 #define CHANGE_FLOOR 0.02
-
-// Lamps (rc_scene Light layout, 4 vec4 each: position + range first), for the blur's distance to lights.
-layout(set = 0, binding = 8, std430) restrict readonly buffer Lights {
-	vec4 light_data[];
-};
-
-// Distance from p to the surface of emitter em's box (0 inside).
-float emitter_distance(Emitter em, vec3 p) {
-	vec3 axes[3] = vec3[3](em.a0.xyz, em.a1.xyz, em.a2.xyz);
-	vec3 outside = vec3(0.0);
-	for (int a = 0; a < 3; a++) {
-		float len = max(length(axes[a]), 1e-6);
-		outside[a] = max(abs(dot(p - em.center.xyz, axes[a] / len)) - 0.5 * len, 0.0);
-	}
-	return length(outside);
-}
 
 void main() {
 	int local = int(gl_LocalInvocationID.x);
@@ -102,10 +82,6 @@ void main() {
 	if (texel == 0) {
 		s_inside[slot] = 0u;
 		s_pieces[slot] = 0u;
-		s_blur[slot] = 0.0;
-	}
-	if (texel < 6) {
-		s_nb_tile[slot * 6 + texel] = ivec2(-1);
 	}
 	if (texel == 0 && live && relit) {
 		blur_cache[c_pd_offset(c) + probe] = 0u; // recomputed below (before the next barrier)
@@ -176,56 +152,22 @@ void main() {
 			}
 		}
 	}
-	// Light blur: how near a light this probe is (one thread), and which face neighbours it can blend
-	// with (six threads: active, and in clear sight - no light through walls).
-	// The neighbour mask is also what rc_blur (overall blur, params.blur.z) blends with.
-	float blur_strength = params.blur.x, blur_radius = params.blur.y;
-	bool light_blur = blur_strength > 0.0 && blur_radius > 0.0;
-	bool need_mask = light_blur || params.blur.z > 0.0;
+	// Blur (params.blur.z > 0): which face neighbours this probe sees (six threads: active, and in clear
+	// sight - no light through walls), for rc_blur. Only when its light changed (relit), else kept.
 	int gp_self = c_pd_offset(c) + probe;
-	if (live && light_blur && !relit) {
-		// Cached: weight and neighbour mask from the last time this probe's light changed.
-		uint cached = blur_cache[gp_self];
-		if (texel == 6) {
-			s_blur[slot] = blur_strength * float(cached & 0xFFu) / 255.0;
-		}
-		if (texel < 6 && ((cached >> (8u + uint(texel))) & 1u) != 0u) {
-			ivec3 dstep = ivec3(0);
-			dstep[texel >> 1] = (texel & 1) == 0 ? -1 : 1;
-			s_nb_tile[slot * 6 + texel] = probe_tile(c_pd_offset(c) + c_probe_index(c, c_probe_coords(c, probe) + dstep));
-		}
-	} else if (live && need_mask && relit) {
+	if (live && relit && params.blur.z > 0.0 && texel < 6) {
 		vec3 o = probe_world(c, probe);
-		if (texel == 6) {
-			float near = 0.0;
-			if (light_blur) {
-				float d = 1e30;
-				for (int k = 0; k < emitter_count(); k++) {
-					d = min(d, emitter_distance(emitters[k], o));
-				}
-				for (int l = 0; l < light_count(); l++) {
-					d = min(d, distance(o, light_data[l * 4].xyz));
-				}
-				near = clamp(1.0 - d / blur_radius, 0.0, 1.0);
-			}
-			s_blur[slot] = blur_strength * near;
-			atomicAnd(blur_cache[gp_self], ~0xFFu);
-			atomicOr(blur_cache[gp_self], uint(near * 255.0 + 0.5));
-		}
-		if (texel < 6) {
-			ivec3 dstep = ivec3(0);
-			dstep[texel >> 1] = (texel & 1) == 0 ? -1 : 1;
-			ivec3 q = c_probe_coords(c, probe) + dstep;
-			if (all(greaterThanEqual(q, ivec3(0))) && all(lessThan(q, c_counts(c)))) {
-				int nb = c_probe_index(c, q);
-				int gp = c_pd_offset(c) + nb;
-				if (probe_data[gp].w > 0.5) {
-					vec3 to = probe_world(c, nb) - o;
-					float dist = length(to);
-					if (dist < 1e-4 || !occluded(o, to / dist, dist)) {
-						s_nb_tile[slot * 6 + texel] = probe_tile(gp);
-						atomicOr(blur_cache[gp_self], 1u << (8u + uint(texel)));
-					}
+		ivec3 dstep = ivec3(0);
+		dstep[texel >> 1] = (texel & 1) == 0 ? -1 : 1;
+		ivec3 q = c_probe_coords(c, probe) + dstep;
+		if (all(greaterThanEqual(q, ivec3(0))) && all(lessThan(q, c_counts(c)))) {
+			int nb = c_probe_index(c, q);
+			int gp = c_pd_offset(c) + nb;
+			if (probe_data[gp].w > 0.5) {
+				vec3 to = probe_world(c, nb) - o;
+				float dist = length(to);
+				if (dist < 1e-4 || !occluded(o, to / dist, dist)) {
+					atomicOr(blur_cache[gp_self], 1u << (8u + uint(texel)));
 				}
 			}
 		}
@@ -262,27 +204,6 @@ void main() {
 		emit = imageLoad(emitter_atlas, coord).rgb;
 	}
 	result += emit;
-	// Light blur: towards the neighbours' current irradiance in this direction (written by earlier
-	// updates; repeated updates settle on a smoothed result).
-	float wb = s_blur[slot];
-	if (wb > 0.0) {
-		vec3 nsum = vec3(0.0);
-		float nn = 0.0;
-		for (int i = 0; i < 6; i++) {
-			ivec2 nt = s_nb_tile[slot * 6 + i];
-			if (nt.x < 0) {
-				continue;
-			}
-			vec4 v = imageLoad(irradiance_atlas, nt + tex);
-			if (v.a > 0.0) {
-				nsum += v.rgb;
-				nn += 1.0;
-			}
-		}
-		if (nn > 0.0) {
-			result = mix(result, nsum / nn, wb);
-		}
-	}
 	float valid = float(s_inside[slot]) < float(IRR_DIRS) * params.misc.x ? 1.0 : 0.0;
 
 	float hysteresis = float((item >> 24) & 0xFF) / 255.0;

@@ -1702,16 +1702,16 @@ public partial class RCGIManager : Node
 		if (_prevClearance >= 0f && !Mathf.IsEqualApprox(CharacterClearance, _prevClearance))
 			MarkAllChanged(ModeFull);
 		_prevClearance = CharacterClearance;
-		// Light blur weights and neighbour masks are cached per probe and redone when its light changes
-		// (rc_irradiance): relight everything so a new setting reaches every probe.
-		var blur = new Vector4(_scene.LightBlur, _scene.LightBlurRadius, _scene.Blur, _scene.BlurRadius);
-		if (_prevBlur is Vector4 pb && !pb.IsEqualApprox(blur))
+		// Blur's neighbour masks are cached per probe and redone when its light changes (rc_irradiance),
+		// and the blurred light only when probes update: relight everything so a new setting reaches all.
+		var blur = new Vector2(_scene.Blur, _scene.BlurRadius);
+		if (_prevBlur is Vector2 pb && !pb.IsEqualApprox(blur))
 			MarkAllChanged(ModeRelight);
 		_prevBlur = blur;
 	}
 
 	private float _prevClearance = -1f;
-	private Vector4? _prevBlur;
+	private Vector2? _prevBlur;
 
 	/// Lamps and the sun: a change relights the bricks that can see the affected area.
 	private void DetectLightChanges()
@@ -2384,7 +2384,7 @@ public partial class RCGIManager : Node
 			U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 10, _mergedBuffer), U(Ssbo, 13, _workListBuffer), U(Ssbo, 22, _brickRayBuffer),
 			U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer),
 			U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer),
-			U(Ssbo, 27, _emitterBuffer), U(Img, 28, _emitTex), U(Ssbo, 8, _lightBuffer), U(Ssbo, 32, _blurCacheBuffer),
+			U(Ssbo, 27, _emitterBuffer), U(Img, 28, _emitTex), U(Ssbo, 32, _blurCacheBuffer),
 			U(Ssbo, 33, _brickOfProbeBuffer), U(Ssbo, 34, _brickChangeBuffer),
 		], _irrShader, 0);
 		Rid BlurSet(Rid src, Rid dst) => _rd.UniformSetCreate(
@@ -3086,8 +3086,6 @@ public partial class RCGIManager : Node
 		f[37] = _scene.TerrainCount;
 		f[38] = _scene.EmitterCount;
 		f[39] = _scene.TransparentCount;
-		f[40] = Mathf.Clamp(_scene.LightBlur, 0f, 0.95f);
-		f[41] = Mathf.Max(_scene.LightBlurRadius, 0f);
 		f[42] = Mathf.Clamp(_scene.Blur, 0f, 1f);
 		f[43] = Mathf.Clamp(_scene.BlurRadius, 1, 4);
 		return RCGIScene.ToBytes(f);
