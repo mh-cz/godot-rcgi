@@ -91,6 +91,12 @@ void main() {
 			continue; // faces away: the light doesn't reach it anyway
 		}
 		vec3 start = P + N * (0.004 + 0.002 * dist);
+		// How far behind a depth-buffer surface a ray point may be and still count as inside it. The
+		// buffer only holds front faces: a ray passing *behind* an object (seen from a low angle, the floor
+		// beside a pillar towards a lamp behind it) lands behind its front face too, just deeper. Real
+		// contact enters the object right behind that face, so only a thin shell counts: a few cm
+		// (more far away, where depth is coarser) plus what one step can cover in depth.
+		float shell = min(thickness, 0.03 + 0.004 * dist + abs(L.z) * len / float(STEPS) * 1.5);
 		for (int i = 0; i < STEPS; i++) {
 			float s = (float(i) + jitter) / float(STEPS);
 			vec3 q = start + L * (s * len);
@@ -104,7 +110,7 @@ void main() {
 			float scene = view_z(depth_at(ivec2(qp)));
 			float in_front = scene - q.z; // > 0: a surface between the camera and q
 			float bias = 0.005 + 0.003 * dist + 0.02 * s * len;
-			if (in_front > bias && in_front < thickness) {
+			if (in_front > bias && in_front < shell) {
 				// Blockers near the far end of the march fade, and so does everything near the screen edge.
 				vec2 e = min(qp, vec2(size) - qp) / vec2(size);
 				float fade = (1.0 - s * s) * smoothstep(0.0, 0.03, min(e.x, e.y));
