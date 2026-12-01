@@ -133,7 +133,7 @@ public partial class RCGIManager : Node
 				for (int k = 0; k < 3; k++)
 					_regionTable[r * 16 + row + k] += offset[k];
 		if (Active && _regionTable.Length > 0)
-			_scene.SetMaterialParam("rc_region_table", _regionTable);
+			_scene.SetMaterialParam(RCGISN.rc_region_table, _regionTable);
 	}
 
 	/// Blocks until a background probe layout finished (it reads the scene's static data).
@@ -462,7 +462,7 @@ public partial class RCGIManager : Node
 	private void CollectRegions()
 	{
 		var nodes = new List<RCGIVolume>();
-		foreach (Node n in GetTree().GetNodesInGroup(RCGIVolume.Group))
+		foreach (Node n in GetTree().GetNodesInGroup(RCGISN.rcgi_volumes))
 			if (n is RCGIVolume v && v.IsVisibleInTree() && (Layout == null || Layout.ContainsKey(v)))
 				nodes.Add(v);
 		// Highest priority first; ties: denser region first. Shaders walk regions in this order.
@@ -1218,19 +1218,19 @@ public partial class RCGIManager : Node
 	{
 		if (!Active)
 			return;
-		_scene.SetMaterialParam("rc_energy", Energy);
-		_scene.SetMaterialParam("rc_irradiance", _scene.Blur > 0f && BlurAtlasReady ? _irradianceBlurTexture : _irradianceTexture);
-		_scene.SetMaterialParam("rc_visibility", _visibilityTexture);
-		_scene.SetMaterialParam("rc_probe_data", _probeDataTexture);
-		_scene.SetMaterialParam("rc_region_table", _regionTable);
-		_scene.SetMaterialParam("rc_region_count", _regions.Count);
-		_scene.SetMaterialParam("rc_vis_res", VisibilityResolution);
-		_scene.SetMaterialParam("rc_vis_range", VisibilityRange);
-		_scene.SetMaterialParam("rc_tile", IrradianceResolution);
-		_scene.SetMaterialParam("rc_normal_bias", NormalBias);
-		_scene.SetMaterialParam("rc_view_bias", ViewBias);
-		_scene.SetMaterialParam("rc_use_visibility", UseVisibility);
-		_scene.SetMaterialParam("rc_smooth_visibility", SmoothVisibility);
+		_scene.SetMaterialParam(RCGISN.rc_energy, Energy);
+		_scene.SetMaterialParam(RCGISN.rc_irradiance, _scene.Blur > 0f && BlurAtlasReady ? _irradianceBlurTexture : _irradianceTexture);
+		_scene.SetMaterialParam(RCGISN.rc_visibility, _visibilityTexture);
+		_scene.SetMaterialParam(RCGISN.rc_probe_data, _probeDataTexture);
+		_scene.SetMaterialParam(RCGISN.rc_region_table, _regionTable);
+		_scene.SetMaterialParam(RCGISN.rc_region_count, _regions.Count);
+		_scene.SetMaterialParam(RCGISN.rc_vis_res, VisibilityResolution);
+		_scene.SetMaterialParam(RCGISN.rc_vis_range, VisibilityRange);
+		_scene.SetMaterialParam(RCGISN.rc_tile, IrradianceResolution);
+		_scene.SetMaterialParam(RCGISN.rc_normal_bias, NormalBias);
+		_scene.SetMaterialParam(RCGISN.rc_view_bias, ViewBias);
+		_scene.SetMaterialParam(RCGISN.rc_use_visibility, UseVisibility);
+		_scene.SetMaterialParam(RCGISN.rc_smooth_visibility, SmoothVisibility);
 	}
 
 	/// Applies Energy / biases / the visibility toggle to the materials now. Optional: _Process applies
@@ -2165,8 +2165,8 @@ public partial class RCGIManager : Node
 	/// A light flagged as moving: metadata rcgi_dynamic = true, or in the "rcgi_dynamic" group.
 	private static bool IsDynamicLight(Light3D light)
 	{
-		return IsInstanceValid(light) && (light.IsInGroup(RCGIScene.DynamicLightGroup)
-			|| (light.HasMeta(RCGIScene.DynamicLightGroup) && light.GetMeta(RCGIScene.DynamicLightGroup).AsBool()));
+		return IsInstanceValid(light) && (light.IsInGroup(RCGISN.rcgi_dynamic)
+			|| (light.HasMeta(RCGISN.rcgi_dynamic) && light.GetMeta(RCGISN.rcgi_dynamic).AsBool()));
 	}
 
 	/// The space a packed light (RCGIScene.WriteLight layout at f[o]) can light: its range cube, or for a

@@ -102,9 +102,9 @@ public partial class RCGIVolume : Node3D
 		get
 		{
 			GodotObject loop = Engine.GetMainLoop();
-			return loop == null || !loop.HasMeta("rcgi_show_volumes") || loop.GetMeta("rcgi_show_volumes").AsBool();
+			return loop == null || !loop.HasMeta(RCGISN.rcgi_show_volumes) || loop.GetMeta(RCGISN.rcgi_show_volumes).AsBool();
 		}
-		set => Engine.GetMainLoop()?.SetMeta("rcgi_show_volumes", value);
+		set => Engine.GetMainLoop()?.SetMeta(RCGISN.rcgi_show_volumes, value);
 	}
 
 	/// Drawn in the editor right now: volumes shown, or this one selected.
@@ -132,9 +132,8 @@ public partial class RCGIVolume : Node3D
 
 	private MeshInstance3D _outline;
 
-	public const string Group = "rcgi_volumes";
 
-	public override void _EnterTree() => AddToGroup(Group);
+	public override void _EnterTree() => AddToGroup(RCGISN.rcgi_volumes);
 
 	public override void _Ready()
 	{

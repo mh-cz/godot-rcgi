@@ -50,7 +50,7 @@ public partial class RCGIScene : Node
 		set
 		{
 			_giEnabled = value;
-			SetMaterialParam("rcgi_mode", EffectiveMode);
+			SetMaterialParam(RCGISN.rcgi_mode, EffectiveMode);
 		}
 	}
 	/// One setting for cost vs quality: sets the Advanced values it controls (ray / merge budgets, update
@@ -81,9 +81,9 @@ public partial class RCGIScene : Node
 		{
 			_emissionScale = value;
 			foreach (BoxSource b in _boxes)
-				b.Material?.SetShaderParameter("emission_energy", b.EmissionEnergy * _emissionScale);
+				b.Material?.SetShaderParameter(RCGISN.emission_energy, b.EmissionEnergy * _emissionScale);
 			foreach (MeshSource m in _meshes)
-				m.Material?.SetShaderParameter("emission_energy", m.EmissionEnergy * _emissionScale);
+				m.Material?.SetShaderParameter(RCGISN.emission_energy, m.EmissionEnergy * _emissionScale);
 		}
 	}
 	/// Bounce light takes the colour of the surfaces it reflects off (a red wall tints the light around it).
@@ -412,25 +412,12 @@ public partial class RCGIScene : Node
 	/// magenta = added while running (probes came on where none were at load). Coarser levels: smaller
 	/// blue cubes, darker the coarser.
 	[Export] public ShowBricksMode ShowBricks = ShowBricksMode.Off;
-	[ExportGroup("")] // ends the groups above
-
-	/// Name of the group that makes a subtree tracked outside LevelPath (e.g. a spawned character).
-	public const string GiGroup = "rcgi";
-	/// Group (or bool metadata of the same name) that marks a light as moving: flashlights, lamps carried
-	/// or swinging. See DynamicLightReach / DynamicLightHysteresis.
-	public const string DynamicLightGroup = "rcgi_dynamic";
-	/// Group that keeps a subtree out of the GI (not traced, materials untouched): HUD props, view models.
-	public const string IgnoreGroup = "rcgi_ignore";
-	/// Group (or bool metadata of the same name) that traces a ground mesh as a heightfield (RCGITerrain):
-	/// much cheaper than its triangles, below it counts as solid. Static, height-map-shaped ground only.
-	/// Optional float metadata rcgi_terrain_cell sets the grid spacing (m; default: the mesh's own).
-	public const string TerrainGroup = "rcgi_terrain";
 
 	public enum QualityLevel { Low, Medium, High, Ultra, Custom }
 
 	/// The Radiance Cascades manager this node drives (created at start unless the scene has one).
+	[ExportGroup("")] // ends the groups above
 	public RCGIManager Rc { get; private set; }
-
 
 	public struct BoxSource
 	{
@@ -535,7 +522,7 @@ public partial class RCGIScene : Node
 	private readonly HashSet<object> _noRoom = [];
 	private readonly Dictionary<BaseMaterial3D, ShaderMaterial> _converted = [];
 	private readonly Dictionary<ShaderMaterial, BaseMaterial3D> _sourceOf = [];
-	private readonly Dictionary<string, Variant> _materialParams = [];
+	private readonly Dictionary<StringName, Variant> _materialParams = [];
 	private List<Obb> _sdfBoxes = [];
 	private List<Obb> _sdfEmissive = [];
 	// Transparent boxes / mesh bounds present at load (TransparentDistance).
@@ -767,7 +754,7 @@ public partial class RCGIScene : Node
 		set
 		{
 			_debugView = value;
-			SetMaterialParam("rcgi_debug", value);
+			SetMaterialParam(RCGISN.rcgi_debug, value);
 		}
 	}
 
@@ -782,7 +769,7 @@ public partial class RCGIScene : Node
 		set
 		{
 			_mode = value;
-			SetMaterialParam("rcgi_mode", EffectiveMode);
+			SetMaterialParam(RCGISN.rcgi_mode, EffectiveMode);
 		}
 	}
 
@@ -812,7 +799,7 @@ public partial class RCGIScene : Node
 			: FindFirst<WorldEnvironment>(SearchRoot);
 		Environment = env?.Environment ?? GetViewport()?.World3D?.Environment;
 		if (_level == null)
-			GD.PushWarning($"GI: level node '{LevelPath}' not found; only nodes in the \"{GiGroup}\" group are traced.");
+			GD.PushWarning($"GI: level node '{LevelPath}' not found; only nodes in the \"{RCGISN.rcgi}\" group are traced.");
 		RCGIDiskCache.Init(UseDiskCache);
 		// The editor preview copy resolves paths from the node it copies (its parent).
 		Node pathBase = _isPreview && GetParent() != null ? GetParent() : this;
@@ -827,7 +814,7 @@ public partial class RCGIScene : Node
 			foreach (Node n in _level.FindChildren("*", "MeshInstance3D", true, false))
 				if (ShouldTrack((MeshInstance3D)n))
 					Register(n as MeshInstance3D);
-		foreach (Node root in GetTree().GetNodesInGroup(GiGroup))
+		foreach (Node root in GetTree().GetNodesInGroup(RCGISN.rcgi))
 		{
 			if (root is MeshInstance3D rootMesh)
 				Register(rootMesh);
@@ -844,7 +831,7 @@ public partial class RCGIScene : Node
 		foreach (Node n in (SearchRoot ?? GetTree().Root).FindChildren("*", "", true, false))
 			if (n is OmniLight3D or SpotLight3D)
 				_localLights.Add((Light3D)n);
-		SetMaterialParam("rcgi_mode", EffectiveMode);
+		SetMaterialParam(RCGISN.rcgi_mode, EffectiveMode);
 		GD.Print($"GI scene: {_boxes.Count} boxes, {_meshes.Count} mesh pieces ({_triangleList.Count / RCGIMeshBlas.TriangleStride} of {TriangleCapacity} triangles), " +
 			$"{_untracedTransparent} transparent surfaces lit but not traced, " +
 			$"{_localLights.Count} omni/spot lights, {_levelMaterials.Count} materials");
@@ -976,7 +963,7 @@ public partial class RCGIScene : Node
 	{
 		var volumes = new List<RCGIVolume>();
 		bool follow = false;
-		foreach (Node n in GetTree().GetNodesInGroup(RCGIVolume.Group))
+		foreach (Node n in GetTree().GetNodesInGroup(RCGISN.rcgi_volumes))
 			if (n is RCGIVolume v && v.IsVisibleInTree())
 			{
 				volumes.Add(v);
@@ -1213,7 +1200,7 @@ public partial class RCGIScene : Node
 	/// "rcgi_ignore" subtrees left out); null if there are none.
 	private Aabb? VolumeBounds(Node node)
 	{
-		if (node == this || node.IsInGroup(IgnoreGroup) || node is Skeleton3D || node.Name == "RCGIVolumes")
+		if (node == this || node.IsInGroup(RCGISN.rcgi_ignore) || node is Skeleton3D || node.Name == RCGISN.RCGIVolumes)
 			return null;
 		Aabb? b = null;
 		if (node is MeshInstance3D mi && mi.Mesh != null)
@@ -1336,7 +1323,7 @@ public partial class RCGIScene : Node
 			DropWholeOverride(mi);
 		if (first == null)
 			return;
-		float cell = mi.HasMeta("rcgi_terrain_cell") ? mi.GetMeta("rcgi_terrain_cell").AsSingle() : 0f;
+		float cell = mi.HasMeta(RCGISN.rcgi_terrain_cell) ? mi.GetMeta(RCGISN.rcgi_terrain_cell).AsSingle() : 0f;
 		long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
 		RCGITerrain terrain = RCGITerrain.Build(mi, cell, out string error);
 		double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
@@ -1491,14 +1478,13 @@ public partial class RCGIScene : Node
 	private static readonly HashSet<RCGIScene> PreviewOwners = [];
 	/// False in a freshly loaded assembly: set by the first editor frame after a C# reload (see ManagePreview).
 	private static bool _assemblyFresh;
-	private const string PreviewMeta = "rcgi_preview_copy"; // marks preview copies; engine-side, survives reloads
 
 	/// Whether the editor preview is on (RCGIPlugin's "RCGI preview" toggle). Kept on the main loop object, not in a C#
 	/// static, so it survives the assembly reload after a C# build.
 	public static bool EditorPreviewEnabled
 	{
-		get => Engine.GetMainLoop().HasMeta("rcgi_editor_preview") && Engine.GetMainLoop().GetMeta("rcgi_editor_preview").AsBool();
-		set => Engine.GetMainLoop().SetMeta("rcgi_editor_preview", value);
+		get => Engine.GetMainLoop().HasMeta(RCGISN.rcgi_editor_preview) && Engine.GetMainLoop().GetMeta(RCGISN.rcgi_editor_preview).AsBool();
+		set => Engine.GetMainLoop().SetMeta(RCGISN.rcgi_editor_preview, value);
 	}
 
 	/// A GI material on a surface: on the node at runtime; in the editor preview only on the renderer's
@@ -1560,7 +1546,7 @@ public partial class RCGIScene : Node
 			_assemblyFresh = true;
 			_preview = null;
 			foreach (Node n in GetTree().Root.FindChildren("*", "", true, false))
-				if (n is RCGIScene old && old.HasMeta(PreviewMeta) && IsInstanceValid(old))
+				if (n is RCGIScene old && old.HasMeta(RCGISN.rcgi_preview_copy) && IsInstanceValid(old))
 				{
 					old.GetParent()?.RemoveChild(old);
 					old.QueueFree();
@@ -1602,7 +1588,7 @@ public partial class RCGIScene : Node
 	private void StartPreview(Node root)
 	{
 		var p = new RCGIScene { Name = "RCGIEditorPreview", _isPreview = true, _previewRoot = root };
-		p.SetMeta(PreviewMeta, true);
+		p.SetMeta(RCGISN.rcgi_preview_copy, true);
 		CopySettings(this, p);
 		// Paths resolved against this node, made absolute for the copy (it sits one level lower).
 		Node level = LevelPath.IsEmpty ? GetParent() : GetNodeOrNull(LevelPath);
@@ -1698,7 +1684,7 @@ public partial class RCGIScene : Node
 	/// drops nodes that were freed without leaving the tree first.
 	public override void _Process(double delta)
 	{
-		if (Engine.IsEditorHint() && HasMeta(PreviewMeta) && !_assemblyFresh)
+		if (Engine.IsEditorHint() && HasMeta(RCGISN.rcgi_preview_copy) && !_assemblyFresh)
 			return; // a preview copy from before a C# reload: its owner removes it (ManagePreview)
 		if (Engine.IsEditorHint() && !_isPreview)
 		{
@@ -1793,13 +1779,13 @@ public partial class RCGIScene : Node
 		if (!_contactOn && _contact.Ready)
 		{
 			_contactOn = true;
-			SetMaterialParam("rcgi_contact_mask", _contact.Mask);
-			SetMaterialParam("rcgi_contact_on", true);
+			SetMaterialParam(RCGISN.rcgi_contact_mask, _contact.Mask);
+			SetMaterialParam(RCGISN.rcgi_contact_on, true);
 		}
 		if (_contactOn && !_contactLights.AsSpan().SequenceEqual(lights))
 		{
 			Array.Copy(lights, _contactLights, 16);
-			SetMaterialParam("rcgi_contact_lights", lights);
+			SetMaterialParam(RCGISN.rcgi_contact_lights, lights);
 		}
 	}
 
@@ -1851,7 +1837,7 @@ public partial class RCGIScene : Node
 		if (_contactOn)
 		{
 			_contactOn = false;
-			SetMaterialParam("rcgi_contact_on", false);
+			SetMaterialParam(RCGISN.rcgi_contact_on, false);
 			Array.Clear(_contactLights);
 		}
 	}
@@ -1906,7 +1892,7 @@ public partial class RCGIScene : Node
 		if (n != _capsuleCount)
 		{
 			_capsuleCount = n;
-			SetMaterialParam("rcgi_capsule_count", n);
+			SetMaterialParam(RCGISN.rcgi_capsule_count, n);
 		}
 		if (n == 0)
 			return;
@@ -1916,12 +1902,12 @@ public partial class RCGIScene : Node
 		if (bounds != _capsuleBounds) // per material: only when it changed
 		{
 			_capsuleBounds = bounds;
-			SetMaterialParam("rcgi_capsule_bounds", bounds);
+			SetMaterialParam(RCGISN.rcgi_capsule_bounds, bounds);
 		}
 		if (CharacterOcclusion != _capsuleStrength)
 		{
 			_capsuleStrength = CharacterOcclusion;
-			SetMaterialParam("rcgi_capsule_strength", CharacterOcclusion);
+			SetMaterialParam(RCGISN.rcgi_capsule_strength, CharacterOcclusion);
 		}
 		if (_capsuleTexture != null && _capsules.AsSpan(0, n * 8).SequenceEqual(_capsulesUploaded.AsSpan(0, n * 8)))
 			return;
@@ -1932,7 +1918,7 @@ public partial class RCGIScene : Node
 		if (_capsuleTexture == null)
 		{
 			_capsuleTexture = ImageTexture.CreateFromImage(img);
-			SetMaterialParam("rcgi_capsules", _capsuleTexture);
+			SetMaterialParam(RCGISN.rcgi_capsules, _capsuleTexture);
 		}
 		else
 		{
@@ -1949,9 +1935,9 @@ public partial class RCGIScene : Node
 		bool inGroup = false;
 		for (Node n = mi; n != null; n = n.GetParent())
 		{
-			if (n.IsInGroup(IgnoreGroup) || n is RCGIVolume)
+			if (n.IsInGroup(RCGISN.rcgi_ignore) || n is RCGIVolume)
 				return false;
-			inGroup |= n.IsInGroup(GiGroup);
+			inGroup |= n.IsInGroup(RCGISN.rcgi);
 		}
 		return inGroup || (_level != null && _level.IsAncestorOf(mi));
 	}
@@ -1984,20 +1970,20 @@ public partial class RCGIScene : Node
 	/// The source material's own values on its GI material (Convert, and again when it is edited).
 	private void ApplySourceParams(ShaderMaterial sm, BaseMaterial3D src)
 	{
-		sm.SetShaderParameter("albedo", src.AlbedoColor);
+		sm.SetShaderParameter(RCGISN.albedo, src.AlbedoColor);
 		if (src.AlbedoTexture != null)
-			sm.SetShaderParameter("albedo_texture", src.AlbedoTexture);
+			sm.SetShaderParameter(RCGISN.albedo_texture, src.AlbedoTexture);
 		if (src.NormalEnabled && src.NormalTexture != null)
 		{
-			sm.SetShaderParameter("normal_texture", src.NormalTexture);
-			sm.SetShaderParameter("normal_scale", src.NormalScale);
+			sm.SetShaderParameter(RCGISN.normal_texture, src.NormalTexture);
+			sm.SetShaderParameter(RCGISN.normal_scale, src.NormalScale);
 		}
-		sm.SetShaderParameter("uv1_scale", src.Uv1Scale);
-		sm.SetShaderParameter("uv1_offset", src.Uv1Offset);
-		sm.SetShaderParameter("alpha_scissor_threshold", src.AlphaScissorThreshold);
-		sm.SetShaderParameter("roughness", src.Roughness);
-		sm.SetShaderParameter("emission_color", src.Emission);
-		sm.SetShaderParameter("emission_energy", (src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f) * _emissionScale);
+		sm.SetShaderParameter(RCGISN.uv1_scale, src.Uv1Scale);
+		sm.SetShaderParameter(RCGISN.uv1_offset, src.Uv1Offset);
+		sm.SetShaderParameter(RCGISN.alpha_scissor_threshold, src.AlphaScissorThreshold);
+		sm.SetShaderParameter(RCGISN.roughness, src.Roughness);
+		sm.SetShaderParameter(RCGISN.emission_color, src.Emission);
+		sm.SetShaderParameter(RCGISN.emission_energy, (src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f) * _emissionScale);
 	}
 
 	// ---------------------------------------------------------------- material edits
@@ -2126,7 +2112,7 @@ public partial class RCGIScene : Node
 			return;
 		}
 
-		if (_terrainNodes.Contains(mi) || mi.IsInGroup(TerrainGroup) || (mi.HasMeta(TerrainGroup) && mi.GetMeta(TerrainGroup).AsBool()))
+		if (_terrainNodes.Contains(mi) || mi.IsInGroup(RCGISN.rcgi_terrain) || (mi.HasMeta(RCGISN.rcgi_terrain) && mi.GetMeta(RCGISN.rcgi_terrain).AsBool()))
 		{
 			RegisterTerrain(mi, whole);
 			return;
@@ -2143,7 +2129,7 @@ public partial class RCGIScene : Node
 			ShaderMaterial sm = Convert(src);
 			UseGiMaterial(mi, surface, sm);
 			if (IsSkinned(mi.Mesh, surface))
-				sm.SetShaderParameter("rcgi_capsule_receive", false); // characters: no capsule self-occlusion (SSAO's job)
+				sm.SetShaderParameter(RCGISN.rcgi_capsule_receive, false); // characters: no capsule self-occlusion (SSAO's job)
 			bool transparent = src.Transparency != BaseMaterial3D.TransparencyEnum.Disabled;
 			if (transparent && IsSkinned(mi.Mesh, surface))
 			{
@@ -2179,7 +2165,7 @@ public partial class RCGIScene : Node
 				Node = mi,
 				Surface = surface,
 				Blas = blas,
-				TwoSided = mi.HasMeta("rcgi_two_sided") && mi.GetMeta("rcgi_two_sided").AsBool(),
+				TwoSided = mi.HasMeta(RCGISN.rcgi_two_sided) && mi.GetMeta(RCGISN.rcgi_two_sided).AsBool(),
 				Albedo = TracedAlbedo(src),
 				Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
 				EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
@@ -2657,7 +2643,7 @@ public partial class RCGIScene : Node
 
 	/// Sets a parameter on every GI material, and remembers it for materials converted later.
 
-	public void SetMaterialParam(string name, Variant value)
+	public void SetMaterialParam(StringName name, Variant value)
 	{
 		_materialParams[name] = value;
 		foreach (ShaderMaterial m in _levelMaterials)

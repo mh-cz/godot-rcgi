@@ -105,15 +105,15 @@ public partial class RCGIPlugin : EditorPlugin
 	{
 		bool was = RCGIScene.EditorPreviewEnabled;
 		RCGIScene.EditorPreviewEnabled = on;
-		if (on && !Engine.GetMainLoop().HasMeta("rcgi_low_processor"))
+		if (on && !Engine.GetMainLoop().HasMeta(RCGISN.rcgi_low_processor))
 		{
-			Engine.GetMainLoop().SetMeta("rcgi_low_processor", OS.LowProcessorUsageMode);
+			Engine.GetMainLoop().SetMeta(RCGISN.rcgi_low_processor, OS.LowProcessorUsageMode);
 			OS.LowProcessorUsageMode = false;
 		}
-		else if (!on && Engine.GetMainLoop().HasMeta("rcgi_low_processor"))
+		else if (!on && Engine.GetMainLoop().HasMeta(RCGISN.rcgi_low_processor))
 		{
-			OS.LowProcessorUsageMode = Engine.GetMainLoop().GetMeta("rcgi_low_processor").AsBool();
-			Engine.GetMainLoop().RemoveMeta("rcgi_low_processor");
+			OS.LowProcessorUsageMode = Engine.GetMainLoop().GetMeta(RCGISN.rcgi_low_processor).AsBool();
+			Engine.GetMainLoop().RemoveMeta(RCGISN.rcgi_low_processor);
 		}
 		if (on != was)
 			GD.Print($"Radiance Cascades GI: editor preview {(on ? "on" : "off")}.");
