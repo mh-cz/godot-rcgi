@@ -331,7 +331,7 @@ public partial class RCGIManager : Node
 	private Rid _linearSampler; // trace pass: hardware bilinear lookups into the irradiance atlas
 	private Rid _nearestSampler; // trace pass: textureGather on the visibility atlas
 	private Rid _traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader, _blurShader;
-	private Rid _blurPipeline, _blurSet, _irrBlurTex;
+	private Rid _blurPipeline, _blurSetX, _blurSetY, _blurSetZ, _irrBlurTex, _blurTmpA, _blurTmpB;
 	private Rid _tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline;
 	private Rid _traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet;
 	private bool _gpuReady;
@@ -1704,14 +1704,14 @@ public partial class RCGIManager : Node
 		_prevClearance = CharacterClearance;
 		// Light blur weights and neighbour masks are cached per probe and redone when its light changes
 		// (rc_irradiance): relight everything so a new setting reaches every probe.
-		var blur = new Vector3(_scene.LightBlur, _scene.LightBlurRadius, _scene.Blur > 0f ? 1f : 0f);
-		if (_prevBlur is Vector3 pb && !pb.IsEqualApprox(blur))
+		var blur = new Vector4(_scene.LightBlur, _scene.LightBlurRadius, _scene.Blur, _scene.BlurRadius);
+		if (_prevBlur is Vector4 pb && !pb.IsEqualApprox(blur))
 			MarkAllChanged(ModeRelight);
 		_prevBlur = blur;
 	}
 
 	private float _prevClearance = -1f;
-	private Vector3? _prevBlur;
+	private Vector4? _prevBlur;
 
 	/// Lamps and the sun: a change relights the bricks that can see the affected area.
 	private void DetectLightChanges()
@@ -2030,7 +2030,7 @@ public partial class RCGIManager : Node
 	/// index mode * entries + entry.
 	/// The list is a pooled byte buffer of `length` ints; Dispatch returns it to ArrayPool<byte>.Shared.
 	private byte[] BuildWorkList(out int length, out int[] traceOffsets, out int[] traceCounts, out int[] mergeOffsets, out int[] mergeCounts,
-		out int[] blurOffsets, out int[] blurCounts)
+		out int[][] blurOffsets, out int[][] blurCounts)
 	{
 		Vector3 cam = ViewCamera()?.GlobalPosition ?? Vector3.Zero;
 		bool sleep = SleepWhenSettled;
@@ -2146,30 +2146,50 @@ public partial class RCGIManager : Node
 		traceCounts = new int[ModeCount * n];
 		mergeOffsets = new int[n];
 		mergeCounts = new int[n];
-		blurOffsets = new int[n];
-		blurCounts = new int[n];
-		// Overall blur (rc_blur): the level-0 bricks updated this frame and the ones next to them (a probe's
-		// blurred value changes with its neighbours'), each once.
-		List<Brick>[] blurred = _blurBricks;
-		if (blurred.Length != n)
-			blurred = _blurBricks = new List<Brick>[n];
+		// Overall blur (rc_blur, passes x, y, z): the last (z) pass covers the bricks within BlurRadius of
+		// the level-0 bricks updated this frame (their blurred light changed); y must also cover what z
+		// reads along z, and x what y reads along y.
+		blurOffsets = new int[3][];
+		blurCounts = new int[3][];
+		List<Brick>[][] blurred = _blurBricks;
+		if (blurred.Length != 3 || blurred[0].Length != n)
+			blurred = _blurBricks = [new List<Brick>[n], new List<Brick>[n], new List<Brick>[n]];
 		bool blurOn = _scene.Blur > 0f;
-		int stamp = ++_stamp;
+		int rb = (Math.Clamp(_scene.BlurRadius, 1, 4) + BrickSize - 1) / BrickSize;
+		for (int pass = 0; pass < 3; pass++)
+		{
+			blurOffsets[pass] = new int[n];
+			blurCounts[pass] = new int[n];
+		}
 		for (int e = 0; e < n; e++)
 		{
-			(blurred[e] ??= []).Clear();
-			if (!blurOn || _entries[e].Level != 0)
+			foreach (List<Brick>[] lists in blurred)
+				(lists[e] ??= []).Clear();
+			if (!blurOn || _entries[e].Level != 0 || merged[e].Count == 0)
 				continue;
-			foreach (Brick b in merged[e])
-				for (int k = 0; k < 7; k++)
+			Dictionary<Vector3I, Brick> at = _brickAt[e];
+			void Add(List<Brick> list, int stamp, Vector3I coord)
+			{
+				if (at.TryGetValue(coord, out Brick nb) && nb.Stamp != stamp)
 				{
-					Vector3I d = k == 0 ? Vector3I.Zero : new Vector3I(k == 1 ? -1 : k == 2 ? 1 : 0, k == 3 ? -1 : k == 4 ? 1 : 0, k == 5 ? -1 : k == 6 ? 1 : 0);
-					if (_brickAt[e].TryGetValue(b.Coord + d, out Brick nbr) && nbr.Stamp != stamp)
-					{
-						nbr.Stamp = stamp;
-						blurred[e].Add(nbr);
-					}
+					nb.Stamp = stamp;
+					list.Add(nb);
 				}
+			}
+			int sz = ++_stamp;
+			foreach (Brick b in merged[e])
+				for (int z = -rb; z <= rb; z++)
+				for (int y = -rb; y <= rb; y++)
+				for (int x = -rb; x <= rb; x++)
+					Add(blurred[2][e], sz, b.Coord + new Vector3I(x, y, z));
+			int sy = ++_stamp;
+			foreach (Brick b in blurred[2][e])
+				for (int z = -rb; z <= rb; z++)
+					Add(blurred[1][e], sy, b.Coord + new Vector3I(0, 0, z));
+			int sx = ++_stamp;
+			foreach (Brick b in blurred[1][e])
+				for (int y = -rb; y <= rb; y++)
+					Add(blurred[0][e], sx, b.Coord + new Vector3I(0, y, 0));
 		}
 		int total = 0;
 		foreach (List<Brick> l in traced)
@@ -2178,9 +2198,10 @@ public partial class RCGIManager : Node
 		foreach (List<Brick> l in merged)
 			foreach (Brick b in l)
 				total += b.Probes.Length;
-		foreach (List<Brick> l in blurred)
-			foreach (Brick b in l)
-				total += b.Probes.Length;
+		foreach (List<Brick>[] lists in blurred)
+			foreach (List<Brick> l in lists)
+				foreach (Brick b in l)
+					total += b.Probes.Length;
 		byte[] bytes = ArrayPool<byte>.Shared.Rent(Math.Max(total, 1) * 4);
 		Span<int> dst = MemoryMarshal.Cast<byte, int>(bytes.AsSpan(0, total * 4));
 		int pos = 0;
@@ -2219,16 +2240,17 @@ public partial class RCGIManager : Node
 			}
 			mergeCounts[e] = pos - mergeOffsets[e];
 		}
-		for (int e = 0; e < n; e++)
-		{
-			blurOffsets[e] = pos;
-			foreach (Brick b in blurred[e])
+		for (int pass = 0; pass < 3; pass++)
+			for (int e = 0; e < n; e++)
 			{
-				b.Probes.CopyTo(dst.Slice(pos));
-				pos += b.Probes.Length;
+				blurOffsets[pass][e] = pos;
+				foreach (Brick b in blurred[pass][e])
+				{
+					b.Probes.CopyTo(dst.Slice(pos));
+					pos += b.Probes.Length;
+				}
+				blurCounts[pass][e] = pos - blurOffsets[pass][e];
 			}
-			blurCounts[e] = pos - blurOffsets[e];
-		}
 		length = total;
 		return bytes;
 	}
@@ -2237,7 +2259,8 @@ public partial class RCGIManager : Node
 	private bool _mergePending = true; // some brick may have MergeGen > 0
 	private int[] _levelInterval = [];
 	private Vector3 _cam;
-	private List<Brick>[] _tracedBricks = [], _mergedBricks = [], _blurBricks = [];
+	private List<Brick>[] _tracedBricks = [], _mergedBricks = [];
+	private List<Brick>[][] _blurBricks = []; // per blur pass (x, y, z), per entry
 
 	/// Top level down (the GPU merges in the same order, so a whole chain resolves in one frame): traced
 	/// bricks are merged anyway; others flagged for a re-merge are added nearest-first within MergeBudget.
@@ -2308,7 +2331,7 @@ public partial class RCGIManager : Node
 	/// one (RD frees the sets that used the old buffer with it).
 	private void CreateUniformSets()
 	{
-		foreach (Rid set in new[] { _linksSet, _parallaxSet, _visSet, _traceSet, _mergeSet, _irrSet, _blurSet })
+		foreach (Rid set in new[] { _linksSet, _parallaxSet, _visSet, _traceSet, _mergeSet, _irrSet, _blurSetX, _blurSetY, _blurSetZ })
 			if (set.IsValid && _rd.UniformSetIsValid(set))
 				_rd.FreeRid(set);
 		RDUniform U(RenderingDevice.UniformType type, int binding, Rid rid)
@@ -2364,11 +2387,14 @@ public partial class RCGIManager : Node
 			U(Ssbo, 27, _emitterBuffer), U(Img, 28, _emitTex), U(Ssbo, 8, _lightBuffer), U(Ssbo, 32, _blurCacheBuffer),
 			U(Ssbo, 33, _brickOfProbeBuffer), U(Ssbo, 34, _brickChangeBuffer),
 		], _irrShader, 0);
-		_blurSet = _rd.UniformSetCreate(
+		Rid BlurSet(Rid src, Rid dst) => _rd.UniformSetCreate(
 		[
 			U(Ubo, 0, _paramsBuffer), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 13, _workListBuffer),
-			U(Img, 3, _irrTex), U(Img, 35, _irrBlurTex), U(Ssbo, 32, _blurCacheBuffer),
+			U(Img, 3, _irrTex), U(Img, 36, src), U(Img, 35, dst), U(Ssbo, 32, _blurCacheBuffer),
 		], _blurShader, 0);
+		_blurSetX = BlurSet(_irrTex, _blurTmpA);
+		_blurSetY = BlurSet(_blurTmpA, _blurTmpB);
+		_blurSetZ = BlurSet(_blurTmpB, _irrBlurTex);
 	}
 
 	/// Growing buffers (scene geometry, lights): replaced by a bigger one when `bytes` doesn't fit. The
@@ -2497,6 +2523,11 @@ public partial class RCGIManager : Node
 		_irrTex = CreateAtlas(_tilesPerRow * IrradianceResolution, _rows * IrradianceResolution,
 			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
 		_irrBlurTex = CreateAtlas(_tilesPerRow * IrradianceResolution, _rows * IrradianceResolution,
+			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
+		// Blur's separable passes: x and y results (only the listed probes' tiles are meaningful).
+		_blurTmpA = CreateAtlas(_tilesPerRow * IrradianceResolution, _rows * IrradianceResolution,
+			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
+		_blurTmpB = CreateAtlas(_tilesPerRow * IrradianceResolution, _rows * IrradianceResolution,
 			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
 		// Visibility starts as "nothing within range" until each probe's map is traced.
 		_visTex = CreateAtlas(_tilesPerRow * VisibilityResolution, _rows * VisibilityResolution,
@@ -2629,7 +2660,7 @@ public partial class RCGIManager : Node
 	private void Dispatch(ulong frame, byte[] paramsData, byte[] boxData, byte[] instanceData, byte[] bvhData, byte[] bvhPrimData,
 		byte[] blasData, byte[] triData, byte[] hitPageData, byte[] terrainData, byte[] terrainHeightData, byte[] emitterData, byte[] tbvhData, byte[] tbvhPrimData, byte[] lightData, int[] visBatch,
 		int[] maskList, int[] maskOffsets, int[] maskCounts, byte[] workList, int workLength, int[] traceOffsets, int[] traceCounts,
-		int[] mergeOffsets, int[] mergeCounts, int[] blurOffsets, int[] blurCounts)
+		int[] mergeOffsets, int[] mergeCounts, int[][] blurOffsets, int[][] blurCounts)
 	{
 		if (!_gpuReady)
 		{
@@ -2741,17 +2772,21 @@ public partial class RCGIManager : Node
 				DispatchIn(list, GroupsFor(mergeCounts[e], IrrProbesPerGroup), e, mergeOffsets[e], mergeCounts[e]);
 		}
 		_rd.ComputeListEnd();
-		bool anyBlur = false;
-		foreach (int count in blurCounts)
-			anyBlur |= count > 0;
-		if (anyBlur)
+		// Blur: x, y, z passes, each its own list (the next reads what it wrote).
+		Rid[] blurSets = [_blurSetX, _blurSetY, _blurSetZ];
+		for (int pass = 0; pass < 3; pass++)
 		{
-			list = BeginList(_blurPipeline, _blurSet);
+			bool any = false;
+			foreach (int count in blurCounts[pass])
+				any |= count > 0;
+			if (!any)
+				continue;
+			list = BeginList(_blurPipeline, blurSets[pass]);
 			foreach (RegionInfo region in _regions)
 			{
 				int e = region.FirstEntry;
-				if (blurCounts[e] > 0)
-					DispatchIn(list, blurCounts[e], e, blurOffsets[e], blurCounts[e]);
+				if (blurCounts[pass][e] > 0)
+					DispatchIn(list, blurCounts[pass][e], e, blurOffsets[pass][e], blurCounts[pass][e], pass | (pass == 2 ? 4 : 0));
 			}
 			_rd.ComputeListEnd();
 		}
@@ -2934,7 +2969,7 @@ public partial class RCGIManager : Node
 		long tDetect = System.Diagnostics.Stopwatch.GetTimestamp();
 		_frame++;
 		byte[] workList = BuildWorkList(out int workLength, out int[] traceOffsets, out int[] traceCounts, out int[] mergeOffsets, out int[] mergeCounts,
-			out int[] blurOffsets, out int[] blurCounts);
+			out int[][] blurOffsets, out int[][] blurCounts);
 		long tSchedule = System.Diagnostics.Stopwatch.GetTimestamp();
 		// Lights: repacked by the scene only when one changed.
 		byte[] lightData = _scene.PackLights(out int lightCount);
@@ -3021,6 +3056,7 @@ public partial class RCGIManager : Node
 		f[40] = Mathf.Clamp(_scene.LightBlur, 0f, 0.95f);
 		f[41] = Mathf.Max(_scene.LightBlurRadius, 0f);
 		f[42] = Mathf.Clamp(_scene.Blur, 0f, 1f);
+		f[43] = Mathf.Clamp(_scene.BlurRadius, 1, 4);
 		return RCGIScene.ToBytes(f);
 	}
 
@@ -3056,7 +3092,7 @@ public partial class RCGIManager : Node
 
 	private Rid[] AllRids() =>
 	[
-		_traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet, _blurSet,
+		_traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet, _blurSetX, _blurSetY, _blurSetZ,
 		_tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline, _blurPipeline,
 		_traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader, _blurShader,
 		_paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer,
@@ -3064,7 +3100,7 @@ public partial class RCGIManager : Node
 		_brickOfProbeBuffer, _brickChangeBuffer,
 		_hitBuffer, _directBuffer,
 		_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer, _brickRayBuffer,
-		_irrTex, _irrBlurTex, _visTex, _emitTex, _linearSampler, _nearestSampler,
+		_irrTex, _irrBlurTex, _blurTmpA, _blurTmpB, _visTex, _emitTex, _linearSampler, _nearestSampler,
 	];
 
 	public override void _ExitTree()
