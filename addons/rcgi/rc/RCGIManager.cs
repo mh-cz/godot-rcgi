@@ -618,6 +618,7 @@ public partial class RCGIManager : Node
 	{
 		public readonly float Spacing, Clearance, FarLimit, QueryRange, Step, EmClear, KeepAboveFloor;
 		public readonly bool Push; // RCGIScene.ProbesInGeometry
+		public readonly Aabb[] Zones; // character zones: probes in them stay on (UpdateCharacterZones)
 
 		public PlacementParams(RCGIManager m, Entry e0)
 		{
@@ -630,6 +631,7 @@ public partial class RCGIManager : Node
 			EmClear = Mathf.Min(m.EmissiveClearance * Spacing, 1f);
 			KeepAboveFloor = m.KeepAboveFloor;
 			Push = m.ProbesInGeometry == RCGIScene.ProbesInGeometryMode.Push;
+			Zones = m._characterZoneSnapshot;
 		}
 
 		/// How far a geometry change can affect placement (relocation search + clearances).
@@ -685,7 +687,16 @@ public partial class RCGIManager : Node
 		}
 		keep = d > 0.02f && (d <= pp.FarLimit
 			|| _scene.TransparentDistance(basePos + offset, pp.FarLimit) < pp.FarLimit // near glass
-			|| (pp.KeepAboveFloor > 0f && _scene.DistanceBelow(basePos + offset, pp.KeepAboveFloor) <= pp.KeepAboveFloor));
+			|| (pp.KeepAboveFloor > 0f && _scene.DistanceBelow(basePos + offset, pp.KeepAboveFloor) <= pp.KeepAboveFloor)
+			|| InZones(basePos + offset, pp.Zones)); // around a character
+
+		static bool InZones(Vector3 p, Aabb[] zones)
+		{
+			foreach (Aabb z in zones)
+				if (z.HasPoint(p))
+					return true;
+			return false;
+		}
 	}
 
 	private void PlaceProbes()
@@ -1401,7 +1412,7 @@ public partial class RCGIManager : Node
 					_emitterChanges.Add(_prevBounds[k]);
 				if (_prevAlive[k] && !first && (isBox || meshes[m].Skeleton == null))
 				{
-					_placementDirty = _placementDirty?.Merge(_prevBounds[k]) ?? _prevBounds[k];
+					AddPlacementDirty(_prevBounds[k]);
 				}
 				_prevAlive[k] = false;
 				continue;
@@ -1460,7 +1471,7 @@ public partial class RCGIManager : Node
 					if (placementChange)
 					{
 						Aabb area = _prevAlive[k] ? _prevBounds[k].Merge(bounds) : bounds;
-						_placementDirty = _placementDirty?.Merge(area) ?? area;
+						AddPlacementDirty(area);
 					}
 				}
 				// A glowing object that changed in any way (the scene stamped it): its light at every probe
@@ -1479,6 +1490,7 @@ public partial class RCGIManager : Node
 		}
 		_seenGeometryClock = clock;
 		UpdateMoving();
+		UpdateCharacterZones();
 		foreach (var (node, changed) in _movedByNode)
 		{
 			// Characters don't affect merge masks / visibility maps (the GPU passes skip them too).
@@ -1506,11 +1518,12 @@ public partial class RCGIManager : Node
 		}
 		// While geometry keeps moving, re-place at most every ProbeUpdateInterval (the first change after a
 		// quiet spell goes right away); whatever moved since is picked up by the next one.
-		if (_replaceTask == null && _placementDirty is Aabb dirty
+		if (_replaceTask == null && _placementDirty.Count > 0
 			&& Time.GetTicksMsec() - _lastRePlaceMs >= (ulong)(Mathf.Max(_scene.ProbeUpdateInterval, 0f) * 1000f))
 		{
 			_lastRePlaceMs = Time.GetTicksMsec();
-			_placementDirty = null;
+			var dirty = new List<(Aabb, bool)>(_placementDirty);
+			_placementDirty.Clear();
 			StartRePlace(dirty);
 		}
 	}
@@ -1520,15 +1533,16 @@ public partial class RCGIManager : Node
 		public int Entry;
 		public int[] Probes;
 		public (Vector3 Offset, bool Keep)[] Results;
+		public PlacementParams Params; // made on the main thread (character zones snapshot)
 	}
 
 	private System.Threading.Tasks.Task _replaceTask;
-	private Aabb _replaceChanged;
+	private List<(Aabb Box, bool Geometry)> _replaceChanged;
 	private List<RePlaceJob> _replaceJobs;
 
 	/// Probe placement around static geometry that moved (at most every RCGIScene.ProbeUpdateInterval while it moves),
 	/// computed on a worker from the current geometry; ApplyRePlace takes the result a frame or two later.
-	private void StartRePlace(Aabb changed)
+	private void StartRePlace(List<(Aabb Box, bool Geometry)> changed)
 	{
 		_scene.RefreshPlacementGeometry();
 		_scene.SceneDistance(Vector3.Zero, 0f); // lookup grids built here, not on the worker
@@ -1538,13 +1552,19 @@ public partial class RCGIManager : Node
 		{
 			Entry e0 = _entries[region.FirstEntry];
 			var pp = new PlacementParams(this, e0);
-			Aabb zone = changed.Grow(pp.Reach);
-			if (!zone.Intersects(new Aabb(region.Min, region.Max - region.Min)))
-				continue;
-			var probes = new List<int>();
-			GridRange(e0, zone, probes.Add);
+			var probes = new HashSet<int>();
+			foreach (var (area, geometry) in changed)
+			{
+				Aabb zone = geometry ? area.Grow(pp.Reach) : area;
+				if (zone.Intersects(new Aabb(region.Min, region.Max - region.Min)))
+					GridRange(e0, zone, i => probes.Add(i));
+			}
 			if (probes.Count > 0)
-				jobs.Add(new RePlaceJob { Entry = region.FirstEntry, Probes = probes.ToArray(), Results = new (Vector3, bool)[probes.Count] });
+			{
+				int[] list = [.. probes];
+				Array.Sort(list);
+				jobs.Add(new RePlaceJob { Entry = region.FirstEntry, Probes = list, Results = new (Vector3, bool)[list.Length], Params = pp });
+			}
 		}
 		_replaceChanged = changed;
 		_replaceJobs = jobs;
@@ -1554,7 +1574,7 @@ public partial class RCGIManager : Node
 			foreach (RePlaceJob job in jobs)
 			{
 				Entry e0 = _entries[job.Entry];
-				var pp = new PlacementParams(this, e0);
+				PlacementParams pp = job.Params;
 				Parallel.For(0, job.Probes.Length, options, k =>
 				{
 					PlaceOne(e0, job.Probes[k], pp, out Vector3 off, out bool keep);
@@ -1568,11 +1588,12 @@ public partial class RCGIManager : Node
 	/// with new visibility maps and merge masks; probes coming on take a spare atlas slot (the atlas grows
 	/// when none is left) and, in a brick that was empty, get the brick added (AddBrick); probes going off
 	/// free theirs. Only past the hard limits (atlas texture size, ray count) is the GI rebuilt instead.
-	private void ApplyRePlace(Aabb changed, List<RePlaceJob> jobs)
+	private void ApplyRePlace(List<(Aabb Box, bool Geometry)> changed, List<RePlaceJob> jobs)
 	{
 		bool rebuild = false;
 		int movedCount = 0, onCount = 0, offCount = 0;
 		var created = new List<Brick>();
+		var touched = new HashSet<Brick>(); // bricks whose probes moved, came on or went off
 		var changedProbes = new List<(int Entry, int Probe)>();
 		foreach (RePlaceJob job in jobs)
 		{
@@ -1580,7 +1601,6 @@ public partial class RCGIManager : Node
 			Entry e0 = _entries[e];
 			int[] probes = job.Probes;
 			var results = job.Results;
-			var touched = new HashSet<Brick>();
 			for (int k = 0; k < probes.Length; k++)
 			{
 				int i = probes[k], gp = e0.PdOffset + i;
@@ -1655,8 +1675,14 @@ public partial class RCGIManager : Node
 					EnqueueVisibility(gp);
 				EnqueueMask(e, i);
 			}
-			// Their rays start somewhere else now: re-trace around the change (moved and new probes).
-			MarkChanged(changed, ModeFull);
+			// Their rays start somewhere else now: re-trace around a geometry change, and the bricks whose
+			// probes changed (all a character zone changes).
+			foreach (var (area, geometry) in changed)
+				if (geometry)
+					MarkChanged(area, ModeFull);
+			foreach (Brick b in touched)
+				if (b != null)
+					MarkBrick(b, ModeFull);
 			GD.Print($"RC: probes re-placed around a change: {movedCount} moved, {onCount} on, {offCount} off" +
 				(created.Count > 0 ? $", {created.Count} bricks added" : ""));
 		}
@@ -1684,7 +1710,96 @@ public partial class RCGIManager : Node
 	private readonly List<Aabb> _emitterChanges = [];
 	private readonly Stack<int> _freeSlots = new(); // unused irradiance / visibility atlas slots
 	private Dictionary<Vector3I, Brick>[] _brickAt = []; // per entry: brick grid cell -> brick
-	private Aabb? _placementDirty; // static geometry changed here since the last RePlace
+	/// Placement is stale here since the last RePlace. Geometry: static geometry changed (re-placed with
+	/// the placement reach around it, and everything that sees it re-traced). Otherwise a character zone
+	/// moved: only the probes inside it can change, and only their bricks are re-traced.
+	private readonly List<(Aabb Box, bool Geometry)> _placementDirty = [];
+
+	/// Queues an area for probe placement, merged with any queued area of its kind it touches (separate
+	/// things far apart - a door and a character - stay separate instead of one box spanning both).
+	private void AddPlacementDirty(Aabb area, bool geometry = true)
+	{
+		for (int i = _placementDirty.Count - 1; i >= 0; i--)
+		{
+			if (_placementDirty[i].Geometry != geometry || !_placementDirty[i].Box.Grow(0.5f).Intersects(area))
+				continue;
+			area = area.Merge(_placementDirty[i].Box);
+			_placementDirty.RemoveAt(i);
+		}
+		_placementDirty.Add((area, geometry));
+	}
+
+	// Character zones (RCGIScene.CharacterProbeMargin): probes stay on in a box around each character,
+	// wherever it is. The box is grown by twice the margin and only moves (re-placing probes around the
+	// old and new box) once the character comes within the margin of its edge.
+	private readonly Dictionary<Node, Aabb> _characterNow = []; // this frame's character bounds (per skeleton)
+	private readonly HashSet<Node> _characterMeshes = [];
+	private readonly List<int> _characterSlots = [];
+	private int _characterScanCount = -1;
+	private readonly Dictionary<Node, Aabb> _characterZones = [];
+	private Aabb[] _characterZoneSnapshot = []; // immutable: read by the placement worker
+	private readonly List<Node> _goneCharacters = [];
+
+	private void UpdateCharacterZones()
+	{
+		float margin = Mathf.Max(_scene.CharacterProbeMargin, 0f);
+		bool changed = false;
+		// Read from the nodes, not from the traced geometry: with CharactersAffectGi off characters aren't
+		// traced, but they still need probes around them. A skinned mesh's AABB is its rest pose, which
+		// the margin covers.
+		_characterNow.Clear();
+		_characterMeshes.Clear();
+		if (margin > 0f)
+		{
+			IReadOnlyList<RCGIScene.MeshSource> meshes = _scene.Meshes;
+			// Which mesh slots are characters: rescanned when the list changes and once a second (respawns
+			// reuse slots), not every frame - a level can have thousands of static meshes.
+			if (meshes.Count != _characterScanCount || _frame % 60 == 0)
+			{
+				_characterScanCount = meshes.Count;
+				_characterSlots.Clear();
+				for (int i = 0; i < meshes.Count; i++)
+					if (meshes[i].Skeleton != null)
+						_characterSlots.Add(i);
+			}
+			foreach (int i in _characterSlots)
+			{
+				if (i >= meshes.Count)
+					continue;
+				RCGIScene.MeshSource ms = meshes[i];
+				if (ms.Skeleton == null || !ms.Alive || !IsInstanceValid(ms.Node) || !IsInstanceValid(ms.Skeleton)
+					|| !_characterMeshes.Add(ms.Node) || !ms.Node.IsVisibleInTree())
+					continue;
+				Aabb b = ms.Node.GlobalTransform * ms.Node.GetAabb();
+				_characterNow[ms.Skeleton] = _characterNow.TryGetValue(ms.Skeleton, out Aabb cb) ? cb.Merge(b) : b;
+			}
+		}
+		if (margin > 0f)
+			foreach (var (key, now) in _characterNow)
+			{
+				Aabb need = now.Grow(margin);
+				bool had = _characterZones.TryGetValue(key, out Aabb zone);
+				if (had && zone.Encloses(need))
+					continue;
+				Aabb box = now.Grow(2f * margin);
+				if (had)
+					AddPlacementDirty(zone, geometry: false);
+				AddPlacementDirty(box, geometry: false);
+				_characterZones[key] = box;
+				changed = true;
+			}
+		_goneCharacters.Clear();
+		foreach (var (key, zone) in _characterZones)
+			if (margin <= 0f || !IsInstanceValid(key) || !key.IsInsideTree())
+			{
+				_goneCharacters.Add(key);
+				AddPlacementDirty(zone, geometry: false);
+			}
+		foreach (Node key in _goneCharacters)
+			_characterZones.Remove(key);
+		if (changed || _goneCharacters.Count > 0)
+			_characterZoneSnapshot = [.. _characterZones.Values];
+	}
 	private ulong _lastRePlaceMs; // when the last RePlace started (RCGIScene.ProbeUpdateInterval counts from here)
 	private static bool Glows(Color emission) => emission.R + emission.G + emission.B > 0f;
 

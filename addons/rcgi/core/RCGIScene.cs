@@ -269,6 +269,11 @@ public partial class RCGIScene : Node
 	/// their own change and their shadows. A person changes the light of nearby walls and floor, not of a
 	/// room 20 m away; a larger reach keeps far more of the level awake while they animate.
 	[Export(PropertyHint.Range, "0.5,30,0.5,or_greater")] public float CharacterReach = 4f;
+	/// Probes stay on within this distance (m) of characters (skinned meshes) wherever they are - also in
+	/// open air past KeepAboveFloor (jumping, climbing, flying) - so they keep their own volume's light
+	/// instead of falling back to a coarser one. The kept area follows them in steps of about this size.
+	/// 0 = off.
+	[Export(PropertyHint.Range, "0,3,0.1,or_greater,suffix:m")] public float CharacterProbeMargin = 1f;
 	/// SettleUpdates for changes that only come from characters or moving lights. 1 = only the bricks they
 	/// marked update; each step more also re-lights the bricks within BounceWakeDistance of the last ones,
 	/// so with 4 an animating character kept the whole level re-tracing for a small indirect effect.
