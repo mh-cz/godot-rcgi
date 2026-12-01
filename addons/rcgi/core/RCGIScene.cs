@@ -291,11 +291,12 @@ public partial class RCGIScene : Node
 	[Export(PropertyHint.Range, "0,0.95,0.05")] public float LightBlur = 0.5f;
 	/// How far (m) from glowing objects and lamps Light Blur reaches.
 	[Export(PropertyHint.Range, "0,8,0.1,or_greater,suffix:m")] public float LightBlurRadius = 2f;
-	/// Smooths the GI everywhere: every probe blends with the neighbours it can see (no light through
-	/// walls), hiding the probe grid where light or shadows change faster than the probe spacing (e.g. the
-	/// shadows of a big glowing object's surroundings). Near lights the stronger of this and Light Blur
-	/// applies. 0 = off. Softens real detail too (contact shadows, light pooling in corners).
-	[Export(PropertyHint.Range, "0,0.95,0.05")] public float Blur = 0f;
+	/// Smooths the GI everywhere: the materials see each probe blended with the neighbours it can see (no
+	/// light through walls), hiding the probe grid where light or shadows change faster than the probe
+	/// spacing (e.g. the shadows around a big glowing object). Computed into a separate copy whenever a
+	/// probe updates, so changes show in full at once (no delay). 1 = probe and neighbours weighted
+	/// equally; 0 = off. Softens real detail too (contact shadows, light pooling in corners).
+	[Export(PropertyHint.Range, "0,1,0.05")] public float Blur = 0f;
 	/// Bounce light at ray hits comes from the base (lowest-priority) region containing the hit, so the
 	/// multi-bounce loop is the same everywhere and overlapping fine regions don't come out brighter.
 	/// Off = from the highest-priority region (more detail in bounces, but regions can disagree).

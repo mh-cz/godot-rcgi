@@ -1,0 +1,74 @@
+// Pass 4 (RCGIScene.Blur, per region, listed level-0 probes): the blurred irradiance atlas the materials
+// sample. Each probe's tile is mixed with the average of its face neighbours' tiles - only neighbours it
+// can see (mask in blur_cache, from rc_irradiance), so no light through walls. Reads the irradiance
+// atlas as this frame's irradiance pass left it and writes a separate atlas: nothing feeds back, so a
+// change shows in full the frame it is computed. The list holds the probes updated this frame and those
+// of the bricks next to them (their neighbour changed).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant, std430) uniform Push {
+	ivec4 job; // x = level-0 cascade entry of the region, y/z = work-list offset/count
+}
+pc;
+
+layout(set = 0, binding = 13, std430) restrict readonly buffer WorkList {
+	int work_list[];
+};
+
+layout(set = 0, binding = 3, rgba16f) uniform restrict readonly image2D irradiance_atlas;
+layout(set = 0, binding = 35, rgba16f) uniform restrict writeonly image2D blur_atlas;
+
+// Per level-0 probe: usable face neighbours in bits 8-13 (rc_irradiance).
+layout(set = 0, binding = 32, std430) restrict readonly buffer BlurCache {
+	uint blur_cache[];
+};
+
+void main() {
+	int entry = int(flat_group());
+	if (entry >= pc.job.z) {
+		return;
+	}
+	int c = pc.job.x;
+	int probe = work_list[pc.job.y + entry] & 0x7FFFFF;
+	if (!probe_active(c, probe)) {
+		return;
+	}
+	int gp = c_pd_offset(c) + probe;
+	ivec2 own = probe_tile(gp);
+	uint mask = (blur_cache[gp] >> 8u) & 63u;
+	ivec3 pc3 = c_probe_coords(c, probe);
+	ivec2 nb[6];
+	int nn = 0;
+	for (int i = 0; i < 6; i++) {
+		if ((mask & (1u << uint(i))) == 0u) {
+			continue;
+		}
+		ivec3 d = ivec3(0);
+		d[i >> 1] = (i & 1) == 0 ? -1 : 1;
+		ivec3 q = pc3 + d;
+		if (any(lessThan(q, ivec3(0))) || any(greaterThanEqual(q, c_counts(c)))) {
+			continue;
+		}
+		int n = c_probe_index(c, q);
+		if (!probe_active(c, n)) {
+			continue;
+		}
+		nb[nn++] = probe_tile(c_pd_offset(c) + n);
+	}
+	// Blur 1 = the probe and its (up to six) neighbours weighted equally.
+	float w = clamp(params.blur.z, 0.0, 1.0) * 6.0 / 7.0;
+	for (int t = int(gl_LocalInvocationID.x); t < RC_IRR * RC_IRR; t += 64) {
+		ivec2 tex = ivec2(t % RC_IRR, t / RC_IRR);
+		vec4 v = imageLoad(irradiance_atlas, own + tex);
+		vec3 sum = vec3(0.0);
+		float n = 0.0;
+		for (int k = 0; k < nn; k++) {
+			vec4 u = imageLoad(irradiance_atlas, nb[k] + tex);
+			if (u.a > 0.0) {
+				sum += u.rgb;
+				n += 1.0;
+			}
+		}
+		imageStore(blur_atlas, own + tex, vec4(n > 0.0 ? mix(v.rgb, sum / n, w) : v.rgb, v.a));
+	}
+}

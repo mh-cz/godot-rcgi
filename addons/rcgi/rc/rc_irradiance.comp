@@ -178,23 +178,23 @@ void main() {
 	}
 	// Light blur: how near a light this probe is (one thread), and which face neighbours it can blend
 	// with (six threads: active, and in clear sight - no light through walls).
-	// Overall blur (params.blur.z) everywhere; near lights the stronger of it and the light blur.
-	float blur_strength = params.blur.x, blur_radius = params.blur.y, blur_all = params.blur.z;
+	// The neighbour mask is also what rc_blur (overall blur, params.blur.z) blends with.
+	float blur_strength = params.blur.x, blur_radius = params.blur.y;
 	bool light_blur = blur_strength > 0.0 && blur_radius > 0.0;
-	bool blur_on = light_blur || blur_all > 0.0;
+	bool need_mask = light_blur || params.blur.z > 0.0;
 	int gp_self = c_pd_offset(c) + probe;
-	if (live && blur_on && !relit) {
+	if (live && light_blur && !relit) {
 		// Cached: weight and neighbour mask from the last time this probe's light changed.
 		uint cached = blur_cache[gp_self];
 		if (texel == 6) {
-			s_blur[slot] = max(blur_all, blur_strength * float(cached & 0xFFu) / 255.0);
+			s_blur[slot] = blur_strength * float(cached & 0xFFu) / 255.0;
 		}
 		if (texel < 6 && ((cached >> (8u + uint(texel))) & 1u) != 0u) {
 			ivec3 dstep = ivec3(0);
 			dstep[texel >> 1] = (texel & 1) == 0 ? -1 : 1;
 			s_nb_tile[slot * 6 + texel] = probe_tile(c_pd_offset(c) + c_probe_index(c, c_probe_coords(c, probe) + dstep));
 		}
-	} else if (live && blur_on) {
+	} else if (live && need_mask && relit) {
 		vec3 o = probe_world(c, probe);
 		if (texel == 6) {
 			float near = 0.0;
@@ -208,7 +208,7 @@ void main() {
 				}
 				near = clamp(1.0 - d / blur_radius, 0.0, 1.0);
 			}
-			s_blur[slot] = max(blur_all, blur_strength * near);
+			s_blur[slot] = blur_strength * near;
 			atomicAnd(blur_cache[gp_self], ~0xFFu);
 			atomicOr(blur_cache[gp_self], uint(near * 255.0 + 0.5));
 		}

@@ -299,6 +299,7 @@ public partial class RCGIManager : Node
 	private float _wakeListDistance = -1f; // BounceWakeDistance the wake lists were built for
 
 	private readonly Texture2Drd _irradianceTexture = new();
+	private readonly Texture2Drd _irradianceBlurTexture = new(); // RCGIScene.Blur: what the materials sample (rc_blur)
 	private readonly Texture2Drd _visibilityTexture = new();
 	private ImageTexture _probeDataTexture;
 	private float[] _regionTable = []; // vec4 array uniform, sent as a PackedFloat32Array (a PackedColorArray gets colour-converted)
@@ -329,7 +330,8 @@ public partial class RCGIManager : Node
 	private Rid _irrTex, _visTex, _emitTex;
 	private Rid _linearSampler; // trace pass: hardware bilinear lookups into the irradiance atlas
 	private Rid _nearestSampler; // trace pass: textureGather on the visibility atlas
-	private Rid _traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader;
+	private Rid _traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader, _blurShader;
+	private Rid _blurPipeline, _blurSet, _irrBlurTex;
 	private Rid _tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline;
 	private Rid _traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet;
 	private bool _gpuReady;
@@ -991,7 +993,7 @@ public partial class RCGIManager : Node
 		if (!Active)
 			return;
 		_scene.SetMaterialParam("rc_energy", Energy);
-		_scene.SetMaterialParam("rc_irradiance", _irradianceTexture);
+		_scene.SetMaterialParam("rc_irradiance", _scene.Blur > 0f ? _irradianceBlurTexture : _irradianceTexture);
 		_scene.SetMaterialParam("rc_visibility", _visibilityTexture);
 		_scene.SetMaterialParam("rc_probe_data", _probeDataTexture);
 		_scene.SetMaterialParam("rc_region_table", _regionTable);
@@ -1013,9 +1015,9 @@ public partial class RCGIManager : Node
 		_appliedTuning = TuningSignature();
 	}
 
-	private (float, float, float, bool, float, bool) _appliedTuning;
-	private (float, float, float, bool, float, bool) TuningSignature() =>
-		(Energy, NormalBias, ViewBias, UseVisibility, VisibilityRange, SmoothVisibility);
+	private (float, float, float, bool, float, bool, float) _appliedTuning;
+	private (float, float, float, bool, float, bool, float) TuningSignature() =>
+		(Energy, NormalBias, ViewBias, UseVisibility, VisibilityRange, SmoothVisibility, _scene.Blur);
 
 	// ---------------------------------------------------------------- visibility maps
 
@@ -1700,9 +1702,9 @@ public partial class RCGIManager : Node
 		if (_prevClearance >= 0f && !Mathf.IsEqualApprox(CharacterClearance, _prevClearance))
 			MarkAllChanged(ModeFull);
 		_prevClearance = CharacterClearance;
-		// Blur weights and neighbour masks are cached per probe and redone when its light changes
-		// (rc_irradiance): relight everything so a new blur setting reaches every probe.
-		var blur = new Vector3(_scene.LightBlur, _scene.LightBlurRadius, _scene.Blur);
+		// Light blur weights and neighbour masks are cached per probe and redone when its light changes
+		// (rc_irradiance): relight everything so a new setting reaches every probe.
+		var blur = new Vector3(_scene.LightBlur, _scene.LightBlurRadius, _scene.Blur > 0f ? 1f : 0f);
 		if (_prevBlur is Vector3 pb && !pb.IsEqualApprox(blur))
 			MarkAllChanged(ModeRelight);
 		_prevBlur = blur;
@@ -2027,7 +2029,8 @@ public partial class RCGIManager : Node
 	/// re-merged; the irradiance pass uses the level-0 merge lists). Trace lists are per mode and entry:
 	/// index mode * entries + entry.
 	/// The list is a pooled byte buffer of `length` ints; Dispatch returns it to ArrayPool<byte>.Shared.
-	private byte[] BuildWorkList(out int length, out int[] traceOffsets, out int[] traceCounts, out int[] mergeOffsets, out int[] mergeCounts)
+	private byte[] BuildWorkList(out int length, out int[] traceOffsets, out int[] traceCounts, out int[] mergeOffsets, out int[] mergeCounts,
+		out int[] blurOffsets, out int[] blurCounts)
 	{
 		Vector3 cam = ViewCamera()?.GlobalPosition ?? Vector3.Zero;
 		bool sleep = SleepWhenSettled;
@@ -2143,11 +2146,39 @@ public partial class RCGIManager : Node
 		traceCounts = new int[ModeCount * n];
 		mergeOffsets = new int[n];
 		mergeCounts = new int[n];
+		blurOffsets = new int[n];
+		blurCounts = new int[n];
+		// Overall blur (rc_blur): the level-0 bricks updated this frame and the ones next to them (a probe's
+		// blurred value changes with its neighbours'), each once.
+		List<Brick>[] blurred = _blurBricks;
+		if (blurred.Length != n)
+			blurred = _blurBricks = new List<Brick>[n];
+		bool blurOn = _scene.Blur > 0f;
+		int stamp = ++_stamp;
+		for (int e = 0; e < n; e++)
+		{
+			(blurred[e] ??= []).Clear();
+			if (!blurOn || _entries[e].Level != 0)
+				continue;
+			foreach (Brick b in merged[e])
+				for (int k = 0; k < 7; k++)
+				{
+					Vector3I d = k == 0 ? Vector3I.Zero : new Vector3I(k == 1 ? -1 : k == 2 ? 1 : 0, k == 3 ? -1 : k == 4 ? 1 : 0, k == 5 ? -1 : k == 6 ? 1 : 0);
+					if (_brickAt[e].TryGetValue(b.Coord + d, out Brick nbr) && nbr.Stamp != stamp)
+					{
+						nbr.Stamp = stamp;
+						blurred[e].Add(nbr);
+					}
+				}
+		}
 		int total = 0;
 		foreach (List<Brick> l in traced)
 			foreach (Brick b in l)
 				total += b.Probes.Length;
 		foreach (List<Brick> l in merged)
+			foreach (Brick b in l)
+				total += b.Probes.Length;
+		foreach (List<Brick> l in blurred)
 			foreach (Brick b in l)
 				total += b.Probes.Length;
 		byte[] bytes = ArrayPool<byte>.Shared.Rent(Math.Max(total, 1) * 4);
@@ -2188,6 +2219,16 @@ public partial class RCGIManager : Node
 			}
 			mergeCounts[e] = pos - mergeOffsets[e];
 		}
+		for (int e = 0; e < n; e++)
+		{
+			blurOffsets[e] = pos;
+			foreach (Brick b in blurred[e])
+			{
+				b.Probes.CopyTo(dst.Slice(pos));
+				pos += b.Probes.Length;
+			}
+			blurCounts[e] = pos - blurOffsets[e];
+		}
 		length = total;
 		return bytes;
 	}
@@ -2196,7 +2237,7 @@ public partial class RCGIManager : Node
 	private bool _mergePending = true; // some brick may have MergeGen > 0
 	private int[] _levelInterval = [];
 	private Vector3 _cam;
-	private List<Brick>[] _tracedBricks = [], _mergedBricks = [];
+	private List<Brick>[] _tracedBricks = [], _mergedBricks = [], _blurBricks = [];
 
 	/// Top level down (the GPU merges in the same order, so a whole chain resolves in one frame): traced
 	/// bricks are merged anyway; others flagged for a re-merge are added nearest-first within MergeBudget.
@@ -2267,7 +2308,7 @@ public partial class RCGIManager : Node
 	/// one (RD frees the sets that used the old buffer with it).
 	private void CreateUniformSets()
 	{
-		foreach (Rid set in new[] { _linksSet, _parallaxSet, _visSet, _traceSet, _mergeSet, _irrSet })
+		foreach (Rid set in new[] { _linksSet, _parallaxSet, _visSet, _traceSet, _mergeSet, _irrSet, _blurSet })
 			if (set.IsValid && _rd.UniformSetIsValid(set))
 				_rd.FreeRid(set);
 		RDUniform U(RenderingDevice.UniformType type, int binding, Rid rid)
@@ -2323,6 +2364,11 @@ public partial class RCGIManager : Node
 			U(Ssbo, 27, _emitterBuffer), U(Img, 28, _emitTex), U(Ssbo, 8, _lightBuffer), U(Ssbo, 32, _blurCacheBuffer),
 			U(Ssbo, 33, _brickOfProbeBuffer), U(Ssbo, 34, _brickChangeBuffer),
 		], _irrShader, 0);
+		_blurSet = _rd.UniformSetCreate(
+		[
+			U(Ubo, 0, _paramsBuffer), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 13, _workListBuffer),
+			U(Img, 3, _irrTex), U(Img, 35, _irrBlurTex), U(Ssbo, 32, _blurCacheBuffer),
+		], _blurShader, 0);
 	}
 
 	/// Growing buffers (scene geometry, lights): replaced by a bigger one when `bytes` doesn't fit. The
@@ -2351,6 +2397,7 @@ public partial class RCGIManager : Node
 		_traceShader = CompileShader("rc_trace", "rc_common", "rc_regions", "core/rcgi_geometry", "rc_scene", "rc_trace");
 		_mergeShader = CompileShader("rc_merge", "rc_common", "rc_merge");
 		_irrShader = CompileShader("rc_irradiance", "rc_common", "rc_static_geometry", "core/rcgi_geometry", "rc_emitters", "rc_irradiance");
+		_blurShader = CompileShader("rc_blur", "rc_common", "rc_blur");
 		_linksShader = CompileShader("rc_links", "rc_common", "rc_static_geometry", "core/rcgi_geometry", "rc_links");
 		_parallaxShader = CompileShader("rc_parallax", "rc_common", "rc_static_geometry", "core/rcgi_geometry", "rc_parallax");
 		_visShader = CompileShader("rc_visibility", "rc_common", "rc_regions", "rc_static_geometry", "core/rcgi_geometry", "rc_visibility");
@@ -2361,6 +2408,7 @@ public partial class RCGIManager : Node
 		_tracePipeline = _rd.ComputePipelineCreate(_traceShader);
 		_mergePipeline = _rd.ComputePipelineCreate(_mergeShader);
 		_irrPipeline = _rd.ComputePipelineCreate(_irrShader);
+		_blurPipeline = _rd.ComputePipelineCreate(_blurShader);
 		_linksPipeline = _rd.ComputePipelineCreate(_linksShader);
 		_parallaxPipeline = _rd.ComputePipelineCreate(_parallaxShader);
 		_visPipeline = _rd.ComputePipelineCreate(_visShader);
@@ -2448,6 +2496,8 @@ public partial class RCGIManager : Node
 			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
 		_irrTex = CreateAtlas(_tilesPerRow * IrradianceResolution, _rows * IrradianceResolution,
 			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
+		_irrBlurTex = CreateAtlas(_tilesPerRow * IrradianceResolution, _rows * IrradianceResolution,
+			RenderingDevice.DataFormat.R16G16B16A16Sfloat, new Color(0, 0, 0, 0));
 		// Visibility starts as "nothing within range" until each probe's map is traced.
 		_visTex = CreateAtlas(_tilesPerRow * VisibilityResolution, _rows * VisibilityResolution,
 			RenderingDevice.DataFormat.R16Sfloat, new Color(1e4f, 0, 0, 0));
@@ -2471,6 +2521,7 @@ public partial class RCGIManager : Node
 		CreateUniformSets();
 
 		_irradianceTexture.TextureRdRid = _irrTex;
+		_irradianceBlurTexture.TextureRdRid = _irrBlurTex;
 		_visibilityTexture.TextureRdRid = _visTex;
 		_gpuReady = true;
 	}
@@ -2578,7 +2629,7 @@ public partial class RCGIManager : Node
 	private void Dispatch(ulong frame, byte[] paramsData, byte[] boxData, byte[] instanceData, byte[] bvhData, byte[] bvhPrimData,
 		byte[] blasData, byte[] triData, byte[] hitPageData, byte[] terrainData, byte[] terrainHeightData, byte[] emitterData, byte[] tbvhData, byte[] tbvhPrimData, byte[] lightData, int[] visBatch,
 		int[] maskList, int[] maskOffsets, int[] maskCounts, byte[] workList, int workLength, int[] traceOffsets, int[] traceCounts,
-		int[] mergeOffsets, int[] mergeCounts)
+		int[] mergeOffsets, int[] mergeCounts, int[] blurOffsets, int[] blurCounts)
 	{
 		if (!_gpuReady)
 		{
@@ -2690,6 +2741,20 @@ public partial class RCGIManager : Node
 				DispatchIn(list, GroupsFor(mergeCounts[e], IrrProbesPerGroup), e, mergeOffsets[e], mergeCounts[e]);
 		}
 		_rd.ComputeListEnd();
+		bool anyBlur = false;
+		foreach (int count in blurCounts)
+			anyBlur |= count > 0;
+		if (anyBlur)
+		{
+			list = BeginList(_blurPipeline, _blurSet);
+			foreach (RegionInfo region in _regions)
+			{
+				int e = region.FirstEntry;
+				if (blurCounts[e] > 0)
+					DispatchIn(list, blurCounts[e], e, blurOffsets[e], blurCounts[e]);
+			}
+			_rd.ComputeListEnd();
+		}
 		_rd.CaptureTimestamp("rc_irradiance");
 		// Settling: hand this frame's brick changes to the main thread (a few KB, no stall), then start
 		// collecting the next frames'. While one readback is in flight the maxima keep accumulating.
@@ -2868,7 +2933,8 @@ public partial class RCGIManager : Node
 		int[] maskList = TakeMaskBatch(out int[] maskOffsets, out int[] maskCounts);
 		long tDetect = System.Diagnostics.Stopwatch.GetTimestamp();
 		_frame++;
-		byte[] workList = BuildWorkList(out int workLength, out int[] traceOffsets, out int[] traceCounts, out int[] mergeOffsets, out int[] mergeCounts);
+		byte[] workList = BuildWorkList(out int workLength, out int[] traceOffsets, out int[] traceCounts, out int[] mergeOffsets, out int[] mergeCounts,
+			out int[] blurOffsets, out int[] blurCounts);
 		long tSchedule = System.Diagnostics.Stopwatch.GetTimestamp();
 		// Lights: repacked by the scene only when one changed.
 		byte[] lightData = _scene.PackLights(out int lightCount);
@@ -2919,7 +2985,7 @@ public partial class RCGIManager : Node
 		CpuMs = Mathf.Lerp(CpuMs, cpuMs, TimingSmoothing);
 		ulong frame = _frame;
 		RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(frame, paramsData, boxData, instanceData, bvhData, bvhPrimData, blasData, triData, hitPageData, terrainData, terrainHeightData, emitterData, tbvhData, tbvhPrimData, lightData, visBatch,
-			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts)));
+			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts, blurOffsets, blurCounts)));
 	}
 
 	/// Params UBO; layout documented in rc_common.comp.
@@ -2954,7 +3020,7 @@ public partial class RCGIManager : Node
 		f[39] = _scene.TransparentCount;
 		f[40] = Mathf.Clamp(_scene.LightBlur, 0f, 0.95f);
 		f[41] = Mathf.Max(_scene.LightBlurRadius, 0f);
-		f[42] = Mathf.Clamp(_scene.Blur, 0f, 0.95f);
+		f[42] = Mathf.Clamp(_scene.Blur, 0f, 1f);
 		return RCGIScene.ToBytes(f);
 	}
 
@@ -2978,6 +3044,7 @@ public partial class RCGIManager : Node
 		_replaceTask?.Wait();
 		_gpuReady = false;
 		_irradianceTexture.TextureRdRid = new Rid();
+		_irradianceBlurTexture.TextureRdRid = new Rid();
 		_visibilityTexture.TextureRdRid = new Rid();
 		if (_rd == null)
 			return;
@@ -2989,15 +3056,15 @@ public partial class RCGIManager : Node
 
 	private Rid[] AllRids() =>
 	[
-		_traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet,
-		_tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline,
-		_traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader,
+		_traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet, _blurSet,
+		_tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline, _blurPipeline,
+		_traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader, _blurShader,
 		_paramsBuffer, _cascadeBuffer, _regionBuffer, _boxBuffer, _bvhBuffer, _bvhPrimBuffer, _lightBuffer, _rawBuffer, _mergedBuffer, _probeDataBuffer,
 		_instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer, _emitterBuffer, _tbvhBuffer, _tbvhPrimBuffer, _rayTransBuffer, _blurCacheBuffer,
 		_brickOfProbeBuffer, _brickChangeBuffer,
 		_hitBuffer, _directBuffer,
 		_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer, _brickRayBuffer,
-		_irrTex, _visTex, _emitTex, _linearSampler, _nearestSampler,
+		_irrTex, _irrBlurTex, _visTex, _emitTex, _linearSampler, _nearestSampler,
 	];
 
 	public override void _ExitTree()
@@ -3006,6 +3073,7 @@ public partial class RCGIManager : Node
 		_replaceTask?.Wait();
 		_gpuReady = false;
 		_irradianceTexture.TextureRdRid = new Rid();
+		_irradianceBlurTexture.TextureRdRid = new Rid();
 		_visibilityTexture.TextureRdRid = new Rid();
 		RenderingDevice rd = _rd;
 		_rd = null;
