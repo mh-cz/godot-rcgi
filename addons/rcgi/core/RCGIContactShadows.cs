@@ -26,7 +26,9 @@ public partial class RCGIContactShadows : CompositorEffect
 	private RenderingDevice _rd;
 	private Rid _shader, _pipeline, _maskTex, _params, _sampler;
 	private Vector2I _maskSize;
-	private bool _failed;
+	private bool _failed, _released;
+	private Godot.Collections.Array<RDUniform> _uniforms;
+	private Rid _boundDepth, _boundMask;
 
 	public RCGIContactShadows()
 	{
@@ -44,7 +46,7 @@ public partial class RCGIContactShadows : CompositorEffect
 
 	public override void _RenderCallback(int effectCallbackType, RenderData renderData)
 	{
-		if (effectCallbackType != (int)EffectCallbackTypeEnum.PreOpaque || _failed)
+		if (effectCallbackType != (int)EffectCallbackTypeEnum.PreOpaque || _failed || _released)
 			return;
 		if (renderData.GetRenderSceneBuffers() is not RenderSceneBuffersRD buffers || renderData.GetRenderSceneData() is not RenderSceneData data)
 			return;
@@ -100,15 +102,23 @@ public partial class RCGIContactShadows : CompositorEffect
 		else
 			_rd.BufferUpdate(_params, 0, (uint)bytes.Length, bytes);
 
+		// The uniform descriptions are built once and only re-pointed when a texture changes: new RDUniform
+		// objects every frame piled up as C# wrappers until a GC (thousands reported leaked at exit).
 		Rid depth = buffers.GetDepthLayer(0);
-		var depthU = new RDUniform { UniformType = RenderingDevice.UniformType.SamplerWithTexture, Binding = 0 };
-		depthU.AddId(_sampler);
-		depthU.AddId(depth);
-		var maskU = new RDUniform { UniformType = RenderingDevice.UniformType.Image, Binding = 1 };
-		maskU.AddId(_maskTex);
-		var paramsU = new RDUniform { UniformType = RenderingDevice.UniformType.UniformBuffer, Binding = 2 };
-		paramsU.AddId(_params);
-		Rid set = UniformSetCacheRD.GetCache(_shader, 0, [depthU, maskU, paramsU]);
+		if (_uniforms == null || depth != _boundDepth || _maskTex != _boundMask)
+		{
+			_boundDepth = depth;
+			_boundMask = _maskTex;
+			var depthU = new RDUniform { UniformType = RenderingDevice.UniformType.SamplerWithTexture, Binding = 0 };
+			depthU.AddId(_sampler);
+			depthU.AddId(depth);
+			var maskU = new RDUniform { UniformType = RenderingDevice.UniformType.Image, Binding = 1 };
+			maskU.AddId(_maskTex);
+			var paramsU = new RDUniform { UniformType = RenderingDevice.UniformType.UniformBuffer, Binding = 2 };
+			paramsU.AddId(_params);
+			_uniforms = [depthU, maskU, paramsU];
+		}
+		Rid set = UniformSetCacheRD.GetCache(_shader, 0, _uniforms);
 
 		long list = _rd.ComputeListBegin();
 		_rd.ComputeListBindComputePipeline(list, _pipeline);
@@ -141,32 +151,32 @@ public partial class RCGIContactShadows : CompositorEffect
 		return true;
 	}
 
-	/// Frees the GPU resources (render thread).
-	public void ReleaseGpu()
+	/// Frees the GPU resources on the render thread (queued after any frame still using them). Called when
+	/// RCGI detaches it, while the renderer still runs: left to the object's finalizer, at quit that came
+	/// after the renderer shut down (a fatal "free outside the render thread"). Not usable afterwards.
+	public void Release()
 	{
-		if (_rd == null)
+		if (_released)
 			return;
+		_released = true;
 		Mask.TextureRdRid = new Rid();
-		foreach (Rid r in new[] { _maskTex, _params, _pipeline, _shader, _sampler })
-			if (r.IsValid)
-				_rd.FreeRid(r);
+		RenderingDevice rd = _rd;
+		Rid[] rids = [_maskTex, _params, _pipeline, _shader, _sampler];
 		_maskTex = _params = _pipeline = _shader = _sampler = new Rid();
-		_maskSize = Vector2I.Zero;
+		_uniforms = null;
+		if (rd == null)
+			return;
+		RenderingServer.CallOnRenderThread(Callable.From(() =>
+		{
+			foreach (Rid r in rids)
+				if (r.IsValid)
+					rd.FreeRid(r);
+		}));
 	}
 
 	public override void _Notification(int what)
 	{
-		if (what == NotificationPredelete && _rd != null)
-		{
-			RenderingDevice rd = _rd;
-			Rid[] rids = [_maskTex, _params, _pipeline, _shader, _sampler];
-			Mask.TextureRdRid = new Rid();
-			RenderingServer.CallOnRenderThread(Callable.From(() =>
-			{
-				foreach (Rid r in rids)
-					if (r.IsValid)
-						rd.FreeRid(r);
-			}));
-		}
+		if (what == NotificationPredelete)
+			Release();
 	}
 }

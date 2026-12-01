@@ -1885,8 +1885,15 @@ public partial class RCGI : Node
 				comp.CompositorEffects = effects;
 			if (created && owner is Camera3D cam && cam.Compositor == comp)
 				cam.Compositor = null;
+			if (created)
+				comp.Dispose(); // ours: let it go now, not at a GC after the renderer is gone
 		}
 		_contactHosts.Clear();
+		if (_contact != null)
+		{
+			_contact.Release(); // GPU resources freed while the renderer still runs
+			_contact.Dispose();
+		}
 		_contact = null;
 		if (_contactOn)
 		{
