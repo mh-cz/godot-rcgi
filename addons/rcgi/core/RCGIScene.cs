@@ -293,6 +293,10 @@ public partial class RCGIScene : Node
 	/// How far Blur reaches, in probes (each probe spacing of the region): 1 = the next probes only;
 	/// larger is smoother and costs a little more each time probes update.
 	[Export(PropertyHint.Range, "1,4,1")] public int BlurRadius = 2;
+	/// Blur only mixes in neighbours whose light (per direction) is at most this much brighter or darker,
+	/// relative to the brighter of the two: 0.5 = up to 2x, 0.75 = up to 4x. Keeps shadow edges and
+	/// light boundaries sharp while still smoothing the probe grid's steps. 1 = no limit.
+	[Export(PropertyHint.Range, "0.05,1,0.05")] public float BlurMaxDifference = 1f;
 	/// Bounce light at ray hits comes from the base (lowest-priority) region containing the hit, so the
 	/// multi-bounce loop is the same everywhere and overlapping fine regions don't come out brighter.
 	/// Off = from the highest-priority region (more detail in bounces, but regions can disagree).

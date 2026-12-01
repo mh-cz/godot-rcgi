@@ -1704,14 +1704,14 @@ public partial class RCGIManager : Node
 		_prevClearance = CharacterClearance;
 		// Blur's neighbour masks are cached per probe and redone when its light changes (rc_irradiance),
 		// and the blurred light only when probes update: relight everything so a new setting reaches all.
-		var blur = new Vector2(_scene.Blur, _scene.BlurRadius);
-		if (_prevBlur is Vector2 pb && !pb.IsEqualApprox(blur))
+		var blur = new Vector3(_scene.Blur, _scene.BlurRadius, _scene.BlurMaxDifference);
+		if (_prevBlur is Vector3 pb && !pb.IsEqualApprox(blur))
 			MarkAllChanged(ModeRelight);
 		_prevBlur = blur;
 	}
 
 	private float _prevClearance = -1f;
-	private Vector2? _prevBlur;
+	private Vector3? _prevBlur;
 
 	/// Lamps and the sun: a change relights the bricks that can see the affected area.
 	private void DetectLightChanges()
@@ -3086,6 +3086,7 @@ public partial class RCGIManager : Node
 		f[37] = _scene.TerrainCount;
 		f[38] = _scene.EmitterCount;
 		f[39] = _scene.TransparentCount;
+		f[40] = Mathf.Clamp(_scene.BlurMaxDifference, 0.01f, 1f);
 		f[42] = Mathf.Clamp(_scene.Blur, 0f, 1f);
 		f[43] = Mathf.Clamp(_scene.BlurRadius, 1, 4);
 		return RCGIScene.ToBytes(f);

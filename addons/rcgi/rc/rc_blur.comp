@@ -4,6 +4,9 @@
 // stepping only between probes that see each other (face-neighbour mask in blur_cache, from
 // rc_irradiance), so no light through walls; nearer probes weigh more (tent). Reads this frame's
 // irradiance and writes separate atlases: nothing feeds back, so a change shows in full at once.
+// Edge-stopping (BlurMaxDifference): per texel, a tap whose brightness differs from this probe's by more
+// than the limit (relative to the brighter) is left out, fading in over the lower half of the limit,
+// so shadow edges stay sharp. Compared with this probe's unblurred light, so the passes agree.
 // RCGIManager lists the updated probes' bricks, grown so every pass has the inputs the next one reads.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -74,21 +77,31 @@ void main() {
 	}
 	float w0 = float(radius + 1);
 	float strength = clamp(params.blur.z, 0.0, 1.0);
+	float max_diff = params.blur.x;
+	bool edge_stop = max_diff < 0.999;
+	const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 	for (int t = int(gl_LocalInvocationID.x); t < RC_IRR * RC_IRR; t += 64) {
 		ivec2 tex = ivec2(t % RC_IRR, t / RC_IRR);
 		vec4 v = imageLoad(blur_src, own + tex);
+		vec4 o = imageLoad(irradiance_atlas, own + tex);
+		float lo = dot(o.rgb, LUMA);
 		vec3 sum = v.rgb * w0;
 		float wsum = w0;
 		for (int k = 0; k < taps; k++) {
 			vec4 u = imageLoad(blur_src, tap[k] + tex);
 			if (u.a > 0.0) {
-				sum += u.rgb * tw[k];
-				wsum += tw[k];
+				float w = tw[k];
+				if (edge_stop) {
+					float lu = dot(u.rgb, LUMA);
+					float rel = abs(lu - lo) / max(max(lu, lo), 1e-4);
+					w *= clamp(2.0 * (max_diff - rel) / max_diff, 0.0, 1.0);
+				}
+				sum += u.rgb * w;
+				wsum += w;
 			}
 		}
 		vec3 result = sum / wsum;
 		if (final_pass) {
-			vec4 o = imageLoad(irradiance_atlas, own + tex);
 			result = mix(o.rgb, result, strength);
 			v.a = o.a;
 		}
