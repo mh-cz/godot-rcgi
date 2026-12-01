@@ -19,9 +19,11 @@ Real-time global illumination for Redot / Godot 4 (C#, Forward+ or Mobile render
      DirectionalLight3D, the sky comes from the first WorldEnvironment (override them under *Scene*);
    - with no RCGIVolume in the scene, one volume covers the whole level automatically;
    - Radiance Cascades starts by itself (no manager node, no node order to keep).
-3. Pick a **Quality** (Low / Medium / High / Ultra). Everything else is under *Advanced*; the inspector
-   tooltips explain each setting. *Shadows* tunes Godot's own shadows (atlas, filtering, per-lamp
-   overrides, how many lamps cast them); the GI doesn't use them.
+3. Pick a **Quality** (Low / Medium / High / Ultra). The other settings are grouped by topic - *Look*,
+   *Skeleton meshes*, *Dynamic* (moving lights and objects), *Shadows*, *Performance* (every budget),
+   *Advanced* (probe layout, settling, leak prevention), *Debug* - and the inspector tooltips explain each.
+   *Shadows* tunes Godot's own shadows (atlas, filtering, per-lamp overrides, how many lamps cast them);
+   the GI doesn't use them.
 4. Optional, for denser probes where it matters: press **Generate GI volumes** on RCGI. It creates one
    RCGIVolume per room (each child of the level with geometry) as children of the RCGI node, sized to the
    room and spaced for the Quality's probe budget, with smaller rooms (corridors) winning at doorways. Edit or

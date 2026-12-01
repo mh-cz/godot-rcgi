@@ -40,6 +40,18 @@ public partial class RCGI : Node
 	private float _emissionScale = 1f;
 	private QualityLevel _quality = QualityLevel.High;
 
+	public enum VolumeSetupMode { RoomVolumes, CameraVolume }
+	public enum ProbesInGeometryMode { Push, TurnOff }
+	public enum ShowBricksMode { Off, Level0, AllLevels }
+	// Shadows: own copies of the engine enums without their "Max" entry, which the inspector would offer
+	// as a choice and the engine then rejects. Same values, so they cast straight across.
+	public enum ShadowFilterQuality { Hard, SoftVeryLow, SoftLow, SoftMedium, SoftHigh, SoftUltra }
+	public enum ShadowAtlasSlots { Disabled, One, Four, Sixteen, SixtyFour, Slots256, Slots1024 }
+	public enum OmniShadowProjection { Keep, DualParaboloid, Cube }
+
+	private VolumeSetupMode _volumeSetup = VolumeSetupMode.RoomVolumes;
+	private bool _levelVolume;
+
 	/// Master switch for the global illumination (Radiance Cascades). Off = materials use the
 	/// engine's ambient light and the GI stops all its per-frame work (tracing, change detection). Changes
 	/// made while it is off (doors, lights, spawned objects) are caught up when it is switched back on.
@@ -53,10 +65,10 @@ public partial class RCGI : Node
 			SetMaterialParam(RCGISN.rcgi_mode, EffectiveMode);
 		}
 	}
-	/// One setting for cost vs quality: sets the Advanced values it controls (ray / merge budgets, update
-	/// intervals, smooth visibility, probe directions, visibility-map size, automatic probe density).
-	/// Low ~4x cheaper than High; Ultra doubles the probe density and directions. Custom = keep the
-	/// Advanced values as they are. Probe layout values take effect when the scene starts.
+	/// One setting for cost vs quality: sets the values it controls (Performance: ray / merge budgets,
+	/// update intervals, automatic probe density; Advanced: smooth visibility, probe directions,
+	/// visibility-map size). Low ~4x cheaper than High; Ultra doubles the probe density and directions.
+	/// Custom = keep those values as they are. Probe layout values take effect when the scene starts.
 	[Export]
 	public QualityLevel Quality
 	{
@@ -86,37 +98,6 @@ public partial class RCGI : Node
 				m.Material?.SetShaderParameter(RCGISN.emission_energy, m.EmissionEnergy * _emissionScale);
 		}
 	}
-	/// Skeleton meshes block and bounce light into the probes. Off = they only receive GI:
-	/// the probes never see them, so nothing flickers around them as they move (a probe's few rays
-	/// switch between wall and limb in single steps) and animating them costs no GI updates; their
-	/// direct shadows still come from the engine's shadow maps. Can be switched at runtime.
-	[Export]
-	public bool SkeletonMeshesAffectGi
-	{
-		get => _skeletonMeshesAffectGi;
-		set
-		{
-			if (_skeletonMeshesAffectGi == value)
-				return;
-			_skeletonMeshesAffectGi = value;
-			_structureChanged = true; // the traced set changes
-			_snapFrame = ulong.MaxValue;
-		}
-	}
-	/// With SkeletonMeshesAffectGi off: how strongly skeleton meshes darken the GI on nearby surfaces (feet on the
-	/// floor, a shoulder against a wall). Each traced bone piece acts as a capsule whose analytic
-	/// occlusion is applied in the material shader, so it moves smoothly with the pose. 0 = none.
-	[Export(PropertyHint.Range, "0,1.5,0.05")] public float SkeletonMeshOcclusion = 1f;
-
-	public enum VolumeSetupMode { RoomVolumes, CameraVolume }
-	public enum ProbesInGeometryMode { Push, TurnOff }
-	public enum ShowBricksMode { Off, Level0, AllLevels }
-	// Shadows: own copies of the engine enums without their "Max" entry, which the inspector would offer
-	// as a choice and the engine then rejects. Same values, so they cast straight across.
-	public enum ShadowFilterQuality { Hard, SoftVeryLow, SoftLow, SoftMedium, SoftHigh, SoftUltra }
-	public enum ShadowAtlasSlots { Disabled, One, Four, Sixteen, SixtyFour, Slots256, Slots1024 }
-	public enum OmniShadowProjection { Keep, DualParaboloid, Cube }
-
 	[ExportGroup("Volumes")]
 	/// Where the GI's probes are (each choice shows its own options below; Load Distance and Level Volume
 	/// work with both):
@@ -136,7 +117,6 @@ public partial class RCGI : Node
 			NotifyPropertyListChanged();
 		}
 	}
-	private VolumeSetupMode _volumeSetup = VolumeSetupMode.RoomVolumes;
 	/// Editor: one RCGIVolume per room - each child of the level node that has geometry (descending through
 	/// single-child wrappers) gets a volume fitted to its meshes, probe spacing from Quality, smaller rooms
 	/// (corridors, ducts) taking priority where they overlap. They become children of this node, replacing
@@ -169,16 +149,8 @@ public partial class RCGI : Node
 			NotifyPropertyListChanged();
 		}
 	}
-	private bool _levelVolume;
 	/// Level-0 probe spacing (m) of the level volume.
 	[Export(PropertyHint.Range, "0.5,16,0.25,or_greater,suffix:m")] public float LevelVolumeSpacing = 3f;
-
-	[ExportGroup("Terrain")]
-	/// Ground meshes traced as heightfields (same as putting them in the "rcgi_terrain" group): far
-	/// cheaper than their triangles, and below them counts as solid ground. Works with any volume setup.
-	/// Static, height-map-shaped ground only.
-	[Export] public Godot.Collections.Array<NodePath> TerrainMeshes = [];
-
 	[ExportGroup("Scene (found automatically)")]
 	/// Root of the level: every MeshInstance3D below it (boxes and meshes with a StandardMaterial3D /
 	/// ORMMaterial3D) gets a GI material and is traced; nodes added or removed at runtime are picked up.
@@ -193,7 +165,114 @@ public partial class RCGI : Node
 	[Export] public NodePath WorldEnvironmentPath = "";
 	/// Omni/spot lights feed GI unless their light_bake_mode is Disabled.
 	[Export] public bool IncludeLocalLights = true;
-
+	/// Ground meshes traced as heightfields (same as putting them in the "rcgi_terrain" group): far
+	/// cheaper than their triangles, and below them counts as solid ground. Works with any volume setup.
+	/// Static, height-map-shaped ground only.
+	[Export] public Godot.Collections.Array<NodePath> TerrainMeshes = [];
+	[ExportGroup("Look")]
+	/// Smooths the GI everywhere: the materials see each probe blended with the probes around it, out to
+	/// Blur Radius, through open space only (no light through walls). Hides the probe grid where light or
+	/// shadows change faster than the probe spacing (e.g. the shadows around a big glowing object).
+	/// Computed into a separate copy whenever a probe updates, so changes show in full at once (no delay).
+	/// Strength: 1 = fully blurred, 0 = off. Softens real detail too (contact shadows, corners).
+	[Export(PropertyHint.Range, "0,1,0.05")] public float Blur = 0f;
+	/// How far Blur reaches, in probes (each probe spacing of the region): 1 = the next probes only;
+	/// larger is smoother and costs a little more each time probes update.
+	[Export(PropertyHint.Range, "1,4,1")] public int BlurRadius = 2;
+	/// Blur only mixes in neighbours whose light (per direction) is at most this much brighter or darker,
+	/// relative to the brighter of the two: 0.5 = up to 2x, 0.75 = up to 4x. Keeps shadow edges and
+	/// light boundaries sharp while still smoothing the probe grid's steps. 1 = no limit.
+	[Export(PropertyHint.Range, "0.05,1,0.05")] public float BlurMaxDifference = 1f;
+	/// Contact shadows: short shadows where objects meet (a box on the floor, feet, a shelf on a wall) that
+	/// the lights' shadow maps are too coarse or too biased to show. Screen-space, from the depth buffer,
+	/// for the 4 strongest shadow-casting lights at the camera (in the game and the RCGI preview).
+	/// Only direct light; 0 = off, 1 = full shadow.
+	[Export(PropertyHint.Range, "0,1,0.05")] public float ContactShadows = 0f;
+	/// How far (m) contact shadows reach from the shadowed surface towards the light. Longer catches
+	/// bigger gaps but costs more and shows more screen-space errors (things just off screen cast none).
+	[Export(PropertyHint.Range, "0.05,2,0.05,or_greater,suffix:m")] public float ContactShadowLength = 0.3f;
+	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
+	/// Keep them below half the thinnest wall's thickness.
+	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.13f;
+	[Export(PropertyHint.Range, "0,0.5,0.01")] public float ViewBias = 0.25f;
+	/// Bounce light at ray hits comes from the base (lowest-priority) region containing the hit, so the
+	/// multi-bounce loop is the same everywhere and overlapping fine regions don't come out brighter.
+	/// Off = from the highest-priority region (more detail in bounces, but regions can disagree).
+	[Export] public bool BounceFromBaseRegion = true;
+	[ExportGroup("Skeleton meshes")]
+	/// Skeleton meshes block and bounce light into the probes. Off = they only receive GI:
+	/// the probes never see them, so nothing flickers around them as they move (a probe's few rays
+	/// switch between wall and limb in single steps) and animating them costs no GI updates; their
+	/// direct shadows still come from the engine's shadow maps. Can be switched at runtime.
+	[Export]
+	public bool SkeletonMeshesAffectGi
+	{
+		get => _skeletonMeshesAffectGi;
+		set
+		{
+			if (_skeletonMeshesAffectGi == value)
+				return;
+			_skeletonMeshesAffectGi = value;
+			_structureChanged = true; // the traced set changes
+			_snapFrame = ulong.MaxValue;
+		}
+	}
+	/// With SkeletonMeshesAffectGi off: how strongly skeleton meshes darken the GI on nearby surfaces (feet on the
+	/// floor, a shoulder against a wall). Each traced bone piece acts as a capsule whose analytic
+	/// occlusion is applied in the material shader, so it moves smoothly with the pose. 0 = none.
+	[Export(PropertyHint.Range, "0,1.5,0.05")] public float SkeletonMeshOcclusion = 1f;
+	/// Capsule radius as a fraction of a bone piece's box (the boxes bound the limb loosely).
+	[Export(PropertyHint.Range, "0.3,1.2,0.05")] public float SkeletonMeshOcclusionRadius = 0.75f;
+	/// Probe rays ignore skeleton mesh hits closer than this, in probe spacings. A probe a few
+	/// cm from a sunlit hand sees mostly skin and would paint that colour over its whole cell of wall,
+	/// blinking as the hand passes from probe to probe. Farther hits still block and bounce light.
+	/// 0 = skeleton meshes count at any distance; 1 = they only affect probes a full spacing away.
+	[Export(PropertyHint.Range, "0,1.5,0.05")] public float SkeletonMeshClearance = 0.5f;
+	/// Skeleton meshes only update bricks within this distance (m) of where they moved, for
+	/// their own change and their shadows. A person changes the light of nearby walls and floor, not of a
+	/// room 20 m away; a larger reach keeps far more of the level awake while they animate.
+	[Export(PropertyHint.Range, "0.5,30,0.5,or_greater")] public float SkeletonMeshReach = 4f;
+	/// Probes stay on within this distance (m) of skeleton meshes wherever they are - also in
+	/// open air past KeepAboveFloor (jumping, climbing, flying) - so they keep their own volume's light
+	/// instead of falling back to a coarser one. The kept area follows them in steps of about this size.
+	/// 0 = off.
+	[Export(PropertyHint.Range, "0,3,0.1,or_greater,suffix:m")] public float SkeletonMeshProbeMargin = 1f;
+	/// Skinned meshes are traced as one rigid piece per bone. Bones whose piece is smaller than this (m,
+	/// longest side, at load) are merged into their parent when the parent has geometry of its own in the
+	/// same mesh - fingers into the hand, face bones into the head - so a skeleton mesh needs far fewer
+	/// pieces. 0 = one piece per weighted bone.
+	[Export] public float MinBonePieceSize = 0.3f;
+	/// Also merge every leaf bone (no child bones: finger tips, toes, eyes, lips, twist bones like
+	/// ROT_Forearm) into its parent, whatever its size. Off = leaves only merge when below MinBonePieceSize.
+	/// Careful with rigs whose head or a held prop hangs off a leaf bone: it would then follow the parent.
+	[Export] public bool MergeLeafBones = false;
+	/// Skinned pieces take their bone poses every this many frames (1 = every frame). Everything traced -
+	/// GPU geometry, RC change detection, the debug view - uses the same paced transforms, so an
+	/// animated skeleton mesh wakes the GI a third as often at 3; the indirect shadow lags slightly in fast
+	/// motion.
+	[Export(PropertyHint.Range, "1,15")] public int SkinnedUpdateInterval = 3;
+	[ExportGroup("Dynamic")]
+	/// Lights flagged as moving (group "rcgi_dynamic", or metadata rcgi_dynamic = true; e.g. a flashlight) only
+	/// update bricks within this distance (m) of the space they light when they move or turn, instead of
+	/// every brick whose rays could reach it: their bounce light keeps up near the player rather than
+	/// the whole region relighting every frame. Switching one on / off or changing its colour or energy
+	/// still updates everything it reaches. Spot lights (flagged or not) only update around their cone.
+	[Export(PropertyHint.Range, "0.5,30,0.5,or_greater")] public float DynamicLightReach = 6f;
+	/// Moving objects smaller than this (m, longest side of the area they moved through) only wake bricks
+	/// within SmallObjectReach x their size, for their own change and their shadows. A person barely
+	/// changes what a probe 30 m away sees, and the coarse levels' unlimited reach would otherwise wake
+	/// the whole scene every frame they move. Bigger objects (doors, platforms) keep full reach.
+	[Export(PropertyHint.Range, "0,10,0.1,or_greater")] public float SmallObjectSize = 2.5f;
+	[Export(PropertyHint.Range, "1,40,0.5,or_greater")] public float SmallObjectReach = 12f;
+	/// While static geometry moves (doors, objects, glass, glowing things - not skeleton meshes), the probes
+	/// around it are placed again at most this often (s), so they follow it as it moves; the first change
+	/// after a quiet spell is picked up right away. Longer = less work while things move; 0 = every frame
+	/// (as fast as the placement worker keeps up).
+	[Export(PropertyHint.Range, "0,5,0.05,or_greater,suffix:s")] public float ProbeUpdateInterval = 0.25f;
+	/// SettleUpdates for changes that only come from skeleton meshes or moving lights. 1 = only the bricks they
+	/// marked update; each step more also re-lights the bricks within BounceWakeDistance of the last ones,
+	/// so with 4 an animating skeleton mesh kept the whole level re-tracing for a small indirect effect.
+	[Export(PropertyHint.Range, "1,16")] public int MovingSettleUpdates = 1;
 	[ExportGroup("Shadows")]
 	/// Godot's own (direct-light) shadows, which the GI doesn't use (it traces its own): shadow atlas size
 	/// and layout, filter quality, per-lamp blur / bias / opacity overrides, and a limit on how many lamps
@@ -248,13 +327,52 @@ public partial class RCGI : Node
 	/// Omni shadow projection. Cube is sharper and handles all directions evenly; dual paraboloid is
 	/// cheaper but distorts and can show a seam. Keep = each lamp's own setting.
 	[Export] public OmniShadowProjection OmniShadowMode = OmniShadowProjection.Keep;
-
-	[ExportGroup("Advanced")]
-	// Everything here can change while the game runs, except "Probe layout" (read when the scene starts).
-	[ExportSubgroup("Probe layout (startup)")]
+	[ExportGroup("Performance")]
+	/// Rays traced per frame. Probes are updated in 4x4x4 bricks picked by priority until this is used up:
+	/// bricks near a change (box, lamp, sun) first, then the most overdue ones.
+	[Export(PropertyHint.Range, "50000,4000000,50000,or_greater")] public int RayBudget = 1_000_000;
+	/// Probe directions re-merged per frame without re-tracing (levels below updated bricks). A top-level update re-merges its whole region; this
+	/// spreads that over a few frames.
+	[Export(PropertyHint.Range, "50000,4000000,50000,or_greater")] public int MergeBudget = 500_000;
+	/// Most rays re-traced per frame for skeleton meshes, within RayBudget. An animating
+	/// skeleton mesh changes the GI around it every few frames; its updates beyond this wait (farther ones
+	/// move up the longer they wait), so it costs at most this. Doors, lamps and other changes aren't
+	/// limited by it.
+	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int SkeletonMeshRayBudget = 150_000;
+	/// Most probe directions re-merged per frame for skeleton meshes, within MergeBudget (their changes
+	/// re-merging into the levels below); beyond this they take more frames instead.
+	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int SkeletonMeshMergeBudget = 150_000;
 	/// Level-0 probes the automatic volume (no RCGIVolume in the scene) and "Generate GI volumes" aim for;
 	/// probe spacing follows from the volume (never below 0.25 m). Set by Quality.
 	[Export(PropertyHint.Range, "5000,500000,5000,or_greater")] public int AutoProbeBudget = 60000;
+	/// Most mesh triangles traced at once (all mesh surfaces in use, ~112 bytes of GPU memory each with
+	/// their BVH nodes). The GPU buffers grow with what is actually traced, up to this; a mesh that would
+	/// go beyond it is lit but not traced.
+	[Export] public int TriangleCapacity = 4_194_304;
+	/// Level-0 probes whose visibility map is (re)traced per frame.
+	[Export(PropertyHint.Range, "256,65536,256,or_greater")] public int VisibilityProbesPerFrame = 8192;
+	/// Merge-mask work per frame, in probe directions (links + parallax are cached and recomputed only at
+	/// start and near boxes that moved).
+	[Export(PropertyHint.Range, "16384,2097152,16384,or_greater")] public int MaskRaysPerFrame = 262144;
+	/// RayBudget cost of a cached-hit update relative to a full trace (BVH traversal + shading):
+	/// relight = one box test + direct light + bounce, bounce = one box test + bounce lookup.
+	/// Tune from the trace timings: lower values let more cheap updates through per frame.
+	[Export(PropertyHint.Range, "0.05,1")] public float RelightCost = 0.6f;
+	[Export(PropertyHint.Range, "0.05,1")] public float BounceCost = 0.3f;
+	/// Refresh period in frames per level near the camera (index = level; missing entries double the last).
+	/// With SleepWhenSettled it only applies to awake bricks: a brick woken after sleeping is usually
+	/// overdue already, so bounce generations run as fast as RayBudget allows.
+	[Export] public int[] UpdateIntervals = { 1, 2, 4, 8 };
+	/// A brick's target refresh period grows by its level's interval for every DistanceFalloff metres from
+	/// the camera (with SleepWhenSettled: awake bricks only).
+	[Export(PropertyHint.Range, "2,64,1,or_greater")] public float DistanceFalloff = 16f;
+	/// Keep load-time results (mesh BVHs, probe placement) in user://rcgi_cache between runs: a level
+	/// that didn't change starts faster, and streaming rebuilds of volumes seen before skip placement.
+	/// Entries are keyed by everything they depend on, so edits just miss the cache.
+	[Export] public bool UseDiskCache = true;
+	[ExportGroup("Advanced")]
+	// Everything here can change while the game runs, except "Probe layout" (read when the scene starts).
+	[ExportSubgroup("Probe layout (startup)")]
 	/// Cascade levels per region.
 	[Export(PropertyHint.Range, "2,6")] public int Cascades = 4;
 	/// Level-0 octahedral direction resolution per side (4 = 16 directions). Each level doubles it. Set by Quality.
@@ -279,96 +397,11 @@ public partial class RCGI : Node
 	/// stay enabled, so moving objects (skeleton meshes) have probes around them anywhere they can walk.
 	/// 0 = disable all open-air probes.
 	[Export] public float KeepAboveFloor = 2.5f;
-	[ExportSubgroup("Probe placement")]
 	/// Probes inside geometry or closer to it than Clearance: Push = moved to the nearest clear spot within
 	/// MaxRelocation (more usable probes near walls and objects), Turn Off = just disabled (probes stay on
 	/// their grid; the neighbours cover the gap). Applies when the scene starts and when probes are placed
 	/// again around something that moved.
 	[Export] public ProbesInGeometryMode ProbesInGeometry = ProbesInGeometryMode.Push;
-	/// While static geometry moves (doors, objects, glass, glowing things - not skeleton meshes), the probes
-	/// around it are placed again at most this often (s), so they follow it as it moves; the first change
-	/// after a quiet spell is picked up right away. Longer = less work while things move; 0 = every frame
-	/// (as fast as the placement worker keeps up).
-	[Export(PropertyHint.Range, "0,5,0.05,or_greater,suffix:s")] public float ProbeUpdateInterval = 0.25f;
-	[ExportSubgroup("Skeleton meshes")]
-	/// Skinned meshes are traced as one rigid piece per bone. Bones whose piece is smaller than this (m,
-	/// longest side, at load) are merged into their parent when the parent has geometry of its own in the
-	/// same mesh - fingers into the hand, face bones into the head - so a skeleton mesh needs far fewer
-	/// pieces. 0 = one piece per weighted bone.
-	[Export] public float MinBonePieceSize = 0.3f;
-	/// Also merge every leaf bone (no child bones: finger tips, toes, eyes, lips, twist bones like
-	/// ROT_Forearm) into its parent, whatever its size. Off = leaves only merge when below MinBonePieceSize.
-	/// Careful with rigs whose head or a held prop hangs off a leaf bone: it would then follow the parent.
-	[Export] public bool MergeLeafBones = false;
-	/// Skinned pieces take their bone poses every this many frames (1 = every frame). Everything traced -
-	/// GPU geometry, RC change detection, the debug view - uses the same paced transforms, so an
-	/// animated skeleton mesh wakes the GI a third as often at 3; the indirect shadow lags slightly in fast
-	/// motion.
-	[Export(PropertyHint.Range, "1,15")] public int SkinnedUpdateInterval = 3;
-	/// Capsule radius as a fraction of a bone piece's box (the boxes bound the limb loosely).
-	[Export(PropertyHint.Range, "0.3,1.2,0.05")] public float SkeletonMeshOcclusionRadius = 0.75f;
-	/// Probe rays ignore skeleton mesh hits closer than this, in probe spacings. A probe a few
-	/// cm from a sunlit hand sees mostly skin and would paint that colour over its whole cell of wall,
-	/// blinking as the hand passes from probe to probe. Farther hits still block and bounce light.
-	/// 0 = skeleton meshes count at any distance; 1 = they only affect probes a full spacing away.
-	[Export(PropertyHint.Range, "0,1.5,0.05")] public float SkeletonMeshClearance = 0.5f;
-	/// Skeleton meshes only update bricks within this distance (m) of where they moved, for
-	/// their own change and their shadows. A person changes the light of nearby walls and floor, not of a
-	/// room 20 m away; a larger reach keeps far more of the level awake while they animate.
-	[Export(PropertyHint.Range, "0.5,30,0.5,or_greater")] public float SkeletonMeshReach = 4f;
-	/// Probes stay on within this distance (m) of skeleton meshes wherever they are - also in
-	/// open air past KeepAboveFloor (jumping, climbing, flying) - so they keep their own volume's light
-	/// instead of falling back to a coarser one. The kept area follows them in steps of about this size.
-	/// 0 = off.
-	[Export(PropertyHint.Range, "0,3,0.1,or_greater,suffix:m")] public float SkeletonMeshProbeMargin = 1f;
-	/// Most rays re-traced per frame for skeleton meshes, within RayBudget. An animating
-	/// skeleton mesh changes the GI around it every few frames; its updates beyond this wait (farther ones
-	/// move up the longer they wait), so it costs at most this. Doors, lamps and other changes aren't
-	/// limited by it.
-	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int SkeletonMeshRayBudget = 150_000;
-	/// Most probe directions re-merged per frame for skeleton meshes, within MergeBudget (their changes
-	/// re-merging into the levels below); beyond this they take more frames instead.
-	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int SkeletonMeshMergeBudget = 150_000;
-	/// SettleUpdates for changes that only come from skeleton meshes or moving lights. 1 = only the bricks they
-	/// marked update; each step more also re-lights the bricks within BounceWakeDistance of the last ones,
-	/// so with 4 an animating skeleton mesh kept the whole level re-tracing for a small indirect effect.
-	[Export(PropertyHint.Range, "1,16")] public int MovingSettleUpdates = 1;
-	/// Moving objects smaller than this (m, longest side of the area they moved through) only wake bricks
-	/// within SmallObjectReach x their size, for their own change and their shadows. A person barely
-	/// changes what a probe 30 m away sees, and the coarse levels' unlimited reach would otherwise wake
-	/// the whole scene every frame they move. Bigger objects (doors, platforms) keep full reach.
-	[Export(PropertyHint.Range, "0,10,0.1,or_greater")] public float SmallObjectSize = 2.5f;
-	[Export(PropertyHint.Range, "1,40,0.5,or_greater")] public float SmallObjectReach = 12f;
-	[ExportSubgroup("Look")]
-	/// Contact shadows: short shadows where objects meet (a box on the floor, feet, a shelf on a wall) that
-	/// the lights' shadow maps are too coarse or too biased to show. Screen-space, from the depth buffer,
-	/// for the 4 strongest shadow-casting lights at the camera (in the game and the RCGI preview).
-	/// Only direct light; 0 = off, 1 = full shadow.
-	[Export(PropertyHint.Range, "0,1,0.05")] public float ContactShadows = 0f;
-	/// How far (m) contact shadows reach from the shadowed surface towards the light. Longer catches
-	/// bigger gaps but costs more and shows more screen-space errors (things just off screen cast none).
-	[Export(PropertyHint.Range, "0.05,2,0.05,or_greater,suffix:m")] public float ContactShadowLength = 0.3f;
-	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
-	/// Keep them below half the thinnest wall's thickness.
-	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.13f;
-	[Export(PropertyHint.Range, "0,0.5,0.01")] public float ViewBias = 0.25f;
-	/// Smooths the GI everywhere: the materials see each probe blended with the probes around it, out to
-	/// Blur Radius, through open space only (no light through walls). Hides the probe grid where light or
-	/// shadows change faster than the probe spacing (e.g. the shadows around a big glowing object).
-	/// Computed into a separate copy whenever a probe updates, so changes show in full at once (no delay).
-	/// Strength: 1 = fully blurred, 0 = off. Softens real detail too (contact shadows, corners).
-	[Export(PropertyHint.Range, "0,1,0.05")] public float Blur = 0f;
-	/// How far Blur reaches, in probes (each probe spacing of the region): 1 = the next probes only;
-	/// larger is smoother and costs a little more each time probes update.
-	[Export(PropertyHint.Range, "1,4,1")] public int BlurRadius = 2;
-	/// Blur only mixes in neighbours whose light (per direction) is at most this much brighter or darker,
-	/// relative to the brighter of the two: 0.5 = up to 2x, 0.75 = up to 4x. Keeps shadow edges and
-	/// light boundaries sharp while still smoothing the probe grid's steps. 1 = no limit.
-	[Export(PropertyHint.Range, "0.05,1,0.05")] public float BlurMaxDifference = 1f;
-	/// Bounce light at ray hits comes from the base (lowest-priority) region containing the hit, so the
-	/// multi-bounce loop is the same everywhere and overlapping fine regions don't come out brighter.
-	/// Off = from the highest-priority region (more detail in bounces, but regions can disagree).
-	[Export] public bool BounceFromBaseRegion = true;
 	[ExportSubgroup("Settling")]
 	/// Settled RC bricks sleep: they are re-traced only when something near them changes, and then for
 	/// SettleUpdates bounce generations that spread the change outward, one hop per update - and after
@@ -389,13 +422,6 @@ public partial class RCGI : Node
 	/// Bounce wake-ups only reach bricks this close (m) to an updated level-0 brick (and within their
 	/// level's ray reach): bounce light from a small change fades quickly with distance.
 	[Export(PropertyHint.Range, "0,32,0.5,or_greater")] public float BounceWakeDistance = 8f;
-	[ExportSubgroup("Moving lights")]
-	/// Lights flagged as moving (group "rcgi_dynamic", or metadata rcgi_dynamic = true; e.g. a flashlight) only
-	/// update bricks within this distance (m) of the space they light when they move or turn, instead of
-	/// every brick whose rays could reach it: their bounce light keeps up near the player rather than
-	/// the whole region relighting every frame. Switching one on / off or changing its colour or energy
-	/// still updates everything it reaches. Spot lights (flagged or not) only update around their cone.
-	[Export(PropertyHint.Range, "0.5,30,0.5,or_greater")] public float DynamicLightReach = 6f;
 	[ExportSubgroup("Leak prevention")]
 	/// Per-probe visibility test at shading (rejects probes behind walls).
 	[Export] public bool UseVisibility = true;
@@ -416,45 +442,30 @@ public partial class RCGI : Node
 	[Export(PropertyHint.Range, "0,6")] public int MergeParallaxCascades = 2;
 	/// Probe counts as inside geometry when more than this fraction of its level-0 rays start inside a box.
 	[Export(PropertyHint.Range, "0,1,0.01")] public float BackfaceThreshold = 0.25f;
-	[ExportSubgroup("Performance")]
-	/// Keep load-time results (mesh BVHs, probe placement) in user://rcgi_cache between runs: a level
-	/// that didn't change starts faster, and streaming rebuilds of volumes seen before skip placement.
-	/// Entries are keyed by everything they depend on, so edits just miss the cache.
-	[Export] public bool UseDiskCache = true;
-	/// Rays traced per frame. Probes are updated in 4x4x4 bricks picked by priority until this is used up:
-	/// bricks near a change (box, lamp, sun) first, then the most overdue ones.
-	[Export(PropertyHint.Range, "50000,4000000,50000,or_greater")] public int RayBudget = 1_000_000;
-	/// Probe directions re-merged per frame without re-tracing (levels below updated bricks). A top-level update re-merges its whole region; this
-	/// spreads that over a few frames.
-	[Export(PropertyHint.Range, "50000,4000000,50000,or_greater")] public int MergeBudget = 500_000;
-	/// RayBudget cost of a cached-hit update relative to a full trace (BVH traversal + shading):
-	/// relight = one box test + direct light + bounce, bounce = one box test + bounce lookup.
-	/// Tune from the trace timings: lower values let more cheap updates through per frame.
-	[Export(PropertyHint.Range, "0.05,1")] public float RelightCost = 0.6f;
-	[Export(PropertyHint.Range, "0.05,1")] public float BounceCost = 0.3f;
-	/// Refresh period in frames per level near the camera (index = level; missing entries double the last).
-	/// With SleepWhenSettled it only applies to awake bricks: a brick woken after sleeping is usually
-	/// overdue already, so bounce generations run as fast as RayBudget allows.
-	[Export] public int[] UpdateIntervals = { 1, 2, 4, 8 };
-	/// A brick's target refresh period grows by its level's interval for every DistanceFalloff metres from
-	/// the camera (with SleepWhenSettled: awake bricks only).
-	[Export(PropertyHint.Range, "2,64,1,or_greater")] public float DistanceFalloff = 16f;
-	/// Level-0 probes whose visibility map is (re)traced per frame.
-	[Export(PropertyHint.Range, "256,65536,256,or_greater")] public int VisibilityProbesPerFrame = 8192;
-	/// Merge-mask work per frame, in probe directions (links + parallax are cached and recomputed only at
-	/// start and near boxes that moved).
-	[Export(PropertyHint.Range, "16384,2097152,16384,or_greater")] public int MaskRaysPerFrame = 262144;
-	/// Most mesh triangles traced at once (all mesh surfaces in use, ~112 bytes of GPU memory each with
-	/// their BVH nodes). The GPU buffers grow with what is actually traced, up to this; a mesh that would
-	/// go beyond it is lit but not traced.
-	[Export] public int TriangleCapacity = 4_194_304;
-	[ExportSubgroup("Debug")]
+	[ExportGroup("Debug")]
+	/// Debug view of the level materials: GI only = just the GI (indirect) light, without direct light;
+	/// Region map = which volume shades each point (blend bands show as gradients); Contact shadow mask =
+	/// what contact shadows take from the 4 lights they cover (red, green, blue; the 4th dims all).
+	[Export(PropertyHint.Enum, "Off,GI only,Region map,Contact shadow mask")]
+	public int DebugView
+	{
+		get => _debugView;
+		set
+		{
+			_debugView = value;
+			SetMaterialParam(RCGISN.rcgi_debug, value);
+		}
+	}
 	/// Draws every probe of the bricks that have storage (4x4x4 probes each) as a small solid cube in its
 	/// brick's state colour, in the game and in the editor preview: level 0 only, or every cascade level.
 	/// Level 0: green = asleep, orange = awake (waiting for updates), white = updated just now,
 	/// magenta = added while running (probes came on where none were at load). Coarser levels: smaller
 	/// blue cubes, darker the coarser.
 	[Export] public ShowBricksMode ShowBricks = ShowBricksMode.Off;
+	/// Draws every traced mesh piece as a wireframe of its box, where the GI tracer has it: one box per
+	/// bone for skeleton meshes (colour per bone), per surface for other meshes. On top of everything, in
+	/// the game and the editor preview.
+	[Export] public bool ShowBoneBoxes;
 
 	public enum QualityLevel { Low, Medium, High, Ultra, Custom }
 
@@ -789,17 +800,6 @@ public partial class RCGI : Node
 	public const int DebugContactShadows = 3; // contact shadow mask (RCGIContactShadows), lights 1-3 as r, g, b
 
 	private int _debugView;
-	/// Debug view of the level materials: DebugGiOnly = only the GI (indirect) light, without direct
-	/// light; DebugRegions = which RC region shades each point (blend bands show as gradients).
-	public int DebugView
-	{
-		get => _debugView;
-		set
-		{
-			_debugView = value;
-			SetMaterialParam(RCGISN.rcgi_debug, value);
-		}
-	}
 
 	private int _mode = ModeOff;
 	/// What the level materials sample: ModeOff (engine ambient) or ModeRc.
@@ -1747,7 +1747,23 @@ public partial class RCGI : Node
 		PollMaterialEdits();
 		UpdateCapsules();
 		UpdateContactShadows();
+		UpdateBoneBoxes();
 		UpdateStreaming(delta);
+	}
+
+	// ---------------------------------------------------------------- bone boxes (ShowBoneBoxes)
+
+	private RCGIMeshDebug _boneBoxes;
+
+	private void UpdateBoneBoxes()
+	{
+		if (ShowBoneBoxes && _boneBoxes == null)
+		{
+			_boneBoxes = new RCGIMeshDebug { Name = "BoneBoxes", Scene = this };
+			AddChild(_boneBoxes, false, InternalMode.Back); // never saved, not in the scene dock
+		}
+		if (_boneBoxes != null && _boneBoxes.IsNodeReady())
+			_boneBoxes.Visible = ShowBoneBoxes; // (its _Ready hides it)
 	}
 
 	// ---------------------------------------------------------------- contact shadows
