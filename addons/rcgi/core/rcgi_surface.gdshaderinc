@@ -30,6 +30,13 @@ uniform sampler2D rcgi_capsules : filter_nearest, repeat_disable;
 uniform int rcgi_capsule_count = 0;
 uniform vec4 rcgi_capsule_bounds = vec4(0.0);
 uniform float rcgi_capsule_strength = 1.0;
+// Contact shadows (RCGIScene.ContactShadows, RCGIContactShadows): a screen mask with one channel per
+// light, computed after the depth prepass; light() finds which of rcgi_contact_lights (world xyz
+// position, w = 1, or direction to the light, w = 2; w = 0 unused) it is lighting and multiplies by it.
+// (Reading the depth texture here would move these materials out of the opaque pass.)
+uniform bool rcgi_contact_on = false;
+uniform sampler2D rcgi_contact_mask : filter_nearest, repeat_disable, hint_default_white;
+uniform vec4 rcgi_contact_lights[4];
 uniform bool rcgi_capsule_receive = true; // false on characters' own materials // 1 = show only the GI (indirect) light; 2 = RC region map (colour = region share)
 
 #include "res://addons/rcgi/rc/rc_sample.gdshaderinc"
@@ -56,6 +63,7 @@ float rcgi_capsule_occlusion(vec3 P, vec3 N) {
 
 varying vec3 v_world_pos;
 varying vec3 v_world_normal;
+varying vec4 v_contact; // contact shadow mask at this pixel, one channel per rcgi_contact_lights
 
 void vertex() {
 	UV = UV * uv1_scale.xy + uv1_offset.xy;
@@ -64,6 +72,14 @@ void vertex() {
 }
 
 void fragment() {
+	v_contact = vec4(1.0);
+	if (rcgi_contact_on) {
+		ivec2 px = ivec2(FRAGCOORD.xy);
+		ivec2 ts = textureSize(rcgi_contact_mask, 0);
+		if (ts == ivec2(VIEWPORT_SIZE) && px.x < ts.x && px.y < ts.y) {
+			v_contact = texelFetch(rcgi_contact_mask, px, 0); // from another viewport's size: unused
+		}
+	}
 	vec4 tex = texture(albedo_texture, UV);
 	ALBEDO = albedo.rgb * tex.rgb;
 	ROUGHNESS = roughness;
@@ -109,10 +125,64 @@ void fragment() {
 		ALBEDO = vec3(0.0);
 		SPECULAR = 0.0;
 		EMISSION = gi.rgb;
+	} else if (rcgi_debug == 3) {
+		// Contact shadow mask: the 4 lights' channels as red, green, blue and (dimming all) alpha.
+		ALBEDO = vec3(0.0);
+		SPECULAR = 0.0;
+		EMISSION = v_contact.rgb * mix(0.5, 1.0, v_contact.a);
 	} else if (rcgi_debug == 2) {
 		// Region map: which RC region shades this point; blend bands show as colour gradients.
 		ALBEDO = vec3(0.0);
 		SPECULAR = 0.0;
 		EMISSION = rc_region_debug(v_world_pos) * 0.5;
+	}
+}
+
+// ---------------------------------------------------------------- direct light
+
+// Godot's own direct lighting (scene_forward_lights.glsl as this engine runs it: Lambert diffuse,
+// Schlick-GGX specular, the material's specular 0.5, metallic 0), so a light() function changes
+// nothing but the contact shadows.
+float rcgi_schlick(float u) {
+	float m = 1.0 - u;
+	float m2 = m * m;
+	return m2 * m2 * m;
+}
+
+void light() {
+	float cNdotL = clamp(dot(NORMAL, LIGHT), 0.0, 1.0);
+	// Debug views show only the GI. ('return' isn't allowed in light().)
+	if (rcgi_debug == 0 && cNdotL > 0.0 && ATTENUATION > 0.0) {
+		float atten = ATTENUATION;
+		if (rcgi_contact_on) {
+			// Which of the contact-shadowed lights this is: the one in the same direction.
+			vec3 Lw = normalize((INV_VIEW_MATRIX * vec4(LIGHT, 0.0)).xyz);
+			for (int k = 0; k < 4; k++) {
+				vec4 cl = rcgi_contact_lights[k];
+				if (cl.w > 0.5) {
+					vec3 d = cl.w < 1.5 ? normalize(cl.xyz - v_world_pos) : normalize(cl.xyz);
+					if (dot(d, Lw) > 0.9995) {
+						atten *= v_contact[k];
+						break;
+					}
+				}
+			}
+		}
+		float cNdotV = max(dot(NORMAL, VIEW), 1e-4);
+		vec3 H = normalize(VIEW + LIGHT);
+		float cNdotH = clamp(dot(NORMAL, H), 0.0, 1.0);
+		float cLdotH = clamp(dot(LIGHT, H), 0.0, 1.0);
+		// Lambert diffuse (the albedo is applied by the engine afterwards).
+		DIFFUSE_LIGHT += LIGHT_COLOR * (cNdotL / PI) * atten;
+		// Schlick-GGX specular, dielectric f0 = 0.16 * 0.5^2.
+		float alpha = ROUGHNESS * ROUGHNESS;
+		float a = cNdotH * alpha;
+		float k = alpha / (1.0 - cNdotH * cNdotH + a * a);
+		float D = k * k * (1.0 / PI);
+		float G = 0.5 / mix(2.0 * cNdotL * cNdotV, cNdotL + cNdotV, alpha);
+		vec3 f0 = vec3(0.04);
+		float f90 = clamp(dot(f0, vec3(50.0 * 0.33)), 0.0, 1.0);
+		vec3 F = f0 + (f90 - f0) * rcgi_schlick(cLdotH);
+		SPECULAR_LIGHT += cNdotL * D * F * G * LIGHT_COLOR * atten * SPECULAR_AMOUNT;
 	}
 }

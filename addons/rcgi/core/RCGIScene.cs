@@ -286,6 +286,14 @@ public partial class RCGIScene : Node
 	[Export(PropertyHint.Range, "0,10,0.1,or_greater")] public float SmallObjectSize = 2.5f;
 	[Export(PropertyHint.Range, "1,40,0.5,or_greater")] public float SmallObjectReach = 12f;
 	[ExportSubgroup("Look")]
+	/// Contact shadows: short shadows where objects meet (a box on the floor, feet, a shelf on a wall) that
+	/// the lights' shadow maps are too coarse or too biased to show. Screen-space, from the depth buffer,
+	/// for the 4 strongest shadow-casting lights at the camera (in the game and the RCGI preview).
+	/// Only direct light; 0 = off, 1 = full shadow.
+	[Export(PropertyHint.Range, "0,1,0.05")] public float ContactShadows = 0f;
+	/// How far (m) contact shadows reach from the shadowed surface towards the light. Longer catches
+	/// bigger gaps but costs more and shows more screen-space errors (things just off screen cast none).
+	[Export(PropertyHint.Range, "0.05,2,0.05,or_greater,suffix:m")] public float ContactShadowLength = 0.3f;
 	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
 	/// Keep them below half the thinnest wall's thickness.
 	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.13f;
@@ -748,6 +756,7 @@ public partial class RCGIScene : Node
 	public const int DebugOff = 0;
 	public const int DebugGiOnly = 1;
 	public const int DebugRegions = 2;
+	public const int DebugContactShadows = 3; // contact shadow mask (RCGIContactShadows), lights 1-3 as r, g, b
 
 	private int _debugView;
 	/// Debug view of the level materials: DebugGiOnly = only the GI (indirect) light, without direct
@@ -1460,6 +1469,7 @@ public partial class RCGIScene : Node
 			GetTree().Disconnect(SceneTree.SignalName.NodeAdded, added);
 		if (GetTree().IsConnected(SceneTree.SignalName.NodeRemoved, removed))
 			GetTree().Disconnect(SceneTree.SignalName.NodeRemoved, removed);
+		DetachContactShadows();
 		if (_isPreview)
 			RestoreEditorMaterials();
 	}
@@ -1712,7 +1722,138 @@ public partial class RCGIScene : Node
 				Unregister(mi);
 		PollMaterialEdits();
 		UpdateCapsules();
+		UpdateContactShadows();
 		UpdateStreaming(delta);
+	}
+
+	// ---------------------------------------------------------------- contact shadows
+
+	private RCGIContactShadows _contact;
+	// Where the effect is attached: a camera's or the WorldEnvironment's compositor (Created: ours).
+	private readonly List<(Node Owner, Compositor Comp, bool Created)> _contactHosts = [];
+	private readonly float[] _contactLights = new float[16];
+	private readonly List<(float Score, Light3D Light)> _contactCandidates = [];
+	private bool _contactOn;
+
+	/// Contact shadows (RCGIContactShadows): attached to the camera(s) while ContactShadows > 0, fed the
+	/// 4 strongest shadow-casting lights at the camera every frame.
+	private void UpdateContactShadows()
+	{
+		if (ContactShadows <= 0f)
+		{
+			DetachContactShadows();
+			return;
+		}
+		_contact ??= new RCGIContactShadows();
+		var cameras = new List<Camera3D>();
+#if TOOLS
+		if (_isPreview)
+			for (int i = 0; i < 4; i++)
+				if (EditorInterface.Singleton.GetEditorViewport3D(i)?.GetCamera3D() is Camera3D ec)
+					cameras.Add(ec);
+#endif
+		if (!_isPreview && GetViewport()?.GetCamera3D() is Camera3D cam)
+			cameras.Add(cam);
+		_contactHosts.RemoveAll(h => !IsInstanceValid(h.Owner));
+		foreach (Camera3D c in cameras)
+			AttachContactShadows(c);
+		if (cameras.Count == 0)
+			return;
+
+		// The strongest shadow-casting lights where the camera is.
+		Vector3 at = cameras[0].GlobalPosition;
+		_contactCandidates.Clear();
+		if (Sun != null && IsInstanceValid(Sun) && Sun.ShadowEnabled && Sun.IsVisibleInTree())
+			_contactCandidates.Add((Sun.LightEnergy * 4f, Sun));
+		foreach (Light3D l in _localLights)
+		{
+			if (!IsInstanceValid(l) || !l.ShadowEnabled || !l.IsVisibleInTree() || l.LightEnergy <= 0f)
+				continue;
+			float range = l is OmniLight3D o ? o.OmniRange : l is SpotLight3D sp ? sp.SpotRange : 10f;
+			float d = l.GlobalPosition.DistanceTo(at);
+			if (d > range + 2f)
+				continue;
+			Color c = l.LightColor;
+			float falloff = Mathf.Clamp(1f - d / (range + 2f), 0f, 1f);
+			_contactCandidates.Add((l.LightEnergy * (0.3f * c.R + 0.6f * c.G + 0.1f * c.B) * falloff * falloff, l));
+		}
+		_contactCandidates.Sort((a, b) => b.Score.CompareTo(a.Score));
+		var lights = new float[16];
+		var ranges = new float[4];
+		for (int k = 0; k < 4 && k < _contactCandidates.Count; k++)
+		{
+			Light3D l = _contactCandidates[k].Light;
+			bool directional = l is DirectionalLight3D;
+			Vector3 v = directional ? l.GlobalBasis.Z.Normalized() : l.GlobalPosition; // to the light / its position
+			lights[k * 4] = v.X; lights[k * 4 + 1] = v.Y; lights[k * 4 + 2] = v.Z;
+			lights[k * 4 + 3] = directional ? 2f : 1f;
+			ranges[k] = Mathf.Max(ContactShadowLength, 0.01f);
+		}
+		_contact.SetLights(lights, ranges, Mathf.Clamp(ContactShadows, 0f, 1f), Mathf.Max(0.2f, ContactShadowLength));
+		if (!_contactOn && _contact.Ready)
+		{
+			_contactOn = true;
+			SetMaterialParam("rcgi_contact_mask", _contact.Mask);
+			SetMaterialParam("rcgi_contact_on", true);
+		}
+		if (_contactOn && !_contactLights.AsSpan().SequenceEqual(lights))
+		{
+			Array.Copy(lights, _contactLights, 16);
+			SetMaterialParam("rcgi_contact_lights", lights);
+		}
+	}
+
+	/// Adds the effect to the camera's compositor, else (in the game) to the WorldEnvironment's, else gives
+	/// the camera a compositor of its own. (A camera's compositor replaces the environment's, so one is
+	/// only created where neither has one.)
+	private void AttachContactShadows(Camera3D cam)
+	{
+		foreach (var h in _contactHosts)
+			if (h.Comp.CompositorEffects.Contains(_contact) && (h.Owner == cam || (cam.Compositor == null && h.Owner is WorldEnvironment)))
+				return;
+		Node owner = cam;
+		Compositor comp = cam.Compositor;
+		bool created = false;
+		if (comp == null && !_isPreview && FindFirst<WorldEnvironment>(SearchRoot) is WorldEnvironment we && we.Compositor != null)
+		{
+			owner = we;
+			comp = we.Compositor;
+		}
+		if (comp == null)
+		{
+			comp = new Compositor();
+			cam.Compositor = comp;
+			created = true;
+		}
+		Godot.Collections.Array<CompositorEffect> effects = comp.CompositorEffects;
+		if (!effects.Contains(_contact))
+		{
+			effects.Add(_contact);
+			comp.CompositorEffects = effects;
+		}
+		_contactHosts.Add((owner, comp, created));
+	}
+
+	private void DetachContactShadows()
+	{
+		foreach (var (owner, comp, created) in _contactHosts)
+		{
+			if (!IsInstanceValid(owner))
+				continue;
+			Godot.Collections.Array<CompositorEffect> effects = comp.CompositorEffects;
+			if (effects.Remove(_contact))
+				comp.CompositorEffects = effects;
+			if (created && owner is Camera3D cam && cam.Compositor == comp)
+				cam.Compositor = null;
+		}
+		_contactHosts.Clear();
+		_contact = null;
+		if (_contactOn)
+		{
+			_contactOn = false;
+			SetMaterialParam("rcgi_contact_on", false);
+			Array.Clear(_contactLights);
+		}
 	}
 
 	// ---------------------------------------------------------------- character occlusion capsules
