@@ -312,7 +312,13 @@ public partial class RCGIManager : Node
 	private Rid _instanceBuffer, _blasBuffer, _triBuffer, _hitPageBuffer, _terrainBuffer, _terrainHeightBuffer, _emitterBuffer, _tbvhBuffer, _tbvhPrimBuffer, _rayTransBuffer, _blurCacheBuffer;
 	// Settling (ReadBrickChanges): per global level-0 probe its brick slot, per level-0 brick its change.
 	private Rid _brickOfProbeBuffer, _brickChangeBuffer;
-	private Brick[] _level0Bricks = [];
+	private readonly List<Brick> _level0Bricks = [];
+	private volatile int _level0BrickCount; // _level0Bricks.Count for the render thread (readback size)
+	private uint[] _brickOfSlots = []; // CPU copy of _brickOfProbeBuffer (bricks added later update it)
+	// Growable pool (AddBrick, GrowAtlas): rays the GPU buffers hold (TotalRays = used), and the atlas
+	// size in tiles as the render thread last made it (SetBlurAtlases sizes its atlases from it).
+	private long _rayCapacity;
+	private int _gpuTilesX, _gpuTilesY;
 	private BrickChangeData _brickChanges; // latest readback (render thread -> main thread, Interlocked)
 	private int _brickChangeReading; // 1 while a readback is in flight (render thread only)
 	private ulong _brickChangeFrom; // render thread: _frame the current collection window started at
@@ -827,14 +833,14 @@ public partial class RCGIManager : Node
 				}
 				if (probes.Count == 0)
 					continue;
-				Vector3 lo = e.Origin + new Vector3(bx, by, bz) * e.Spacing - Vector3.One * (0.5f * e.Spacing);
+				var coord = new Vector3I(bx / BrickSize, by / BrickSize, bz / BrickSize);
 				var brick = new Brick
 				{
 					Entry = ei,
-					Coord = new Vector3I(bx / BrickSize, by / BrickSize, bz / BrickSize),
+					Coord = coord,
 					Probes = probes.ToArray(),
 					Cost = (long)probes.Count * e.Dirs,
-					Bounds = new Aabb(lo, Vector3.One * (BrickSize * e.Spacing)),
+					Bounds = BrickBounds(e, coord),
 					Changed = true, // everything is traced once at start
 					Mode = ModeFull,
 				};
@@ -946,6 +952,213 @@ public partial class RCGIManager : Node
 		for (int y = lo.Y; y <= hi.Y; y++)
 		for (int x = lo.X; x <= hi.X; x++)
 			action(new Vector3I(x, y, z));
+	}
+
+	private static Aabb BrickBounds(Entry e, Vector3I coord) =>
+		new(e.Origin + (Vector3)(coord * BrickSize) * e.Spacing - Vector3.One * (0.5f * e.Spacing), Vector3.One * (BrickSize * e.Spacing));
+
+	// ---------------------------------------------------------------- growable brick pool
+
+	/// A brick that was dropped at load (no active probe, or nothing below merging from it) added now:
+	/// its rays are appended to the ray pool, and the coarser bricks it merges from are added too
+	/// (LinkUp). Level-0 bricks start without probes (the caller adds them); coarser ones hold all their
+	/// grid probes. Everything starts as changed (full trace). Null when the ray pool is at its limit.
+	private Brick AddBrick(int ei, Vector3I coord, List<Brick> created)
+	{
+		Entry e = _entries[ei];
+		long rays = (long)BrickProbeSlots(e, coord) * e.Dirs;
+		if (TotalRays + rays >= (1L << 30) - 1)
+			return null;
+		var probes = new List<int>();
+		if (e.Level != 0)
+		{
+			Vector3I p0 = coord * BrickSize, p1 = (p0 + Vector3I.One * BrickSize).Min(e.Counts);
+			for (int z = p0.Z; z < p1.Z; z++)
+			for (int y = p0.Y; y < p1.Y; y++)
+			for (int x = p0.X; x < p1.X; x++)
+				probes.Add(x + e.Counts.X * (y + e.Counts.Y * z));
+		}
+		var b = new Brick
+		{
+			Entry = ei,
+			Coord = coord,
+			Probes = probes.ToArray(),
+			Cost = (long)probes.Count * e.Dirs,
+			Bounds = BrickBounds(e, coord),
+			Changed = true,
+			Mode = ModeFull,
+			ResetHistory = true,
+		};
+		Vector3I nb = e.BrickCounts;
+		_brickTable[e.BrickOffset + coord.X + nb.X * (coord.Y + nb.Y * coord.Z)] = (uint)TotalRays;
+		TotalRays += rays;
+		_bricks.Add(b);
+		_bricksByEntry[ei].Add(b);
+		_brickAt[ei][coord] = b;
+		foreach (int p in b.Probes)
+			_brickOfProbe[ei][p] = b;
+		ForHashCells(b.Bounds, cell =>
+		{
+			if (!_brickHash.TryGetValue(cell, out List<Brick> list))
+				_brickHash[cell] = list = [];
+			list.Add(b);
+		});
+		if (e.Level == 0)
+		{
+			b.Level0Slot = _level0Bricks.Count;
+			_level0Bricks.Add(b);
+		}
+		created.Add(b);
+		if (!e.IsTop)
+			LinkUp(b, created);
+		return b;
+	}
+
+	/// The next coarser level's bricks that `lower` merges from (same rule as LinkBricks), added where
+	/// missing, with `lower` in their Below lists.
+	private void LinkUp(Brick lower, List<Brick> created)
+	{
+		int ui = _entries[lower.Entry].Upper;
+		Entry u = _entries[ui];
+		Aabb reach = lower.Bounds.Grow(u.Spacing);
+		Vector3 o = u.Origin - Vector3.One * (0.5f * u.Spacing);
+		float size = BrickSize * u.Spacing;
+		Vector3I last = u.BrickCounts - Vector3I.One;
+		Vector3I lo = ((Vector3I)((reach.Position - o) / size).Floor()).Clamp(Vector3I.Zero, last);
+		Vector3I hi = ((Vector3I)((reach.End - o) / size).Floor()).Clamp(Vector3I.Zero, last);
+		for (int z = lo.Z; z <= hi.Z; z++)
+		for (int y = lo.Y; y <= hi.Y; y++)
+		for (int x = lo.X; x <= hi.X; x++)
+		{
+			var c = new Vector3I(x, y, z);
+			if (!BrickBounds(u, c).Intersects(reach))
+				continue;
+			if (!_brickAt[ui].TryGetValue(c, out Brick up))
+				up = AddBrick(ui, c, created);
+			if (up != null && Array.IndexOf(up.Below, lower) < 0)
+				up.Below = [.. up.Below, lower];
+		}
+	}
+
+	/// Bricks just added (AddBrick): merge masks for their coarser probes, bounce wake lists around them
+	/// rebuilt, the brick table and probe -> brick map uploaded, the ray pool grown if they outgrew it.
+	private void FinishNewBricks(List<Brick> created)
+	{
+		float reach = Mathf.Max(BounceWakeDistance, 0f);
+		foreach (Brick b in created)
+		{
+			Entry e = _entries[b.Entry];
+			if (e.Level > 0)
+				foreach (int p in b.Probes)
+					EnqueueMask(b.Entry, p);
+			else
+			{
+				// Level-0 probes of this cell (the ones coming on now and any later) report to this brick.
+				Vector3I p0 = b.Coord * BrickSize, p1 = (p0 + Vector3I.One * BrickSize).Min(e.Counts);
+				for (int z = p0.Z; z < p1.Z; z++)
+				for (int y = p0.Y; y < p1.Y; y++)
+				for (int x = p0.X; x < p1.X; x++)
+					_brickOfSlots[e.PdOffset + x + e.Counts.X * (y + e.Counts.Y * z)] = (uint)b.Level0Slot;
+			}
+			// Bricks whose bounce light it may now see (and that see it) rebuild their wake lists on demand.
+			ForHashCells(b.Bounds.Grow(reach + e.Spacing), cell =>
+			{
+				if (_brickHash.TryGetValue(cell, out List<Brick> list))
+					foreach (Brick n in list)
+						n.Wakes = null;
+			});
+		}
+		_level0BrickCount = _level0Bricks.Count;
+		_workListCapacity = 0;
+		foreach (Brick b in _bricks)
+			_workListCapacity += b.Probes.Length;
+		byte[] table = UintBytes(_brickTable), brickOf = UintBytes(_brickOfSlots);
+		long oldCap = _rayCapacity, newCap = oldCap;
+		if (TotalRays > oldCap)
+			newCap = _rayCapacity = Math.Min(Math.Max(TotalRays + (1L << 18), oldCap * 3 / 2), (1L << 30) - 1);
+		RenderingServer.CallOnRenderThread(Callable.From(() =>
+		{
+			if (_rd == null || !_brickRayBuffer.IsValid)
+				return;
+			if (newCap > oldCap)
+				GrowRayPool(oldCap, newCap);
+			_rd.BufferUpdate(_brickRayBuffer, 0, (uint)table.Length, table);
+			_rd.BufferUpdate(_brickOfProbeBuffer, 0, (uint)brickOf.Length, brickOf);
+		}));
+		GD.Print($"RC: {created.Count} bricks added ({TotalRays} of {_rayCapacity} rays in use)");
+	}
+
+	/// Render thread: the per-ray buffers replaced by bigger ones, contents kept, new rays cleared
+	/// (parallax masks: all visible until computed).
+	private void GrowRayPool(long oldCap, long newCap)
+	{
+		void Grow4(ref Rid buffer, long oldBytes, long newBytes, byte fill)
+		{
+			Rid nb = fill == 0 ? _rd.StorageBufferCreate((uint)newBytes) : _rd.StorageBufferCreate((uint)newBytes, Filled((int)newBytes, fill));
+			if (fill == 0)
+				_rd.BufferClear(nb, 0, (uint)newBytes);
+			_rd.BufferCopy(buffer, nb, 0, 0, (uint)oldBytes);
+			_rd.FreeRid(buffer);
+			buffer = nb;
+		}
+		Grow4(ref _hitBuffer, oldCap * 4, newCap * 4, 0);
+		Grow4(ref _directBuffer, oldCap * 4, newCap * 4, 0);
+		Grow4(ref _rawBuffer, oldCap * 4, newCap * 4, 0);
+		Grow4(ref _mergedBuffer, oldCap * 4, newCap * 4, 0);
+		Grow4(ref _rayTransBuffer, oldCap * 4, newCap * 4, 0);
+		Grow4(ref _parallaxBuffer, (oldCap + 3) / 4 * 4, (newCap + 3) / 4 * 4, 0xFF);
+		CreateUniformSets();
+		GD.Print($"RC: ray storage grown to {newCap} rays");
+	}
+
+	/// No free atlas slot left: the atlases double (2D Morton layout: a slot's tile doesn't depend on the
+	/// atlas size, so the old tiles are copied as they are). False at the texture size limit.
+	private bool GrowAtlas()
+	{
+		int tile = Mathf.Max(VisibilityResolution, IrradianceResolution);
+		int oldX = _tilesPerRow, oldY = _rows;
+		// Morton: 2^(2k) slots fill a 2^k square, 2^(2k+1) add the square to its right.
+		int newX = oldX == oldY ? oldX * 2 : oldX, newY = oldX == oldY ? oldY : oldY * 2;
+		if (newX * tile > MaxTextureSize || newY * tile > MaxTextureSize)
+			return false;
+		_tilesPerRow = newX;
+		_rows = newY;
+		for (int slot = newX * newY - 1; slot >= oldX * oldY; slot--)
+			_freeSlots.Push(slot);
+		RenderingServer.CallOnRenderThread(Callable.From(() =>
+		{
+			if (_rd == null || !_irrTex.IsValid)
+				return;
+			int irr = IrradianceResolution, vis = VisibilityResolution;
+			var half = RenderingDevice.DataFormat.R16G16B16A16Sfloat;
+			Rid Regrow(Rid old, int res, RenderingDevice.DataFormat fmt, Color fill)
+			{
+				if (!old.IsValid)
+					return old;
+				Rid t = CreateAtlas(newX * res, newY * res, fmt, fill);
+				_rd.TextureCopy(old, t, Vector3.Zero, Vector3.Zero, new Vector3(oldX * res, oldY * res, 1), 0, 0, 0, 0);
+				return t;
+			}
+			Rid[] old = [_irrTex, _visTex, _emitTex, _irrBlurTex, _blurTmpA, _blurTmpB];
+			_irrTex = Regrow(_irrTex, irr, half, new Color(0, 0, 0, 0));
+			_visTex = Regrow(_visTex, vis, RenderingDevice.DataFormat.R16Sfloat, new Color(1e4f, 0, 0, 0));
+			_emitTex = Regrow(_emitTex, irr, half, new Color(0, 0, 0, 0));
+			_irrBlurTex = Regrow(_irrBlurTex, irr, half, new Color(0, 0, 0, 0));
+			_blurTmpA = Regrow(_blurTmpA, irr, half, new Color(0, 0, 0, 0));
+			_blurTmpB = Regrow(_blurTmpB, irr, half, new Color(0, 0, 0, 0));
+			_gpuTilesX = newX;
+			_gpuTilesY = newY;
+			_irradianceTexture.TextureRdRid = _irrTex;
+			_visibilityTexture.TextureRdRid = _visTex;
+			if (_irrBlurTex.IsValid)
+				_irradianceBlurTexture.TextureRdRid = _irrBlurTex;
+			CreateUniformSets();
+			foreach (Rid t in old)
+				if (t.IsValid)
+					_rd.FreeRid(t);
+			GD.Print($"RC: atlas grown to {newX}x{newY} tiles");
+		}));
+		return true;
 	}
 
 	private void ApplyMode()
@@ -1352,13 +1565,14 @@ public partial class RCGIManager : Node
 	}
 
 	/// The re-placed probes (StartRePlace) applied: moved probes are re-traced
-	/// with new visibility maps and merge masks; probes coming on take a spare atlas slot (their brick
-	/// must have ray storage), probes going off free theirs. If a probe has to come on in a brick without
-	/// rays (it was all empty at load) or the atlas is full, the GI is rebuilt in the background instead.
+	/// with new visibility maps and merge masks; probes coming on take a spare atlas slot (the atlas grows
+	/// when none is left) and, in a brick that was empty, get the brick added (AddBrick); probes going off
+	/// free theirs. Only past the hard limits (atlas texture size, ray count) is the GI rebuilt instead.
 	private void ApplyRePlace(Aabb changed, List<RePlaceJob> jobs)
 	{
 		bool rebuild = false;
 		int movedCount = 0, onCount = 0, offCount = 0;
+		var created = new List<Brick>();
 		var changedProbes = new List<(int Entry, int Probe)>();
 		foreach (RePlaceJob job in jobs)
 		{
@@ -1380,8 +1594,10 @@ public partial class RCGIManager : Node
 					i / (e0.Counts.X * e0.Counts.Y) / BrickSize);
 				if (keep && !wasOn)
 				{
-					// Coming on: needs ray storage (a kept brick) and an atlas slot.
-					if (!_brickAt[e].TryGetValue(coord, out Brick b) || _freeSlots.Count == 0)
+					// Coming on: needs ray storage (its brick, added if it was empty) and an atlas slot.
+					if (!_brickAt[e].TryGetValue(coord, out Brick b))
+						b = AddBrick(e, coord, created);
+					if (b == null || (_freeSlots.Count == 0 && !GrowAtlas()))
 					{
 						rebuild = true;
 						continue;
@@ -1422,6 +1638,8 @@ public partial class RCGIManager : Node
 				changedProbes.Add((e, i));
 			}
 		}
+		if (created.Count > 0)
+			FinishNewBricks(created);
 		if (changedProbes.Count > 0)
 		{
 			ActiveProbes0 += onCount - offCount;
@@ -1439,11 +1657,12 @@ public partial class RCGIManager : Node
 			}
 			// Their rays start somewhere else now: re-trace around the change (moved and new probes).
 			MarkChanged(changed, ModeFull);
-			GD.Print($"RC: probes re-placed around a change: {movedCount} moved, {onCount} on, {offCount} off");
+			GD.Print($"RC: probes re-placed around a change: {movedCount} moved, {onCount} on, {offCount} off" +
+				(created.Count > 0 ? $", {created.Count} bricks added" : ""));
 		}
 		if (rebuild)
 		{
-			GD.Print("RC: probes must come on where there is no room (empty brick or full atlas): rebuilding the GI");
+			GD.Print("RC: probes must come on past the GI's limits (atlas or ray storage): rebuilding the GI");
 			_scene.RequestRebuild();
 		}
 	}
@@ -2463,12 +2682,15 @@ public partial class RCGIManager : Node
 		Grow(ref _emitterBuffer, ref _geoCaps[10], RCGIScene.EmitterStride * 16);
 		Grow(ref _tbvhBuffer, ref _geoCaps[11], RCGIBoxBvh.NodeStride * 16);
 		Grow(ref _tbvhPrimBuffer, ref _geoCaps[12], 4 * 16);
+		// Ray storage is a growable pool: bricks that appear later (probes coming on where none were at load,
+		// e.g. around something moved into open air) append their rays (AddBrick); room for some up front.
+		long rayCap = _rayCapacity = Math.Min(TotalRays + Math.Max(TotalRays / 8, 1L << 18), (1L << 30) - 1);
 		// Per-ray caches for the cheap trace modes (hit box + 1, direct light); filled by the start-up full trace.
-		_hitBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
-		_directBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
+		_hitBuffer = _rd.StorageBufferCreate((uint)(rayCap * 4));
+		_directBuffer = _rd.StorageBufferCreate((uint)(rayCap * 4));
 		// Raw traced rays and merged results, one uint each per ray (shared-exponent rgb + state, rc_common).
-		_rawBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
-		_mergedBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
+		_rawBuffer = _rd.StorageBufferCreate((uint)(rayCap * 4));
+		_mergedBuffer = _rd.StorageBufferCreate((uint)(rayCap * 4));
 		// New GPU buffers aren't zeroed: in the editor one often reuses the memory a previous preview just
 		// freed, and before every probe is traced once, merges would read that as radiance (with another
 		// probe layout it's garbage: a scene flooded with light). Zero = no light, a miss.
@@ -2477,7 +2699,8 @@ public partial class RCGIManager : Node
 		_rd.BufferClear(_blurCacheBuffer, 0, (uint)(Math.Max(ProbeCount0, 1) * 4));
 		// Settling: level-0 probe -> its brick's slot in _level0Bricks (by grid cell: probes that come on
 		// later belong to the same bricks), and the bricks' change maxima the irradiance pass writes.
-		var level0 = new List<Brick>();
+		_level0Bricks.Clear();
+		var level0 = _level0Bricks;
 		var brickOf = new uint[Math.Max(ProbeCount0, 1)];
 		Array.Fill(brickOf, 0xFFFFFFFFu);
 		for (int e = 0; e < _entries.Length; e++)
@@ -2498,21 +2721,25 @@ public partial class RCGIManager : Node
 				brickOf[en.PdOffset + i] = (uint)b.Level0Slot;
 			}
 		}
-		_level0Bricks = level0.ToArray();
-		var brickOfBytes = new byte[brickOf.Length * 4];
-		Buffer.BlockCopy(brickOf, 0, brickOfBytes, 0, brickOfBytes.Length);
-		_brickOfProbeBuffer = _rd.StorageBufferCreate((uint)brickOfBytes.Length, brickOfBytes);
-		_brickChangeBuffer = _rd.StorageBufferCreate((uint)(Math.Max(_level0Bricks.Length, 1) * 4));
-		_rd.BufferClear(_brickChangeBuffer, 0, (uint)(Math.Max(_level0Bricks.Length, 1) * 4));
+		_level0BrickCount = _level0Bricks.Count;
+		_brickOfSlots = brickOf;
+		_brickOfProbeBuffer = _rd.StorageBufferCreate((uint)(brickOf.Length * 4), UintBytes(brickOf));
+		// One change slot per level-0 brick cell: bricks added later (AddBrick) need no bigger buffer.
+		int level0Cells = 1;
+		foreach (Entry en in _entries)
+			if (en.Level == 0)
+				level0Cells += en.BrickCounts.X * en.BrickCounts.Y * en.BrickCounts.Z;
+		_brickChangeBuffer = _rd.StorageBufferCreate((uint)(level0Cells * 4));
+		_rd.BufferClear(_brickChangeBuffer, 0, (uint)(level0Cells * 4));
 		// Per ray: transmittance of transparent objects on its interval (rc_trace); written by full traces.
-		_rayTransBuffer = _rd.StorageBufferCreate((uint)(TotalRays * 4));
+		_rayTransBuffer = _rd.StorageBufferCreate((uint)(rayCap * 4));
 		foreach (Rid b in new[] { _hitBuffer, _directBuffer, _rawBuffer, _mergedBuffer, _rayTransBuffer })
-			_rd.BufferClear(b, 0, (uint)(TotalRays * 4));
+			_rd.BufferClear(b, 0, (uint)(rayCap * 4));
 		_brickRayBuffer = _rd.StorageBufferCreate((uint)(_brickTable.Length * 4), UintBytes(_brickTable));
 		// Merge masks start as "all visible" until computed (a few frames at start).
 		_linkBuffer = _rd.StorageBufferCreate((uint)(_linkCount * 4), Filled(_linkCount * 4, 0xFF));
 		// Parallax masks: one byte per ray, packed 4 per uint.
-		int parallaxBytes = (int)((TotalRays + 3) / 4 * 4);
+		int parallaxBytes = (int)((rayCap + 3) / 4 * 4);
 		_parallaxBuffer = _rd.StorageBufferCreate((uint)parallaxBytes, Filled(parallaxBytes, 0xFF));
 		_maskListBuffer = _rd.StorageBufferCreate((uint)(Math.Max(MaskRaysPerFrame, 1) * 4));
 		_workListCap = (uint)(Math.Max(_workListCapacity, 1) * 2 * 4);
@@ -2526,6 +2753,8 @@ public partial class RCGIManager : Node
 		// Visibility starts as "nothing within range" until each probe's map is traced.
 		_visTex = CreateAtlas(_tilesPerRow * VisibilityResolution, _rows * VisibilityResolution,
 			RenderingDevice.DataFormat.R16Sfloat, new Color(1e4f, 0, 0, 0));
+		_gpuTilesX = _tilesPerRow;
+		_gpuTilesY = _rows;
 
 		_linearSampler = _rd.SamplerCreate(new RDSamplerState
 		{
@@ -2788,10 +3017,10 @@ public partial class RCGIManager : Node
 		_rd.CaptureTimestamp("rc_irradiance");
 		// Settling: hand this frame's brick changes to the main thread (a few KB, no stall), then start
 		// collecting the next frames'. While one readback is in flight the maxima keep accumulating.
-		if (_brickChangeReading == 0 && _level0Bricks.Length > 0)
+		if (_brickChangeReading == 0 && _level0BrickCount > 0)
 		{
 			_brickChangeReading = 1;
-			uint size = (uint)(_level0Bricks.Length * 4);
+			uint size = (uint)(_level0BrickCount * 4);
 			ulong from = _brickChangeFrom, to = frame + 1;
 			_brickChangeFrom = to;
 			_rd.BufferGetDataAsync(_brickChangeBuffer, Callable.From<byte[]>(data =>
@@ -2816,7 +3045,7 @@ public partial class RCGIManager : Node
 		if (read == null || !SleepWhenSettled || threshold <= 0f)
 			return;
 		uint limit = (uint)Mathf.Clamp(threshold * 65535f, 1f, 65535f);
-		int n = Math.Min(_level0Bricks.Length, read.Data.Length / 4);
+		int n = Math.Min(_level0Bricks.Count, read.Data.Length / 4);
 		for (int i = 0; i < n; i++)
 		{
 			Brick b = _level0Bricks[i];
@@ -2837,7 +3066,7 @@ public partial class RCGIManager : Node
 	{
 		if (on)
 		{
-			int w = _tilesPerRow * IrradianceResolution, h = _rows * IrradianceResolution;
+			int w = _gpuTilesX * IrradianceResolution, h = _gpuTilesY * IrradianceResolution;
 			var fmt = RenderingDevice.DataFormat.R16G16B16A16Sfloat;
 			_irrBlurTex = CreateAtlas(w, h, fmt, new Color(0, 0, 0, 0));
 			_blurTmpA = CreateAtlas(w, h, fmt, new Color(0, 0, 0, 0));
