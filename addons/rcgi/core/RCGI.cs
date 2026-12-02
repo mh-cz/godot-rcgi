@@ -346,6 +346,19 @@ public partial class RCGI : Node
 	/// Omni shadow projection. Cube is sharper and handles all directions evenly; dual paraboloid is
 	/// cheaper but distorts and can show a seam. Keep = each lamp's own setting.
 	[Export] public OmniShadowProjection OmniShadowMode = OmniShadowProjection.Keep;
+	[ExportGroup("Upscaling")]
+	/// Renders the 3D below the window's resolution and scales it up (the UI stays sharp). Almost all of a
+	/// frame's cost is per pixel, so this is the biggest single fps lever. Game only (not the editor's
+	/// viewports). Measured at 2560x1440 (lab): native 2.7 ms; Fsr 0.77 2.1 ms, 0.67 1.7 ms - no visible
+	/// loss in the lab; Fsr2 0.77 3.4 ms, 0.67 3.0 ms - its own pass (~1.5 ms at 1440p, temporal
+	/// anti-aliasing included) costs more than the pixels it saves while frames are this cheap.
+	/// Off = the project's Scaling 3D settings.
+	[Export] public UpscaleMode Upscale = UpscaleMode.Bilinear;
+	/// Share of the window's resolution (per axis) the 3D is rendered at: 0.77 = 59% of the pixels,
+	/// 0.67 = 45%, 0.5 = 25%. Lower is faster and softer (more so on textured surfaces).
+	[Export(PropertyHint.Range, "0.25,1,0.01")] public float RenderScale = 0.77f;
+	/// FSR / FSR 2 sharpening: 0 = sharpest, 2 = none (Godot's default 0.2).
+	[Export(PropertyHint.Range, "0,2,0.01")] public float FsrSharpness = 0.2f;
 	[ExportGroup("Performance")]
 	/// Rays traced per frame. Probes are updated in 4x4x4 bricks picked by priority until this is used up:
 	/// bricks near a change (box, lamp, sun) first, then the most overdue ones.
@@ -1516,7 +1529,10 @@ public partial class RCGI : Node
 	public override void _ExitTree()
 	{
 		if (!_isPreview)
+		{
 			ReleaseShadows();
+			ReleaseUpscale();
+		}
 		if (Engine.IsEditorHint() && !_isPreview)
 		{
 			StopPreview(); // the scene closes, or this node is deleted
@@ -1771,6 +1787,7 @@ public partial class RCGI : Node
 			ManagePreview();
 			return;
 		}
+		UpdateUpscale(); // the game viewport's 3D render scale (Upscaling group)
 		// The editor re-sends a node's own materials to the renderer whenever it touches the node (e.g.
 		// editing a material): put the GI ones back now and then.
 		if (_isPreview && ++_reapplyFrame % 30 == 0)
