@@ -323,8 +323,9 @@ public partial class RCGI : Node
 	/// Edge filtering of the sun's shadows.
 	[Export] public ShadowFilterQuality SunShadowFilter = ShadowFilterQuality.SoftMedium;
 	[ExportSubgroup("Lamps")]
-	/// The omni / spot lights to manage: everything below this node. Empty = every light in the scene.
-	[Export] public NodePath ShadowLampsPath = "../Lights";
+	/// The omni / spot lights to manage: everything below this node. Empty = every light in the scene
+	/// (found wherever it is in the tree; lights added or removed at runtime are picked up).
+	[Export] public NodePath ShadowLampsPath = "";
 	/// Master switch for lamp shadows (quick A/B). The sun is not affected.
 	[Export] public bool LampShadows = true;
 	/// At most this many lamps cast shadows at once: the ones nearest the camera (distance to the edge of
@@ -602,6 +603,7 @@ public partial class RCGI : Node
 	private readonly Stack<int> _freeBoxes = new(), _freeMeshes = new();
 	private readonly HashSet<MeshInstance3D> _tracked = [];
 	private readonly HashSet<MeshInstance3D> _pendingAdd = [];
+	private readonly HashSet<Light3D> _pendingLights = []; // omni / spot lights that entered the tree
 	private bool _structureChanged;
 	private bool _initialCollect;
 	private Node _level;
@@ -1757,6 +1759,8 @@ public partial class RCGI : Node
 	{
 		if (node is MeshInstance3D mi && !_tracked.Contains(mi))
 			_pendingAdd.Add(mi);
+		else if (node is OmniLight3D or SpotLight3D)
+			_pendingLights.Add((Light3D)node);
 	}
 
 	private void OnNodeRemoved(Node node)
@@ -1767,6 +1771,28 @@ public partial class RCGI : Node
 			_pendingAdd.Remove(mi);
 			Unregister(mi);
 		}
+		else if (node is Light3D light)
+		{
+			_pendingLights.Remove(light);
+			if (_localLights.Contains(light))
+			{
+				JoinGi(); // the GI worker reads the list
+				_localLights.Remove(light);
+			}
+		}
+	}
+
+	/// Omni / spot lights that entered the tree since last frame (spawned lamps, streamed-in rooms): lit
+	/// into the GI from now on if they are under the scanned scene. Main thread, GI worker joined.
+	private void RegisterPendingLights()
+	{
+		if (_pendingLights.Count == 0)
+			return;
+		Node root = SearchRoot ?? GetTree().Root;
+		foreach (Light3D l in _pendingLights)
+			if (IsInstanceValid(l) && l.IsInsideTree() && (root == l || root.IsAncestorOf(l)) && !_localLights.Contains(l))
+				_localLights.Add(l);
+		_pendingLights.Clear();
 	}
 
 	/// Runs before the GI managers (RCGI comes first in the tree): registers last frame's arrivals and
@@ -1805,6 +1831,8 @@ public partial class RCGI : Node
 			foreach (MeshInstance3D mi in new List<MeshInstance3D>(_tracked))
 				if (!IsInstanceValid(mi))
 					Unregister(mi);
+			RegisterPendingLights();
+			_localLights.RemoveAll(l => !IsInstanceValid(l));
 			if (_blasJobs.Count > 0)
 				FinishBlasJobs(wait: false); // meshes added at runtime: their BVHs were built in the background
 			PollMaterialEdits();

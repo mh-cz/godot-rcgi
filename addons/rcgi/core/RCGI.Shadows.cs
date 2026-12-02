@@ -278,7 +278,13 @@ public partial class RCGI
 			ReleaseShadows();
 	}
 
-	/// Omni and spot lights under ShadowLampsPath (or the whole scene).
+	// The last scan: its root and the tree's node count then. Rescanned only when either changes (lights
+	// added / removed, rooms streamed in), not on every re-rank: a whole-scene search isn't free.
+	private Node _lampScanRoot;
+	private int _lampScanNodes = -1;
+	private List<Light3D> _lampScan = [];
+
+	/// Omni and spot lights under ShadowLampsPath, or anywhere in the scene when it is empty.
 	private List<Light3D> CollectShadowLamps()
 	{
 		Node scene = GetTree().CurrentScene;
@@ -287,15 +293,21 @@ public partial class RCGI
 			scene = EditorInterface.Singleton.GetEditedSceneRoot();
 #endif
 		Node root = ShadowLampsPath.IsEmpty ? scene : GetNodeOrNull(ShadowLampsPath);
+		int nodes = GetTree().GetNodeCount();
+		if (root == _lampScanRoot && nodes == _lampScanNodes && _lampScan.TrueForAll(IsInstanceValid))
+			return _lampScan;
+		_lampScanRoot = root;
+		_lampScanNodes = nodes;
 		var lamps = new List<Light3D>();
-		if (root == null)
-			return lamps;
-		if (root is OmniLight3D or SpotLight3D)
-			lamps.Add((Light3D)root);
-		foreach (Node n in root.FindChildren("*", "Light3D", true, false))
-			if (n is OmniLight3D or SpotLight3D)
-				lamps.Add((Light3D)n);
-		return lamps;
+		if (root != null)
+		{
+			if (root is OmniLight3D or SpotLight3D)
+				lamps.Add((Light3D)root);
+			foreach (Node n in root.FindChildren("*", "Light3D", true, false))
+				if (n is OmniLight3D or SpotLight3D)
+					lamps.Add((Light3D)n);
+		}
+		return _lampScan = lamps;
 	}
 
 	private void RestoreShadows()

@@ -2429,7 +2429,24 @@ public partial class RCGIManager : Node
 				}
 			}
 		}
+		else if (_prevLightSig != null)
+		{
+			// Lights were added to or removed from the scene (RCGI follows the tree): the list's order
+			// shifted, so match by signature - only lights found in just one of the two lists relight.
+			foreach ((float[] f, float[] other) in new[] { (_prevLightSig, sig), (sig, _prevLightSig) })
+				for (int o = 0; o + RCGI.LightFloats <= f.Length; o += RCGI.LightFloats)
+					if (f[o + 15] >= 0.5f && !HasLightSignature(other, f.AsSpan(o, RCGI.LightFloats)))
+						MarkChanged(LightRegion(f, o), ModeRelight);
+		}
 		_prevLightSig = sig;
+	}
+
+	private static bool HasLightSignature(float[] sigs, ReadOnlySpan<float> light)
+	{
+		for (int o = 0; o + RCGI.LightFloats <= sigs.Length; o += RCGI.LightFloats)
+			if (sigs.AsSpan(o, RCGI.LightFloats).SequenceEqual(light))
+				return true;
+		return false;
 	}
 
 	/// Marks bricks whose rays could be affected by a change inside `region` (an entry's rays reach t_end,
