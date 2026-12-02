@@ -88,7 +88,12 @@ public partial class RCGIScreenGi : CompositorEffect
 		Rid probeData = Live(inp.ProbeData), irradiance = Live(inp.Irradiance), visibility = Live(inp.Visibility);
 		if (!probeData.IsValid || !irradiance.IsValid || !visibility.IsValid)
 			return;
-		if (!_shader.IsValid && !Compile())
+		// MSAA: the shaders read the multisampled depth / normals (see rcgi_screen_gi.comp), so they are
+		// rebuilt when the viewport's MSAA is switched on or off.
+		bool msaa = buffers.GetMsaa3D() != RenderingServer.ViewportMsaa.Disabled;
+		if (_shader.IsValid && msaa != _compiledMsaa)
+			FreeShaders();
+		if (!_shader.IsValid && !Compile(msaa))
 			return;
 		Vector2I size = buffers.GetInternalSize();
 		if (size.X <= 0 || size.Y <= 0)
@@ -103,8 +108,9 @@ public partial class RCGIScreenGi : CompositorEffect
 			_wanted = (low, size);
 			return;
 		}
-		Rid normal = buffers.HasTexture("forward_clustered", "normal_roughness")
-			? buffers.GetTexture("forward_clustered", "normal_roughness") : new Rid();
+		StringName normalName = msaa ? RCGISN.normal_roughness_msaa : RCGISN.normal_roughness;
+		Rid normal = buffers.HasTexture(RCGISN.forward_clustered, normalName)
+			? buffers.GetTexture(RCGISN.forward_clustered, normalName) : new Rid();
 		if (!normal.IsValid)
 			return;
 
@@ -139,7 +145,7 @@ public partial class RCGIScreenGi : CompositorEffect
 			_rd.BufferUpdate(_params, 0, (uint)bytes.Length, bytes);
 
 		// Uniform descriptions rebuilt only when a texture changes (see RCGIContactShadows).
-		Rid depth = buffers.GetDepthLayer(0);
+		Rid depth = buffers.GetDepthLayer(0, msaa);
 		Rid[] now = [depth, normal, _giTex, _nTex, _fullTex, probeData, irradiance, visibility, _params];
 		if (_uniforms == null || !now.AsSpan().SequenceEqual(_bound))
 		{
@@ -221,7 +227,17 @@ public partial class RCGIScreenGi : CompositorEffect
 		}
 	}
 
-	private bool Compile()
+	private bool _compiledMsaa;
+
+	private void FreeShaders()
+	{
+		foreach (Rid r in new[] { _resolvePipeline, _pipeline, _resolveShader, _shader })
+			if (r.IsValid)
+				_rd.FreeRid(r);
+		_resolvePipeline = _pipeline = _resolveShader = _shader = new Rid();
+	}
+
+	private bool Compile(bool msaa)
 	{
 		string src = RCGIPaths.ReadShader(RCGIPaths.Core + "/rcgi_screen_gi.comp");
 		Rid Build(string defines, string name)
@@ -238,8 +254,10 @@ public partial class RCGIScreenGi : CompositorEffect
 			}
 			return _rd.ShaderCreateFromSpirV(spirv, name);
 		}
-		_shader = Build("", "rcgi_screen_gi");
-		_resolveShader = Build("#define RESOLVE\n", "rcgi_screen_gi_resolve");
+		string ms = msaa ? "#define MSAA\n" : "";
+		_shader = Build(ms, "rcgi_screen_gi");
+		_resolveShader = Build(ms + "#define RESOLVE\n", "rcgi_screen_gi_resolve");
+		_compiledMsaa = msaa;
 		if (!_shader.IsValid || !_resolveShader.IsValid)
 		{
 			_failed = true;
@@ -247,6 +265,8 @@ public partial class RCGIScreenGi : CompositorEffect
 		}
 		_pipeline = _rd.ComputePipelineCreate(_shader);
 		_resolvePipeline = _rd.ComputePipelineCreate(_resolveShader);
+		if (_nearest.IsValid)
+			return true; // a rebuild (MSAA switched): the samplers stay
 		_nearest = _rd.SamplerCreate(new RDSamplerState
 		{
 			MagFilter = RenderingDevice.SamplerFilter.Nearest,

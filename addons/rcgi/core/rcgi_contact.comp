@@ -5,7 +5,13 @@
 // prepass and before the opaque pass, so the depth buffer holds the whole opaque scene.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+#ifdef MSAA
+// With MSAA: the multisampled depth, sample 0 - the prepass always writes it; the resolved copy isn't
+// ready this early (see rcgi_screen_gi.comp).
+layout(set = 0, binding = 0) uniform sampler2DMS depth_tex;
+#else
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+#endif
 layout(set = 0, binding = 1, rgba8) uniform restrict writeonly image2D mask;
 // At reduced resolution (RCGI.ContactShadowResolution): the view depth of each sample, for the materials'
 // depth-aware upsampling (rcgi_surface).

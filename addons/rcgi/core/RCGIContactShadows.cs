@@ -97,7 +97,14 @@ public partial class RCGIContactShadows : CompositorEffect
 			return;
 		_rd ??= RenderingServer.GetRenderingDevice();
 		FreeRetired();
-		if (!_shader.IsValid && !Compile())
+		bool msaa = buffers.GetMsaa3D() != RenderingServer.ViewportMsaa.Disabled;
+		if (_shader.IsValid && msaa != _compiledMsaa)
+		{
+			_rd.FreeRid(_pipeline);
+			_rd.FreeRid(_shader);
+			_pipeline = _shader = new Rid();
+		}
+		if (!_shader.IsValid && !Compile(msaa))
 			return;
 		Vector2I size = buffers.GetInternalSize();
 		if (size.X <= 0 || size.Y <= 0)
@@ -144,7 +151,7 @@ public partial class RCGIContactShadows : CompositorEffect
 
 		// The uniform descriptions are built once and only re-pointed when a texture changes: new RDUniform
 		// objects every frame piled up as C# wrappers until a GC (thousands reported leaked at exit).
-		Rid depth = buffers.GetDepthLayer(0);
+		Rid depth = buffers.GetDepthLayer(0, msaa);
 		if (_uniforms == null || depth != _boundDepth || _maskTex != _boundMask || _depthTex != _boundMaskDepth)
 		{
 			_boundDepth = depth;
@@ -197,9 +204,11 @@ public partial class RCGIContactShadows : CompositorEffect
 		}
 	}
 
-	private bool Compile()
+	private bool _compiledMsaa;
+
+	private bool Compile(bool msaa)
 	{
-		string src = "#version 450\n" + RCGIPaths.ReadShader(RCGIPaths.Core + "/rcgi_contact.comp");
+		string src = "#version 450\n" + (msaa ? "#define MSAA\n" : "") + RCGIPaths.ReadShader(RCGIPaths.Core + "/rcgi_contact.comp");
 		RDShaderSpirV spirv = _rd.ShaderCompileSpirVFromSource(new RDShaderSource
 		{
 			Language = RenderingDevice.ShaderLanguage.Glsl,
@@ -213,6 +222,9 @@ public partial class RCGIContactShadows : CompositorEffect
 		}
 		_shader = _rd.ShaderCreateFromSpirV(spirv, "rcgi_contact");
 		_pipeline = _rd.ComputePipelineCreate(_shader);
+		_compiledMsaa = msaa;
+		if (_sampler.IsValid)
+			return true; // a rebuild (MSAA switched): the sampler stays
 		_sampler = _rd.SamplerCreate(new RDSamplerState
 		{
 			MagFilter = RenderingDevice.SamplerFilter.Nearest,

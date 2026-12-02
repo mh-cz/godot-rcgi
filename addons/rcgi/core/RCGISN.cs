@@ -62,6 +62,9 @@ public static class RCGISN
 	// ---------------------------------------------------------------- level material (rc_sample)
 
 	public static StringName rc_energy = "rc_energy";
+	public static StringName forward_clustered = "forward_clustered";
+	public static StringName normal_roughness = "normal_roughness";
+	public static StringName normal_roughness_msaa = "normal_roughness_msaa";
 	public static StringName rc_irradiance = "rc_irradiance";
 	public static StringName rc_visibility = "rc_visibility";
 	public static StringName rc_probe_data = "rc_probe_data";

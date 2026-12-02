@@ -11,8 +11,16 @@
 // The lookup is rc_sample() from rc/rc_sample.gdshaderinc, in GLSL - keep the two in sync.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+#ifdef MSAA
+// With MSAA: the multisampled buffers, sample 0 (texelFetch's last argument). The depth prepass always
+// writes these; the single-sample copies are only resolved when Godot itself needs them (the normals only
+// for SDFGI / VoxelGI) and read as stale or empty here - whole areas of the GI went black.
+layout(set = 0, binding = 0) uniform sampler2DMS depth_tex;
+layout(set = 0, binding = 1) uniform sampler2DMS normal_tex;
+#else
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex; // Godot's normal_roughness buffer
+#endif
 #ifdef RESOLVE
 layout(set = 0, binding = 2, rgba16f) uniform restrict readonly image2D low_gi;
 layout(set = 0, binding = 3, rgba8) uniform restrict readonly image2D low_n;
