@@ -99,7 +99,7 @@ public partial class RCGIManager : Node
 	public bool Enabled
 	{
 		get => _enabled;
-		set { _enabled = value; ApplyMode(); }
+		set { JoinFrame(); _enabled = value; ApplyMode(); }
 	}
 
 	/// Streaming (RCGI.LoadDistance, RCGIVolume.FollowCamera): the volumes this manager builds and
@@ -126,6 +126,7 @@ public partial class RCGIManager : Node
 	/// takes over.
 	public void FreezeShifted(Vector3 offset)
 	{
+		JoinFrame();
 		_frozen = true;
 		for (int r = 0; r < Math.Min(_regions.Count, MaxRegions); r++)
 			foreach (int row in new[] { 0, 4, 8 }) // min, max, level-0 origin (PackRegionTexture)
@@ -140,6 +141,7 @@ public partial class RCGIManager : Node
 
 	public void Activate()
 	{
+		JoinFrame();
 		Active = true;
 		UpdateMaterialParams();
 		_appliedTuning = TuningSignature();
@@ -182,7 +184,10 @@ public partial class RCGIManager : Node
 	public float GpuMergeMs => _gpuMergeMs;
 	public float GpuIrradianceMs => _gpuIrrMs;
 	public float GpuTotalMs => _gpuPrepMs + _gpuTraceMs + _gpuMergeMs + _gpuIrrMs;
+	/// The GI's per-frame update on its worker thread (RCGIManager.Frame.cs).
 	public float CpuMs { get; private set; }
+	/// Main-thread time per frame: reading the scene (CaptureInputs), waiting for the worker, submitting.
+	public float CpuMainMs { get; private set; }
 	/// CpuMs split: change detection (+ visibility / mask queues), work-list scheduling (incl. merges and
 	/// bounce wake-ups), packing (lights, boxes, params). Smoothed like CpuMs.
 	public float CpuDetectMs { get; private set; }
@@ -280,7 +285,6 @@ public partial class RCGIManager : Node
 		public bool StaticChange; // changed by something static (door, lamp, setting): full SettleUpdates
 	}
 
-	private const float BrickHashCell = 4f; // m
 
 	// rc_trace.comp update modes (push constant w): what a brick's rays recompute.
 	private const int ModeFull = 0; // geometry moved: BVH traversal + direct + bounce
@@ -318,7 +322,82 @@ public partial class RCGIManager : Node
 	private Color[] _prevBoxAlbedo, _prevBoxEmission;
 	private float _levelExtent = 100f; // diagonal of all regions (sun-shadow sweep length)
 	private Brick[][] _brickOfProbe = []; // per entry: probe -> brick (null = inactive)
-	private readonly Dictionary<Vector3I, List<Brick>> _brickHash = [];
+	private readonly BrickHash _brickHash = new();
+
+	/// Spatial lookup of bricks: each brick size (spacing x 4 of some region level) has its own grid with
+	/// cells that size, so a brick sits in at most 8 cells and a query visits each grid at its own
+	/// resolution. (One grid of 4 m cells put a coarse camera volume's 96 m bricks into thousands of cells:
+	/// every lookup near them waded through long lists, tens of ms per scroll.) Queries may report a brick
+	/// more than once. Thread-safe for concurrent queries (no writes meanwhile).
+	private sealed class BrickHash
+	{
+		private readonly List<float> _sizes = [];
+		private readonly Dictionary<(int Grid, Vector3I Cell), List<Brick>> _cells = [];
+
+		public void Clear()
+		{
+			_sizes.Clear();
+			_cells.Clear();
+		}
+
+		private int GridOf(float size)
+		{
+			for (int g = 0; g < _sizes.Count; g++)
+				if (Mathf.IsEqualApprox(_sizes[g], size))
+					return g;
+			_sizes.Add(size);
+			return _sizes.Count - 1;
+		}
+
+		private static void Cells(Aabb box, float size, Action<Vector3I> action)
+		{
+			Vector3I lo = (Vector3I)(box.Position / size).Floor(), hi = (Vector3I)(box.End / size).Floor();
+			for (int z = lo.Z; z <= hi.Z; z++)
+			for (int y = lo.Y; y <= hi.Y; y++)
+			for (int x = lo.X; x <= hi.X; x++)
+				action(new Vector3I(x, y, z));
+		}
+
+		/// Cells are the brick's size but at least MinCell: small bricks share one grid, and a query of
+		/// a few tens of metres visits a few dozen cells, not hundreds.
+		private const float MinCell = 8f;
+
+		public void Add(Brick b)
+		{
+			int g = GridOf(Mathf.Max(b.Bounds.Size.X, MinCell));
+			Cells(b.Bounds, _sizes[g], cell =>
+			{
+				if (!_cells.TryGetValue((g, cell), out List<Brick> list))
+					_cells[(g, cell)] = list = [];
+				list.Add(b);
+			});
+		}
+
+		public void Remove(Brick b)
+		{
+			int g = GridOf(Mathf.Max(b.Bounds.Size.X, MinCell));
+			Cells(b.Bounds, _sizes[g], cell =>
+			{
+				if (_cells.TryGetValue((g, cell), out List<Brick> list))
+					list.Remove(b);
+			});
+		}
+
+		/// Every brick whose cells overlap `area` (some more than once).
+		public void Query(Aabb area, Action<Brick> action)
+		{
+			for (int g = 0; g < _sizes.Count; g++)
+			{
+				int grid = g;
+				Cells(area, _sizes[g], cell =>
+				{
+					if (_cells.TryGetValue((grid, cell), out List<Brick> list))
+						foreach (Brick b in list)
+							action(b);
+				});
+			}
+		}
+	}
 	private int _stamp;
 	private float _wakeListDistance = -1f; // BounceWakeDistance the wake lists were built for
 
@@ -989,22 +1068,7 @@ public partial class RCGIManager : Node
 
 		_brickHash.Clear();
 		foreach (Brick b in _bricks)
-			ForHashCells(b.Bounds, cell =>
-			{
-				if (!_brickHash.TryGetValue(cell, out List<Brick> list))
-					_brickHash[cell] = list = [];
-				list.Add(b);
-			});
-	}
-
-	private static void ForHashCells(Aabb box, Action<Vector3I> action)
-	{
-		Vector3I lo = (Vector3I)(box.Position / BrickHashCell).Floor();
-		Vector3I hi = (Vector3I)(box.End / BrickHashCell).Floor();
-		for (int z = lo.Z; z <= hi.Z; z++)
-		for (int y = lo.Y; y <= hi.Y; y++)
-		for (int x = lo.X; x <= hi.X; x++)
-			action(new Vector3I(x, y, z));
+			_brickHash.Add(b);
 	}
 
 	/// World box of the brick at storage brick coords `coord` (where its logical position puts it now).
@@ -1054,12 +1118,7 @@ public partial class RCGIManager : Node
 				n.Neighbours = null; // they gain a neighbour
 		foreach (int p in b.Probes)
 			_brickOfProbe[ei][p] = b;
-		ForHashCells(b.Bounds, cell =>
-		{
-			if (!_brickHash.TryGetValue(cell, out List<Brick> list))
-				_brickHash[cell] = list = [];
-			list.Add(b);
-		});
+		_brickHash.Add(b);
 		if (e.Level == 0)
 		{
 			b.Level0Slot = _level0Bricks.Count;
@@ -1118,12 +1177,7 @@ public partial class RCGIManager : Node
 					_brickOfSlots[e.PdOffset + x + e.Counts.X * (y + e.Counts.Y * z)] = (uint)b.Level0Slot;
 			}
 			// Bricks whose bounce light it may now see (and that see it) rebuild their wake lists on demand.
-			ForHashCells(b.Bounds.Grow(reach + e.Spacing), cell =>
-			{
-				if (_brickHash.TryGetValue(cell, out List<Brick> list))
-					foreach (Brick n in list)
-						n.Wakes = null;
-			});
+			_brickHash.Query(b.Bounds.Grow(reach + e.Spacing), n => n.Wakes = null);
 		}
 		_level0BrickCount = _level0Bricks.Count;
 		_workListCapacity = 0;
@@ -1133,7 +1187,7 @@ public partial class RCGIManager : Node
 		long oldCap = _rayCapacity, newCap = oldCap;
 		if (TotalRays > oldCap)
 			newCap = _rayCapacity = Math.Min(Math.Max(TotalRays + (1L << 18), oldCap * 3 / 2), (1L << 30) - 1);
-		RenderingServer.CallOnRenderThread(Callable.From(() =>
+		RenderThread(() =>
 		{
 			if (_rd == null || !_brickRayBuffer.IsValid)
 				return;
@@ -1141,7 +1195,7 @@ public partial class RCGIManager : Node
 				GrowRayPool(oldCap, newCap);
 			_rd.BufferUpdate(_brickRayBuffer, 0, (uint)table.Length, table);
 			_rd.BufferUpdate(_brickOfProbeBuffer, 0, (uint)brickOf.Length, brickOf);
-		}));
+		});
 		GD.Print($"RC: {created.Count} bricks added ({TotalRays} of {_rayCapacity} rays in use)");
 	}
 
@@ -1182,7 +1236,7 @@ public partial class RCGIManager : Node
 		_rows = newY;
 		for (int slot = newX * newY - 1; slot >= oldX * oldY; slot--)
 			_freeSlots.Push(slot);
-		RenderingServer.CallOnRenderThread(Callable.From(() =>
+		RenderThread(() =>
 		{
 			if (_rd == null || !_irrTex.IsValid)
 				return;
@@ -1214,7 +1268,7 @@ public partial class RCGIManager : Node
 				if (t.IsValid)
 					_rd.FreeRid(t);
 			GD.Print($"RC: atlas grown to {newX}x{newY} tiles");
-		}));
+		});
 		return true;
 	}
 
@@ -1282,6 +1336,7 @@ public partial class RCGIManager : Node
 	/// them whenever they change (RCGI inspector, HUD, code).
 	public void ApplyTuning()
 	{
+		JoinFrame();
 		UpdateMaterialParams();
 		_appliedTuning = TuningSignature();
 	}
@@ -1572,6 +1627,14 @@ public partial class RCGIManager : Node
 		if (_replaceTask == null && _placementDirty.Count > 0
 			&& Time.GetTicksMsec() - _lastRePlaceMs >= (ulong)(Mathf.Max(_scene.ProbeUpdateInterval, 0f) * 1000f))
 		{
+			// Static geometry changed: placement's view of the level is read from the nodes on the main
+			// thread first (CaptureInputs, before the next frame's work), then the re-place starts.
+			if (!_placementGeometryFresh && _placementDirty.Any(c => c.Geometry))
+			{
+				_wantPlacementGeometry = true;
+				return;
+			}
+			_placementGeometryFresh = false;
 			_lastRePlaceMs = Time.GetTicksMsec();
 			var dirty = new List<(Aabb, bool)>(_placementDirty);
 			_placementDirty.Clear();
@@ -1596,7 +1659,9 @@ public partial class RCGIManager : Node
 	/// computed on a worker from the current geometry; ApplyRePlace takes the result a frame or two later.
 	private void StartRePlace(List<(Aabb Box, bool Geometry)> changed)
 	{
-		_scene.RefreshPlacementGeometry();
+		// The placement geometry (distance field, lookup grids) was rebuilt on the main thread only if static
+		// geometry changed (see DetectGeometryChanges): a scrolled region or a skeleton mesh zone re-places
+		// probes in an unchanged world.
 		_scene.SceneDistance(Vector3.Zero, 0f); // lookup grids built here, not on the worker
 		_scene.EmissiveDistance(Vector3.Zero, 0f);
 		var jobs = new List<RePlaceJob>();
@@ -1772,7 +1837,7 @@ public partial class RCGIManager : Node
 		if (rebuild)
 		{
 			GD.Print("RC: probes must come on past the GI's limits (atlas or ray storage): rebuilding the GI");
-			_scene.RequestRebuild();
+			OnMain(_scene.RequestRebuild);
 		}
 	}
 
@@ -1853,13 +1918,13 @@ public partial class RCGIManager : Node
 	{
 		byte[] bytes = RCGI.ToBytes(_probeData);
 		Rid buffer = _probeDataBuffer;
-		RenderingServer.CallOnRenderThread(Callable.From(() =>
+		RenderThread(() =>
 		{
 			if (_rd != null && buffer.IsValid)
 				_rd.BufferUpdate(buffer, 0, (uint)bytes.Length, bytes);
-		}));
-		_probeDataTexture?.Update(Image.CreateFromData(ProbeDataWidth, _probeData.Length / 4 / ProbeDataWidth, false,
-			Image.Format.Rgbaf, bytes));
+		});
+		Image image = Image.CreateFromData(ProbeDataWidth, _probeData.Length / 4 / ProbeDataWidth, false, Image.Format.Rgbaf, bytes);
+		OnMain(() => _probeDataTexture?.Update(image));
 	}
 
 	private readonly List<Aabb> _emitterChanges = [];
@@ -1899,36 +1964,6 @@ public partial class RCGIManager : Node
 	{
 		float margin = Mathf.Max(_scene.SkeletonMeshProbeMargin, 0f);
 		bool changed = false;
-		// Read from the nodes, not from the traced geometry: with SkeletonMeshesAffectGi off skeleton meshes aren't
-		// traced, but they still need probes around them. A skinned mesh's AABB is its rest pose, which
-		// the margin covers.
-		_skeletonMeshNow.Clear();
-		_skeletonMeshNodes.Clear();
-		if (margin > 0f)
-		{
-			IReadOnlyList<RCGI.MeshSource> meshes = _scene.Meshes;
-			// Which mesh slots are skeleton meshes: rescanned when the list changes and once a second (respawns
-			// reuse slots), not every frame - a level can have thousands of static meshes.
-			if (meshes.Count != _skeletonMeshScanCount || _frame % 60 == 0)
-			{
-				_skeletonMeshScanCount = meshes.Count;
-				_skeletonMeshSlots.Clear();
-				for (int i = 0; i < meshes.Count; i++)
-					if (meshes[i].Skeleton != null)
-						_skeletonMeshSlots.Add(i);
-			}
-			foreach (int i in _skeletonMeshSlots)
-			{
-				if (i >= meshes.Count)
-					continue;
-				RCGI.MeshSource ms = meshes[i];
-				if (ms.Skeleton == null || !ms.Alive || !IsInstanceValid(ms.Node) || !IsInstanceValid(ms.Skeleton)
-					|| !_skeletonMeshNodes.Add(ms.Node) || !ms.Node.IsVisibleInTree())
-					continue;
-				Aabb b = ms.Node.GlobalTransform * ms.Node.GetAabb();
-				_skeletonMeshNow[ms.Skeleton] = _skeletonMeshNow.TryGetValue(ms.Skeleton, out Aabb cb) ? cb.Merge(b) : b;
-			}
-		}
 		if (margin > 0f)
 			foreach (var (key, now) in _skeletonMeshNow)
 			{
@@ -1945,7 +1980,7 @@ public partial class RCGIManager : Node
 			}
 		_goneSkeletonMeshes.Clear();
 		foreach (var (key, zone) in _skeletonMeshZones)
-			if (margin <= 0f || !IsInstanceValid(key) || !key.IsInsideTree())
+			if (margin <= 0f || _skeletonMeshGone.Contains(key))
 			{
 				_goneSkeletonMeshes.Add(key);
 				AddPlacementDirty(zone, geometry: false);
@@ -2091,8 +2126,8 @@ public partial class RCGIManager : Node
 	/// reaches it.
 	private void MarkShadowsChanged(Aabb changed, float maxReach, bool moving = false)
 	{
-		if (_scene.SunOn) // shadows fall away from the sun
-			MarkSwept(changed, -_scene.SunDirection, Mathf.Min(_levelExtent, maxReach), ModeRelight, maxReach, moving);
+		if (_inSunOn) // shadows fall away from the sun
+			MarkSwept(changed, -_inSunDir, Mathf.Min(_levelExtent, maxReach), ModeRelight, maxReach, moving);
 		if (_prevLightSig == null)
 			return;
 		for (int o = 0; o + RCGI.LightFloats <= _prevLightSig.Length; o += RCGI.LightFloats)
@@ -2205,7 +2240,7 @@ public partial class RCGIManager : Node
 	/// Lamps and the sun: a change relights the bricks that can see the affected area.
 	private void DetectLightChanges()
 	{
-		float[] sun = _scene.SunSignature();
+		float[] sun = _inSunSig;
 		if (_prevSunSig != null && !SameFloats(sun, _prevSunSig))
 			MarkAllChanged(ModeRelight); // hits are unchanged, only direct light
 		_prevSunSig = sun;
@@ -2233,7 +2268,7 @@ public partial class RCGIManager : Node
 					continue;
 				// Dynamic lights (flashlights...) that only moved: nearby bricks only, smoothed. Switching
 				// one on / off or changing its colour stays an instant, full-reach update.
-				bool dynamic = !switched && IsDynamicLight(lights[i]);
+				bool dynamic = !switched && i < _inLightDynamic.Length && _inLightDynamic[i];
 				float maxReach = dynamic ? Mathf.Max(DynamicLightReach, 0.5f) : float.PositiveInfinity;
 				bool moving = dynamic;
 				foreach (float[] f in new[] { _prevLightSig, sig })
@@ -2261,17 +2296,12 @@ public partial class RCGIManager : Node
 			if (size.X * size.Y * size.Z <= HashQueryMaxVolume)
 			{
 				int stamp = ++_stamp;
-				ForHashCells(area, cell =>
+				_brickHash.Query(area, b =>
 				{
-					if (!_brickHash.TryGetValue(cell, out List<Brick> list))
+					if (b.Stamp == stamp)
 						return;
-					foreach (Brick b in list)
-					{
-						if (b.Stamp == stamp)
-							continue;
-						b.Stamp = stamp;
-						MarkIfReached(b, region, mode, maxReach, moving);
-					}
+					b.Stamp = stamp;
+					MarkIfReached(b, region, mode, maxReach, moving);
 				});
 				return;
 			}
@@ -2442,13 +2472,10 @@ public partial class RCGIManager : Node
 		Aabb area = source.Bounds.Grow(_entries[source.Entry].Spacing);
 		var list = new List<Brick>();
 		var seen = new HashSet<Brick>(); // not Brick.Stamp: this runs on several threads at load
-		ForHashCells(area.Grow(reach), cell =>
+		_brickHash.Query(area.Grow(reach), b =>
 		{
-			if (!_brickHash.TryGetValue(cell, out List<Brick> cellBricks))
-				return;
-			foreach (Brick b in cellBricks)
-				if (seen.Add(b) && AabbDistance(b.Bounds, area) <= Mathf.Min(_entries[b.Entry].TEnd, reach))
-					list.Add(b);
+			if (seen.Add(b) && AabbDistance(b.Bounds, area) <= Mathf.Min(_entries[b.Entry].TEnd, reach))
+				list.Add(b);
 		});
 		return list.ToArray();
 	}
@@ -2517,7 +2544,7 @@ public partial class RCGIManager : Node
 	private byte[] BuildWorkList(out int length, out int[] traceOffsets, out int[] traceCounts, out int[] mergeOffsets, out int[] mergeCounts,
 		out int[][] blurOffsets, out int[][] blurCounts)
 	{
-		Vector3 cam = ViewCamera()?.GlobalPosition ?? Vector3.Zero;
+		Vector3 cam = _inCam ?? Vector3.Zero;
 		bool sleep = SleepWhenSettled;
 		List<(float Score, Brick B)> candidates = _candidates;
 		candidates.Clear();
@@ -3499,116 +3526,6 @@ public partial class RCGIManager : Node
 
 	// ---------------------------------------------------------------- per frame
 
-	public override void _Process(double delta)
-	{
-		if (_setupTask != null && _setupTask.IsCompleted)
-		{
-			System.Threading.Tasks.Task task = _setupTask;
-			_setupTask = null;
-			if (task.Exception != null)
-			{
-				GD.PushError($"RC: probe layout failed: {task.Exception.InnerException}");
-				_layoutOk = false;
-			}
-			else
-				FinishStart();
-		}
-		if (_frozen || !_enabled || !_gpuReady || !_scene.GiEnabled)
-			return;
-		// Submit GI work at most once per drawn frame. When nothing is drawn (window minimised or hidden),
-		// _Process keeps running but the GPU frame doesn't advance, so the work would pile up on one frame
-		// (and overflow its timestamp queries).
-		ulong drawn = (ulong)Engine.GetFramesDrawn();
-		if (drawn == _lastFramesDrawn)
-			return;
-		_lastFramesDrawn = drawn;
-		_gpuFrames++;
-
-		long cpuStart = System.Diagnostics.Stopwatch.GetTimestamp();
-		if (TuningSignature() != _appliedTuning)
-			ApplyTuning();
-		if (_seenTerrainCount >= 0 && _scene.TerrainCount != _seenTerrainCount)
-		{
-			// A terrain came or went (rare: terrains are static ground): everything may see it.
-			MarkAllChanged(ModeFull);
-			for (int gp = 0; gp < ProbeCount0; gp++)
-				if (_probeData[gp * 4 + 3] > 0.5f)
-					EnqueueVisibility(gp);
-		}
-		_seenTerrainCount = _scene.TerrainCount;
-		if (_scene.HitIdEpoch != _seenHitIdEpoch)
-		{
-			// The scene handed out mesh hit ids again: every cached hit may name another triangle.
-			_seenHitIdEpoch = _scene.HitIdEpoch;
-			MarkAllChanged(ModeFull);
-		}
-		ScrollRegions();
-		DetectGeometryChanges();
-		DetectLightChanges();
-		DetectSettingChanges();
-		ReadBrickChanges();
-		UpdatePendingProbes(); // before the visibility batch: a map traced this frame is in use next frame
-		int[] visBatch = TakeVisibilityBatch();
-		int[] maskList = TakeMaskBatch(out int[] maskOffsets, out int[] maskCounts);
-		long tDetect = System.Diagnostics.Stopwatch.GetTimestamp();
-		_frame++;
-		byte[] workList = BuildWorkList(out int workLength, out int[] traceOffsets, out int[] traceCounts, out int[] mergeOffsets, out int[] mergeCounts,
-			out int[][] blurOffsets, out int[][] blurCounts);
-		long tSchedule = System.Diagnostics.Stopwatch.GetTimestamp();
-		// Lights: repacked by the scene only when one changed.
-		byte[] lightData = _scene.PackLights(out int lightCount);
-		if (ReferenceEquals(lightData, _sentLights))
-			lightData = [];
-		else
-			_sentLights = lightData;
-		// Boxes, mesh instances + top-level BVH only when they changed since our last upload.
-		byte[] boxData = [], instanceData = [], hitPageData = [], emitterData = [], tbvhData = [], tbvhPrimData = [];
-		byte[] bvhData = [], bvhPrimData = [];
-		if (_scene.GeometryVersion != _uploadedGeometryVersion)
-		{
-			_uploadedGeometryVersion = _scene.GeometryVersion;
-			boxData = _scene.BoxData;
-			instanceData = _scene.InstanceData;
-			hitPageData = _scene.HitPageData;
-			emitterData = _scene.EmitterData;
-			tbvhData = _scene.TransparentBvhNodes;
-			tbvhPrimData = _scene.TransparentBvhPrims;
-			bvhData = _scene.BvhNodes;
-			bvhPrimData = _scene.BvhPrims;
-		}
-		byte[] terrainData = [], terrainHeightData = [];
-		if (_scene.TerrainVersion != _uploadedTerrainVersion)
-		{
-			_uploadedTerrainVersion = _scene.TerrainVersion;
-			terrainData = _scene.TerrainInfo;
-		}
-		if (_scene.TerrainHeightsVersion != _uploadedTerrainHeightsVersion)
-		{
-			_uploadedTerrainHeightsVersion = _scene.TerrainHeightsVersion;
-			terrainHeightData = _scene.TerrainHeights;
-		}
-		byte[] blasData = [], triData = [];
-		if (_scene.BlasVersion != _uploadedBlasVersion)
-		{
-			_uploadedBlasVersion = _scene.BlasVersion;
-			blasData = _scene.BlasNodeData;
-			triData = _scene.TriangleData;
-		}
-		byte[] paramsData = PackParams(lightCount);
-		float cpuMs = (float)((System.Diagnostics.Stopwatch.GetTimestamp() - cpuStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
-		double toMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-		long tEnd = System.Diagnostics.Stopwatch.GetTimestamp();
-		CpuDetectMs = Mathf.Lerp(CpuDetectMs, (float)((tDetect - cpuStart) * toMs), TimingSmoothing);
-		CpuScheduleMs = Mathf.Lerp(CpuScheduleMs, (float)((tSchedule - tDetect) * toMs), TimingSmoothing);
-		CpuPackMs = Mathf.Lerp(CpuPackMs, (float)((tEnd - tSchedule) * toMs), TimingSmoothing);
-		CpuMs = Mathf.Lerp(CpuMs, cpuMs, TimingSmoothing);
-		ulong frame = _frame;
-		bool blurOn = _scene.Blur > 0f;
-		UpdateBrickDebug();
-		RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(frame, paramsData, boxData, instanceData, bvhData, bvhPrimData, blasData, triData, hitPageData, terrainData, terrainHeightData, emitterData, tbvhData, tbvhPrimData, lightData, visBatch,
-			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts, blurOffsets, blurCounts, blurOn)));
-	}
-
 	// ---------------------------------------------------------------- debug view (RCGI.ShowBricks)
 
 	private MultiMeshInstance3D _brickDebug;
@@ -3710,8 +3627,8 @@ public partial class RCGIManager : Node
 		f[1] = lightCount;
 		f[2] = _entries.Length;
 		f[3] = _tilesPerRow;
-		RCGI.PutVec4(f, 4, _scene.SunDirection, _scene.SunOn ? 1 : 0);
-		RCGI.PutColor(f, 8, _scene.SunColor, 1);
+		RCGI.PutVec4(f, 4, _inSunDir, _inSunOn ? 1 : 0);
+		RCGI.PutColor(f, 8, _inSunColor, 1);
 		_scene.GetSky(out Color top, out Color horizon, out Color ground);
 		RCGI.PutColor(f, 12, top, 1);
 		RCGI.PutColor(f, 16, horizon, 1);
@@ -3754,6 +3671,7 @@ public partial class RCGIManager : Node
 	/// be left behind). _ExitTree then has nothing left to do.
 	public void ShutdownNow()
 	{
+		JoinFrame();
 		_setupTask?.Wait(); // not across a C# reload
 		_replaceTask?.Wait();
 		_gpuReady = false;
@@ -3783,6 +3701,7 @@ public partial class RCGIManager : Node
 
 	public override void _ExitTree()
 	{
+		JoinFrame();
 		_setupTask?.Wait();
 		_replaceTask?.Wait();
 		_gpuReady = false;

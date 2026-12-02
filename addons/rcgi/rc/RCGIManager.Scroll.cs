@@ -34,15 +34,13 @@ public partial class RCGIManager
 	/// it from stepping back and forth at a brick boundary.
 	private void ScrollRegions()
 	{
-		if (!_hasScrolling || ViewCamera() is not Camera3D cam)
+		if (!_hasScrolling || _inCam is not Vector3 p)
 			return;
-		Vector3 p = cam.GlobalPosition;
 		foreach (RegionInfo r in _regions)
 		{
 			if (!r.Scrolls)
 				continue;
 			bool moved = false;
-			Aabb? movedArea = null;
 			for (int l = 0; l < Cascades; l++)
 			{
 				int ei = r.FirstEntry + l;
@@ -55,8 +53,7 @@ public partial class RCGIManager
 				Vector3I target = ScrollBase(p, e.Spacing, e.Counts);
 				if (target == e.Base)
 					continue;
-				if (ScrollEntry(ei, target) is Aabb a)
-					movedArea = movedArea?.Merge(a) ?? a;
+				ScrollEntry(ei, target);
 				moved = true;
 			}
 			if (!moved)
@@ -64,16 +61,6 @@ public partial class RCGIManager
 			SetScrollBounds(r);
 			RelinkRegion(r);
 			_scrollTablesDirty = true;
-			// Bounce wake lists near where bricks moved to are rebuilt on demand (only there: rebuilding
-			// every brick's list cost tens of ms per scroll). Bricks near where they left still list them,
-			// which only wakes them needlessly now and then.
-			if (movedArea is Aabb area)
-				ForHashCells(area.Grow(Mathf.Max(BounceWakeDistance, 0f) + _entries[r.FirstEntry + Cascades - 1].Spacing), cell =>
-				{
-					if (_brickHash.TryGetValue(cell, out List<Brick> list))
-						foreach (Brick b in list)
-							b.Wakes = null;
-				});
 		}
 		if (_scrollTablesDirty)
 		{
@@ -113,6 +100,11 @@ public partial class RCGIManager
 			if (!_brickAt[ei].TryGetValue(sb, out Brick b))
 				continue;
 			MoveInHash(b, box);
+			// Its bounce wake list is rebuilt where it is now. Other bricks' lists are left as they are
+			// (rebuilding every list near the move cost tens of ms per scroll): one near where it left may
+			// wake it needlessly, one near where it arrived doesn't wake it for bounce changes until that
+			// list is rebuilt - it was just traced in full, and in a static world those are rare.
+			b.Wakes = null;
 			if (e.Level == 0)
 			{
 				// New ground: its probes are placed again (queued below) and come on from there.
@@ -131,13 +123,25 @@ public partial class RCGIManager
 				b.Cost = 0;
 			}
 			else
+			{
 				MarkBrick(b, ModeFull);
+				if (!e.IsTop)
+					foreach (int i in b.Probes)
+						EnqueueMask(ei, i); // its own merge masks, at the new place
+			}
 		}
 		if (area is not Aabb changed)
 			return null;
 		if (e.Level == 0)
-			AddPlacementDirty(changed, geometry: false); // placed (and lit) like probes coming on
-		EnqueueMaskRegion(changed);
+			AddPlacementDirty(changed, geometry: false); // placed (and lit) like probes coming on (masks too)
+		else
+		{
+			// The level below merges from these probes: masks of its probes that can reach them. (Not
+			// EnqueueMaskRegion: no geometry changed, so nothing else needs them - and its margin, the
+			// coarse levels' ray reach, re-queued most of the region every scroll.)
+			int li = ei - 1;
+			GridRange(_entries[li], changed.Grow(e.Spacing * 1.75f), i => EnqueueMask(li, i));
+		}
 		if (probesOff)
 		{
 			_workListCapacity = 0;
@@ -150,18 +154,9 @@ public partial class RCGIManager
 
 	private void MoveInHash(Brick b, Aabb box)
 	{
-		ForHashCells(b.Bounds, cell =>
-		{
-			if (_brickHash.TryGetValue(cell, out List<Brick> list))
-				list.Remove(b);
-		});
+		_brickHash.Remove(b);
 		b.Bounds = box;
-		ForHashCells(box, cell =>
-		{
-			if (!_brickHash.TryGetValue(cell, out List<Brick> list))
-				_brickHash[cell] = list = [];
-			list.Add(b);
-		});
+		_brickHash.Add(b);
 	}
 
 	/// After a scroll: which lower bricks merge from each coarser brick (LinkBricks' rule) - the levels
@@ -197,17 +192,18 @@ public partial class RCGIManager
 	private void UploadScrollTables()
 	{
 		byte[] cascades = RCGI.ToBytes(PackEntries()), regions = RCGI.ToBytes(PackRegionBuffer());
-		RenderingServer.CallOnRenderThread(Callable.From(() =>
+		RenderThread(() =>
 		{
 			if (_rd == null || !_cascadeBuffer.IsValid)
 				return;
 			_rd.BufferUpdate(_cascadeBuffer, 0, (uint)cascades.Length, cascades);
 			_rd.BufferUpdate(_regionBuffer, 0, (uint)regions.Length, regions);
-		}));
+		});
 		float[] texels = PackRegionTexture();
 		Array.Clear(_regionTable);
 		Array.Copy(texels, _regionTable, Math.Min(texels.Length, _regionTable.Length));
+		float[] table = (float[])_regionTable.Clone();
 		if (Active)
-			_scene.SetMaterialParam(RCGISN.rc_region_table, _regionTable);
+			OnMain(() => _scene.SetMaterialParam(RCGISN.rc_region_table, table));
 	}
 }

@@ -1,0 +1,300 @@
+using Godot;
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading.Tasks;
+
+/// The per-frame update runs on a worker thread. The main thread only reads the scene (CaptureInputs:
+/// node transforms, lights, the camera - the engine's scene tree is not thread-safe) and hands the
+/// finished work to the GPU. Frame N's work runs while the engine draws frame N and runs frame N+1's
+/// physics and scripts; frame N+1 joins it and submits its dispatch before drawing - the GI is one
+/// frame later than when it ran on the main thread, the main thread is free of it.
+///
+/// While the worker runs, nothing else may touch the manager's state or the scene data it reads:
+/// RCGI joins it (JoinFrame) before changing either, and its snapshot stays locked
+/// (RCGI.CaptureFrame) until then. Godot calls the worker needs (render thread, materials, textures)
+/// go through OnMain / RenderThread and run, in order, when it is joined.
+public partial class RCGIManager
+{
+	private Task _frameTask;
+	private Action _readyDispatch; // the joined frame's GPU work, submitted once the last one was drawn
+	private ulong _submittedDrawn = ulong.MaxValue;
+	private readonly List<Action> _mainActions = [];
+	[ThreadStatic] private static bool t_onWorker;
+
+	// This frame's inputs from the scene tree (CaptureInputs, main thread).
+	private Vector3? _inCam;
+	private bool _inSunOn;
+	private Vector3 _inSunDir = Vector3.Up;
+	private Color _inSunColor;
+	private float[] _inSunSig = new float[7];
+	private bool[] _inLightDynamic = [];
+	private byte[] _inLightData = [];
+	private int _inLightCount;
+	private readonly HashSet<Node> _skeletonMeshGone = [];
+	private bool _wantPlacementGeometry, _placementGeometryFresh;
+
+	/// Runs `action` on the main thread: now, or when the worker's frame is joined (in call order).
+	private void OnMain(Action action)
+	{
+		if (!t_onWorker)
+		{
+			action();
+			return;
+		}
+		lock (_mainActions)
+			_mainActions.Add(action);
+	}
+
+	/// RenderingServer.CallOnRenderThread, from the main thread (see OnMain).
+	private void RenderThread(Action action) => OnMain(() => RenderingServer.CallOnRenderThread(Callable.From(action)));
+
+	/// Waits for the worker's frame (if one runs) and runs what it left for the main thread. Called before
+	/// anything else touches the manager or the scene data it reads.
+	public void JoinFrame()
+	{
+		if (_frameTask == null)
+			return;
+		long t0 = Stopwatch.GetTimestamp();
+		Task task = _frameTask;
+		_frameTask = null;
+		try
+		{
+			task.Wait();
+		}
+		catch (AggregateException ex)
+		{
+			GD.PushError($"RC: frame update failed: {ex.InnerException}");
+			_readyDispatch = null;
+		}
+		Action[] actions;
+		lock (_mainActions)
+		{
+			actions = [.. _mainActions];
+			_mainActions.Clear();
+		}
+		foreach (Action a in actions)
+			a();
+		_mainWaitTicks += Stopwatch.GetTimestamp() - t0;
+	}
+
+	private long _mainWaitTicks;
+
+	public override void _Process(double delta)
+	{
+		long t0 = Stopwatch.GetTimestamp();
+		_mainWaitTicks = 0;
+		JoinFrame();
+		if (_setupTask != null && _setupTask.IsCompleted)
+		{
+			Task task = _setupTask;
+			_setupTask = null;
+			if (task.Exception != null)
+			{
+				GD.PushError($"RC: probe layout failed: {task.Exception.InnerException}");
+				_layoutOk = false;
+			}
+			else
+				FinishStart();
+		}
+		if (_frozen || !_enabled || !_gpuReady || !_scene.GiEnabled)
+		{
+			// Turned off: the work already scheduled still goes (it took queued visibility maps / masks).
+			_readyDispatch?.Invoke();
+			_readyDispatch = null;
+			return;
+		}
+		// Submit GI work at most once per drawn frame. When nothing is drawn (window minimised or hidden),
+		// _Process keeps running but the GPU frame doesn't advance, so the work would pile up on one frame
+		// (and overflow its timestamp queries).
+		ulong drawn = (ulong)Engine.GetFramesDrawn();
+		if (_readyDispatch != null)
+		{
+			if (drawn == _submittedDrawn)
+				return;
+			_submittedDrawn = drawn;
+			_readyDispatch();
+			_readyDispatch = null;
+			UpdateBrickDebug();
+		}
+		if (drawn == _lastFramesDrawn)
+			return;
+		_lastFramesDrawn = drawn;
+		_gpuFrames++;
+
+		if (TuningSignature() != _appliedTuning)
+			ApplyTuning();
+		CaptureInputs();
+		long ticks = Stopwatch.GetTimestamp() - t0 + _mainWaitTicks;
+		CpuMainMs = Mathf.Lerp(CpuMainMs, (float)(ticks * 1000.0 / Stopwatch.Frequency), TimingSmoothing);
+		_frameTask = Task.Run(() =>
+		{
+			t_onWorker = true;
+			try
+			{
+				FrameWork();
+			}
+			finally
+			{
+				t_onWorker = false;
+			}
+		});
+	}
+
+	/// Main thread: everything the frame's work reads from the scene tree.
+	private void CaptureInputs()
+	{
+		_scene.CaptureFrame(); // boxes, meshes, lights, sky: read now, locked until joined
+		_inCam = ViewCamera()?.GlobalPosition;
+		_inSunOn = _scene.SunOn;
+		_inSunDir = _scene.SunDirection;
+		_inSunColor = _scene.SunColor;
+		_inSunSig = _scene.SunSignature();
+		_inLightData = _scene.PackLights(out _inLightCount);
+		// Lights whose signature changed: whether they are flagged dynamic (DetectLightChanges).
+		float[] sig = _scene.LightSignature;
+		IReadOnlyList<Light3D> lights = _scene.LocalLights;
+		if (_inLightDynamic.Length != lights.Count)
+			_inLightDynamic = new bool[lights.Count];
+		bool comparable = _prevLightSig != null && _prevLightSig.Length == sig.Length;
+		for (int i = 0; i < lights.Count; i++)
+		{
+			int o = i * RCGI.LightFloats;
+			_inLightDynamic[i] = comparable && !sig.AsSpan(o, RCGI.LightFloats).SequenceEqual(_prevLightSig.AsSpan(o, RCGI.LightFloats))
+				&& IsDynamicLight(lights[i]);
+		}
+		CaptureSkeletonMeshes();
+		if (_wantPlacementGeometry)
+		{
+			_wantPlacementGeometry = false;
+			_scene.RefreshPlacementGeometry();
+			_placementGeometryFresh = true;
+		}
+	}
+
+	/// Skeleton meshes' bounds this frame (per skeleton), and which zones' skeletons are gone, for
+	/// UpdateSkeletonMeshZones. Read from the nodes, not from the traced geometry: with
+	/// SkeletonMeshesAffectGi off skeleton meshes aren't traced, but they still need probes around them.
+	/// A skinned mesh's AABB is its rest pose, which the margin covers.
+	private void CaptureSkeletonMeshes()
+	{
+		_skeletonMeshNow.Clear();
+		_skeletonMeshNodes.Clear();
+		_skeletonMeshGone.Clear();
+		float margin = Mathf.Max(_scene.SkeletonMeshProbeMargin, 0f);
+		if (margin > 0f)
+		{
+			IReadOnlyList<RCGI.MeshSource> meshes = _scene.Meshes;
+			// Which mesh slots are skeleton meshes: rescanned when the list changes and once a second (respawns
+			// reuse slots), not every frame - a level can have thousands of static meshes.
+			if (meshes.Count != _skeletonMeshScanCount || _frame % 60 == 0)
+			{
+				_skeletonMeshScanCount = meshes.Count;
+				_skeletonMeshSlots.Clear();
+				for (int i = 0; i < meshes.Count; i++)
+					if (meshes[i].Skeleton != null)
+						_skeletonMeshSlots.Add(i);
+			}
+			foreach (int i in _skeletonMeshSlots)
+			{
+				if (i >= meshes.Count)
+					continue;
+				RCGI.MeshSource ms = meshes[i];
+				if (ms.Skeleton == null || !ms.Alive || !IsInstanceValid(ms.Node) || !IsInstanceValid(ms.Skeleton)
+					|| !_skeletonMeshNodes.Add(ms.Node) || !ms.Node.IsVisibleInTree())
+					continue;
+				Aabb b = ms.Node.GlobalTransform * ms.Node.GetAabb();
+				_skeletonMeshNow[ms.Skeleton] = _skeletonMeshNow.TryGetValue(ms.Skeleton, out Aabb cb) ? cb.Merge(b) : b;
+			}
+		}
+		foreach (Node key in _skeletonMeshZones.Keys)
+			if (!IsInstanceValid(key) || !key.IsInsideTree())
+				_skeletonMeshGone.Add(key);
+	}
+
+	/// Worker thread: change detection, scheduling, packing. Leaves the GPU work in _readyDispatch.
+	private void FrameWork()
+	{
+		long cpuStart = Stopwatch.GetTimestamp();
+		if (_seenTerrainCount >= 0 && _scene.TerrainCount != _seenTerrainCount)
+		{
+			// A terrain came or went (rare: terrains are static ground): everything may see it.
+			MarkAllChanged(ModeFull);
+			for (int gp = 0; gp < ProbeCount0; gp++)
+				if (_probeData[gp * 4 + 3] > 0.5f)
+					EnqueueVisibility(gp);
+		}
+		_seenTerrainCount = _scene.TerrainCount;
+		if (_scene.HitIdEpoch != _seenHitIdEpoch)
+		{
+			// The scene handed out mesh hit ids again: every cached hit may name another triangle.
+			_seenHitIdEpoch = _scene.HitIdEpoch;
+			MarkAllChanged(ModeFull);
+		}
+		ScrollRegions();
+		DetectGeometryChanges();
+		DetectLightChanges();
+		DetectSettingChanges();
+		ReadBrickChanges();
+		UpdatePendingProbes(); // before the visibility batch: a map traced this frame is in use next frame
+		int[] visBatch = TakeVisibilityBatch();
+		int[] maskList = TakeMaskBatch(out int[] maskOffsets, out int[] maskCounts);
+		long tDetect = Stopwatch.GetTimestamp();
+		_frame++;
+		byte[] workList = BuildWorkList(out int workLength, out int[] traceOffsets, out int[] traceCounts, out int[] mergeOffsets, out int[] mergeCounts,
+			out int[][] blurOffsets, out int[][] blurCounts);
+		long tSchedule = Stopwatch.GetTimestamp();
+		// Lights: repacked by the scene only when one changed (CaptureInputs).
+		byte[] lightData = _inLightData;
+		int lightCount = _inLightCount;
+		if (ReferenceEquals(lightData, _sentLights))
+			lightData = [];
+		else
+			_sentLights = lightData;
+		// Boxes, mesh instances + top-level BVH only when they changed since our last upload.
+		byte[] boxData = [], instanceData = [], hitPageData = [], emitterData = [], tbvhData = [], tbvhPrimData = [];
+		byte[] bvhData = [], bvhPrimData = [];
+		if (_scene.GeometryVersion != _uploadedGeometryVersion)
+		{
+			_uploadedGeometryVersion = _scene.GeometryVersion;
+			boxData = _scene.BoxData;
+			instanceData = _scene.InstanceData;
+			hitPageData = _scene.HitPageData;
+			emitterData = _scene.EmitterData;
+			tbvhData = _scene.TransparentBvhNodes;
+			tbvhPrimData = _scene.TransparentBvhPrims;
+			bvhData = _scene.BvhNodes;
+			bvhPrimData = _scene.BvhPrims;
+		}
+		byte[] terrainData = [], terrainHeightData = [];
+		if (_scene.TerrainVersion != _uploadedTerrainVersion)
+		{
+			_uploadedTerrainVersion = _scene.TerrainVersion;
+			terrainData = _scene.TerrainInfo;
+		}
+		if (_scene.TerrainHeightsVersion != _uploadedTerrainHeightsVersion)
+		{
+			_uploadedTerrainHeightsVersion = _scene.TerrainHeightsVersion;
+			terrainHeightData = _scene.TerrainHeights;
+		}
+		byte[] blasData = [], triData = [];
+		if (_scene.BlasVersion != _uploadedBlasVersion)
+		{
+			_uploadedBlasVersion = _scene.BlasVersion;
+			blasData = _scene.BlasNodeData;
+			triData = _scene.TriangleData;
+		}
+		byte[] paramsData = PackParams(lightCount);
+		double toMs = 1000.0 / Stopwatch.Frequency;
+		long tEnd = Stopwatch.GetTimestamp();
+		CpuDetectMs = Mathf.Lerp(CpuDetectMs, (float)((tDetect - cpuStart) * toMs), TimingSmoothing);
+		CpuScheduleMs = Mathf.Lerp(CpuScheduleMs, (float)((tSchedule - tDetect) * toMs), TimingSmoothing);
+		CpuPackMs = Mathf.Lerp(CpuPackMs, (float)((tEnd - tSchedule) * toMs), TimingSmoothing);
+		CpuMs = Mathf.Lerp(CpuMs, (float)((tEnd - cpuStart) * toMs), TimingSmoothing);
+		ulong frame = _frame;
+		bool blurOn = _scene.Blur > 0f;
+		_readyDispatch = () => RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(frame, paramsData, boxData, instanceData, bvhData,
+			bvhPrimData, blasData, triData, hitPageData, terrainData, terrainHeightData, emitterData, tbvhData, tbvhPrimData, lightData, visBatch,
+			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts, blurOffsets, blurCounts, blurOn)));
+	}
+}

@@ -104,9 +104,11 @@ public partial class RCGI : Node
 	/// - Room Volumes: the RCGIVolume nodes placed in the scene ("Generate GI volumes" makes one per
 	///   room). With none placed, one automatic volume covers the whole level (density from Quality).
 	///   Best for indoor levels.
-	/// - Camera Volume: one volume that moves with the camera, for open areas and big worlds: fine detail
-	///   around the camera at a fixed cost however big the world. Placed RCGIVolumes still add their
-	///   detail where they exist (they win over it).
+	/// - Camera Volumes: nested volumes around the camera, for open areas and big worlds - fine probes
+	///   close by, each next one twice the size and spacing (CameraVolumeLevels): detail near the camera,
+	///   light from far away, at a fixed cost however big the world. They scroll with the camera in place
+	///   (only the strip of new ground is traced). Placed RCGIVolumes still add their detail where they
+	///   exist (they win over them).
 	[Export]
 	public VolumeSetupMode VolumeSetup
 	{
@@ -124,13 +126,14 @@ public partial class RCGI : Node
 	/// by one automatic volume when the game starts.
 	[ExportToolButton("Generate GI volumes")]
 	public Callable GenerateVolumesButton => Callable.From(GenerateVolumes);
-	/// Extent (m) of the camera volume, centred on the camera.
+	/// Extent (m) of the innermost camera volume, centred on the camera.
 	[Export] public Vector3 CameraVolumeSize = new(48, 16, 48);
-	/// Level-0 probe spacing (m) of the camera volume.
+	/// Level-0 probe spacing (m) of the innermost camera volume.
 	[Export(PropertyHint.Range, "0.25,8,0.05,or_greater,suffix:m")] public float CameraVolumeSpacing = 0.75f;
-	/// How far (m) the camera moves before the camera volume re-centres (rebuilt in the background).
-	/// 0 = a quarter of its size.
-	[Export(PropertyHint.Range, "0,64,0.5,or_greater,suffix:m")] public float CameraVolumeStep;
+	/// Nested camera volumes: each next one twice the size and twice the probe spacing of the one inside
+	/// it (so about the same probe count each), lower in priority; their faces blend into each other.
+	/// 3 with the defaults: 0.75 m probes out to 24 m, 1.5 m out to 48 m, 3 m out to 96 m.
+	[Export(PropertyHint.Range, "1,6")] public int CameraVolumeLevels = 3;
 	/// Placed RCGIVolumes only: just those within this distance (m) of the camera are built and kept in
 	/// GPU memory; the others cost nothing. Where a placed volume isn't loaded, whatever lies under it
 	/// lights the area (Camera Volume, Level Volume, or an AlwaysLoaded volume). When the nearby set
@@ -822,7 +825,7 @@ public partial class RCGI : Node
 		string name = property["name"].AsString();
 		bool hide = name switch
 		{
-			nameof(CameraVolumeSize) or nameof(CameraVolumeSpacing) or nameof(CameraVolumeStep) => VolumeSetup != VolumeSetupMode.CameraVolume,
+			nameof(CameraVolumeSize) or nameof(CameraVolumeSpacing) or nameof(CameraVolumeLevels) => VolumeSetup != VolumeSetupMode.CameraVolume,
 			nameof(LevelVolumeSpacing) => !LevelVolume,
 			_ => false,
 		};
@@ -891,16 +894,21 @@ public partial class RCGI : Node
 	private void AddLargeWorldVolumes()
 	{
 		if (VolumeSetup == VolumeSetupMode.CameraVolume)
-			AddChild(new RCGIVolume
+			for (int k = 0; k < Mathf.Clamp(CameraVolumeLevels, 1, 6); k++)
 			{
-				Name = "CameraVolume",
-				Generated = true,
-				Size = CameraVolumeSize,
-				ProbeSpacing = CameraVolumeSpacing,
-				FollowCamera = true,
-				FollowStep = CameraVolumeStep,
-				Priority = -100,
-			});
+				float scale = 1 << k;
+				AddChild(new RCGIVolume
+				{
+					Name = $"CameraVolume{k}",
+					Generated = true,
+					Size = CameraVolumeSize * scale,
+					ProbeSpacing = CameraVolumeSpacing * scale,
+					// Blend into the next one over its own probe spacing x 2 (inside its faces).
+					BlendDistance = CameraVolumeSpacing * scale * 2f,
+					FollowCamera = true,
+					Priority = -100 - k, // finer wins
+				});
+			}
 		if (LevelVolume)
 		{
 			Aabb bounds = StaticBounds().Grow(LevelVolumeSpacing);
@@ -962,6 +970,7 @@ public partial class RCGI : Node
 
 	public void ShiftOrigin(Vector3 offset)
 	{
+		JoinGi();
 		if (offset == Vector3.Zero || Rc == null || !IsInstanceValid(Rc))
 			return;
 		// A background build laid out probes in the old coordinates: drop it (after its worker is done
@@ -1001,7 +1010,7 @@ public partial class RCGI : Node
 
 	/// The volumes to have built now and the box each covers (null = every volume at its own box:
 	/// nothing streams). `built` is the current layout: loaded volumes are kept out to the unload
-	/// distance, a camera-following volume keeps its centre until the camera is FollowStep away.
+	/// distance; a camera-following volume is placed around the camera once and then scrolls itself.
 	private Dictionary<RCGIVolume, Aabb> WantedLayout(Dictionary<RCGIVolume, Aabb> built)
 	{
 		var volumes = new List<RCGIVolume>();
@@ -1045,21 +1054,11 @@ public partial class RCGI : Node
 		return wanted;
 	}
 
-	/// A camera-following volume's box: centred on the camera snapped to FollowSteps; the previous centre
-	/// is kept while the camera is within 3/4 of a step of it (no back and forth at a step boundary).
+	/// A camera-following volume's starting box: centred on the camera (RCGIManager then scrolls it).
 	private static Aabb FollowBox(RCGIVolume v, Camera3D cam, Aabb? prev)
 	{
-		Vector3 size = v.Size, step = v.FollowSteps;
 		Vector3 p = cam?.GlobalPosition ?? v.GlobalPosition;
-		if (prev is Aabb b)
-		{
-			Vector3 c = b.GetCenter(), off = (p - c).Abs();
-			if (b.Size.IsEqualApprox(size) && off.X <= step.X * 0.75f && off.Y <= step.Y * 0.75f && off.Z <= step.Z * 0.75f)
-				return b;
-		}
-		var center = new Vector3(Mathf.Round(p.X / step.X) * step.X, Mathf.Round(p.Y / step.Y) * step.Y,
-			Mathf.Round(p.Z / step.Z) * step.Z);
-		return new Aabb(center - size * 0.5f, size);
+		return new Aabb(p - v.Size * 0.5f, v.Size);
 	}
 
 	private static bool SameLayout(Dictionary<RCGIVolume, Aabb> a, Dictionary<RCGIVolume, Aabb> b)
@@ -1104,6 +1103,7 @@ public partial class RCGI : Node
 
 	private void SwapToPending()
 	{
+		JoinGi();
 		RCGIManager old = Rc;
 		Rc = _pendingRc;
 		_pendingRc = null;
@@ -1695,7 +1695,7 @@ public partial class RCGI : Node
 			.Append(VisibilityResolution).Append(Clearance).Append(MaxRelocation).Append(ProbesInGeometry).Append(FarFromSurface)
 			.Append(KeepAboveFloor).Append(EmissiveClearance).Append(AutoProbeBudget).Append(TriangleCapacity)
 			.Append(MinBonePieceSize).Append(MergeLeafBones).Append(LevelPath).Append(SunPath).Append(WorldEnvironmentPath)
-			.Append(VolumeSetup).Append(CameraVolumeSize).Append(CameraVolumeSpacing).Append(CameraVolumeStep)
+			.Append(VolumeSetup).Append(CameraVolumeSize).Append(CameraVolumeSpacing).Append(CameraVolumeLevels)
 			.Append(LevelVolume).Append(LevelVolumeSpacing).Append(string.Join(",", TerrainMeshes));
 		foreach (Node n in root.FindChildren("*", "", true, false))
 			if (n is RCGIVolume v && v.IsVisibleInTree())
@@ -1713,6 +1713,7 @@ public partial class RCGI : Node
 	{
 		if (node is MeshInstance3D mi)
 		{
+			JoinGi();
 			_pendingAdd.Remove(mi);
 			Unregister(mi);
 		}
@@ -1722,6 +1723,7 @@ public partial class RCGI : Node
 	/// drops nodes that were freed without leaving the tree first.
 	public override void _Process(double delta)
 	{
+		JoinGi(); // before anything changes the scene data the GI's worker reads
 		if (Engine.IsEditorHint() && HasMeta(RCGISN.rcgi_preview_copy) && !_assemblyFresh)
 			return; // a preview copy from before a C# reload: its owner removes it (ManagePreview)
 		if (!_isPreview)
@@ -3028,6 +3030,8 @@ public partial class RCGI : Node
 	/// property read is an engine call; change detection and the geometry upload used to repeat them).
 	private void Snapshot()
 	{
+		if (_captured)
+			return;
 		ulong frame = Engine.GetProcessFrames();
 		int boxes = _boxes.Count, prims = boxes + _meshes.Count;
 		if (frame == _snapFrame && _primVisible.Length == prims && _lightSig.Length == _localLights.Count * LightFloats)
@@ -3139,6 +3143,29 @@ public partial class RCGI : Node
 
 	private Color _skyTop, _skyHorizon, _skyGround;
 
+	// The GI managers' update runs on a worker (RCGIManager.Frame.cs) that reads this snapshot.
+	private volatile bool _captured;
+
+	/// Reads this frame's snapshot (boxes, meshes, lights, sky, packed geometry) from the scene tree and
+	/// keeps it as it is until JoinGi: the GI worker reads it while the engine goes on. Main thread.
+	public void CaptureFrame()
+	{
+		if (_captured)
+			return; // a second manager (streaming) this frame: same snapshot
+		RefreshGeometry();
+		RefreshMeshTransforms();
+		_captured = true;
+	}
+
+	/// Waits for the GI managers' workers; the snapshot may change again. Before anything changes the
+	/// scene's tracked nodes, lists or packed data.
+	private void JoinGi()
+	{
+		Rc?.JoinFrame();
+		_pendingRc?.JoinFrame();
+		_captured = false;
+	}
+
 	private void TracedColors(bool visible, Color baseAlbedo, Color baseEmission, float energy, out Color albedo, out Color emission)
 	{
 		albedo = visible ? baseAlbedo : new Color(0, 0, 0);
@@ -3162,6 +3189,8 @@ public partial class RCGI : Node
 	/// poses read once here instead of by every user).
 	private void RefreshMeshTransforms()
 	{
+		if (_captured)
+			return;
 		ulong frame = Engine.GetProcessFrames();
 		if (frame == _meshXfFrame)
 			return;
@@ -3221,6 +3250,8 @@ public partial class RCGI : Node
 	/// out of the top-level BVH.
 	private void RefreshGeometry()
 	{
+		if (_captured)
+			return;
 		ulong frame = Engine.GetProcessFrames();
 		if (frame == _geometryRefreshFrame)
 			return;
