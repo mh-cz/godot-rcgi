@@ -54,6 +54,10 @@ public static class RCGISN
 	public static StringName rcgi_contact_on = "rcgi_contact_on";
 	public static StringName rcgi_contact_mask = "rcgi_contact_mask";
 	public static StringName rcgi_contact_lights = "rcgi_contact_lights";
+	public static StringName rcgi_screen_gi_on = "rcgi_screen_gi_on";
+	public static StringName rcgi_screen_gi = "rcgi_screen_gi";
+	public static StringName rcgi_screen_gi_n = "rcgi_screen_gi_n";
+	public static StringName rcgi_screen_gi_scale = "rcgi_screen_gi_scale";
 
 	// ---------------------------------------------------------------- level material (rc_sample)
 

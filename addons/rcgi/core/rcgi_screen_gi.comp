@@ -1,0 +1,223 @@
+// GI at reduced resolution (RCGIScreenGi, RCGI.GiResolution): after Godot's depth prepass, one GI lookup
+// per low-res pixel - the full-res pixel at the centre of its block, its world position from the depth
+// buffer and its normal from the normal buffer. The level materials upsample the result (only from
+// samples on their own surface, else they do the lookup themselves: rcgi_surface).
+// Output: gi.rgb = irradiance (before rc_energy; r < 0: no region covers the point), gi.a = view depth
+// (0 = sky); nrm.xyz = view-space normal * 0.5 + 0.5.
+// The lookup is rc_sample() from rc/rc_sample.gdshaderinc, in GLSL - keep the two in sync.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1) uniform sampler2D normal_tex; // Godot's normal_roughness buffer
+layout(set = 0, binding = 2, rgba16f) uniform restrict writeonly image2D out_gi;
+layout(set = 0, binding = 3, rgba8) uniform restrict writeonly image2D out_n;
+layout(set = 0, binding = 4) uniform sampler2D rc_probe_data;
+layout(set = 0, binding = 5) uniform sampler2D rc_irradiance; // linear
+layout(set = 0, binding = 6) uniform sampler2D rc_visibility;
+
+layout(set = 0, binding = 7, std140) uniform Params {
+	mat4 proj; // as in rcgi_contact.comp: view z < 0 in front, ndc z = depth buffer value
+	mat4 view_to_world;
+	vec4 rc_region_table[64];
+	ivec4 info; // x region count, y vis res, z irradiance tile, w scale (full-res pixels per low-res pixel)
+	vec4 misc; // x vis range, y normal bias, z view bias, w use visibility
+	vec4 misc2; // x smooth visibility, y/z full-res size
+}
+p;
+
+const int RC_PROBE_DATA_WIDTH = 1024;
+const float RC_PROBE_PENDING = 4194304.0;
+
+float view_z(float d) {
+	return p.proj[3][3] == 0.0 ? -p.proj[3][2] / (d + p.proj[2][2]) : (d - p.proj[3][2]) / p.proj[2][2];
+}
+
+vec3 view_pos(vec2 px, float d) {
+	vec2 ndc = px / p.misc2.yz * 2.0 - 1.0;
+	float z = view_z(d);
+	float w = p.proj[3][3] == 0.0 ? -z : 1.0;
+	float x = (ndc.x * w - p.proj[2][0] * z - p.proj[3][0]) / p.proj[0][0];
+	float y = (ndc.y * w - p.proj[2][1] * z - p.proj[3][1]) / p.proj[1][1];
+	return vec3(x, y, z);
+}
+
+// ---------------------------------------------------------------- rc_sample.gdshaderinc, ported
+
+float rc_probe_fade(float w) {
+	return clamp(1.0 - (floor(w + 0.5) - w) / 0.45, 0.0, 1.0);
+}
+
+vec2 rc_sign_nz(vec2 v) {
+	return vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+}
+
+vec2 rc_oct_encode(vec3 dir) {
+	vec3 n = dir / (abs(dir.x) + abs(dir.y) + abs(dir.z));
+	vec2 q = n.xz;
+	if (n.y < 0.0) {
+		q = (1.0 - abs(q.yx)) * rc_sign_nz(q);
+	}
+	return q;
+}
+
+int rc_morton_compact(int v) {
+	uint x = uint(v) & 0x55555555u;
+	x = (x | (x >> 1u)) & 0x33333333u;
+	x = (x | (x >> 2u)) & 0x0F0F0F0Fu;
+	x = (x | (x >> 4u)) & 0x00FF00FFu;
+	x = (x | (x >> 8u)) & 0x0000FFFFu;
+	return int(x);
+}
+
+ivec2 rc_slot_tile(int slot) {
+	return ivec2(rc_morton_compact(slot), rc_morton_compact(slot >> 1));
+}
+
+vec4 rc_region(int r, int k) {
+	return p.rc_region_table[r * 4 + k];
+}
+
+vec4 rc_probe(int gp) {
+	return texelFetch(rc_probe_data, ivec2(gp % RC_PROBE_DATA_WIDTH, gp / RC_PROBE_DATA_WIDTH), 0);
+}
+
+vec2 rc_irradiance_offset(vec3 S) {
+	float s = float(p.info.z);
+	return clamp((rc_oct_encode(S) * 0.5 + 0.5) * s, vec2(0.5), vec2(s - 0.5)) / vec2(textureSize(rc_irradiance, 0));
+}
+
+vec4 rc_probe_irradiance_at(int slot, vec2 tile_uv, vec2 offset) {
+	return textureLod(rc_irradiance, vec2(rc_slot_tile(slot)) * tile_uv + offset, 0.0);
+}
+
+float rc_probe_visibility_factor(int slot, vec3 dir, float dist, float range, float ramp, vec2 inv_size) {
+	float res = float(p.info.y);
+	vec2 t = clamp((rc_oct_encode(dir) * 0.5 + 0.5) * res, vec2(0.5), vec2(res - 0.5));
+	vec2 tile = vec2(rc_slot_tile(slot)) * res;
+	if (p.misc2.x < 0.5) {
+		float hit = texelFetch(rc_visibility, ivec2(tile + t), 0).x;
+		return hit >= range * 0.999 ? 1.0 : clamp((hit - dist) / ramp + 1.0, 0.0, 1.0);
+	}
+	vec4 hits = textureGather(rc_visibility, (tile + t) * inv_size, 0);
+	vec4 vis = clamp((hits - dist) / ramp + 1.0, 0.0, 1.0);
+	vis = mix(vis, vec4(1.0), step(vec4(range * 0.999), hits));
+	vec2 f = fract(t - 0.5);
+	return mix(mix(vis.w, vis.z, f.x), mix(vis.x, vis.y, f.x), f.y);
+}
+
+vec4 rc_sample_region(int r, vec3 P, vec3 N, vec3 S, vec3 V, out float fade) {
+	vec4 r2 = rc_region(r, 2);
+	vec4 r3 = rc_region(r, 3);
+	vec3 origin = r2.xyz;
+	float spacing = r2.w;
+	ivec3 counts = ivec3(r3.xyz + 0.5);
+	int first = int(r3.w + 0.5);
+	int wrap_packed = int(rc_region(r, 1).w + 0.5);
+	ivec3 wrap = ivec3(wrap_packed & 255, (wrap_packed >> 8) & 255, wrap_packed >> 16) * 4;
+	float range = p.misc.x * spacing;
+
+	vec3 Pb = P + N * (p.misc.y * spacing) + V * (p.misc.z * spacing);
+	vec3 rel = (Pb - origin) / spacing;
+	ivec3 base = clamp(ivec3(floor(rel)), ivec3(0), counts - ivec3(2));
+	vec3 alpha = clamp(rel - vec3(base), vec3(0.0), vec3(1.0));
+
+	vec2 irr_offset = rc_irradiance_offset(S);
+	vec2 tile_uv = vec2(float(p.info.z)) / vec2(textureSize(rc_irradiance, 0));
+	vec2 vis_inv_size = 1.0 / vec2(textureSize(rc_visibility, 0));
+
+	vec3 sum = vec3(0.0);
+	float wsum = 0.0, wfull = 0.0;
+	for (int i = 0; i < 8; i++) {
+		ivec3 off = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+		ivec3 pc = base + off;
+		ivec3 sc = (pc + wrap) % counts;
+		int gp = first + sc.x + counts.x * (sc.y + counts.y * sc.z);
+		vec4 pd = rc_probe(gp);
+		if (pd.w < 0.5 || pd.w >= RC_PROBE_PENDING) {
+			continue;
+		}
+		int slot = int(pd.w + 0.5) - 1;
+		vec3 pp = origin + vec3(pc) * spacing + pd.xyz;
+		vec3 tri = mix(vec3(1.0) - alpha, alpha, vec3(off));
+		vec3 to_probe = normalize(pp - P);
+		float wrapw = (dot(to_probe, N) + 1.0) * 0.5;
+		float w = wrapw * wrapw + 0.2;
+		vec3 d = Pb - pp;
+		float dist = length(d);
+		if (p.misc.w > 0.5) {
+			float vis = rc_probe_visibility_factor(slot, d / max(dist, 1e-4), dist, range, 0.1 * spacing, vis_inv_size);
+			w *= vis * vis;
+		}
+		w = max(w, 1e-6);
+		if (w < 0.2) {
+			w *= w * w / 0.04;
+		}
+		vec4 irr = rc_probe_irradiance_at(slot, tile_uv, irr_offset);
+		w *= tri.x * tri.y * tri.z * irr.a;
+		wfull += w;
+		w *= rc_probe_fade(pd.w);
+		sum += irr.rgb * w;
+		wsum += w;
+	}
+	fade = wfull > 1e-5 ? wsum / wfull : 0.0;
+	return wfull > 1e-5 ? vec4(sum / max(wsum, 1e-8), wfull) : vec4(0.0);
+}
+
+float rc_region_confidence(float w) {
+	return smoothstep(0.01, 0.15, w);
+}
+
+vec4 rc_sample(vec3 P, vec3 N, vec3 S, vec3 V) {
+	vec3 result = vec3(0.0);
+	float remaining = 1.0;
+	for (int r = 0; r < p.info.x; r++) {
+		if (remaining <= 1e-4) {
+			break;
+		}
+		vec4 r0 = rc_region(r, 0);
+		vec3 bmin = r0.xyz;
+		vec3 bmax = rc_region(r, 1).xyz;
+		if (any(lessThan(P, bmin)) || any(greaterThan(P, bmax))) {
+			continue;
+		}
+		float fade;
+		vec4 s = rc_sample_region(r, P, N, S, V, fade);
+		if (s.a <= 1e-5 || fade <= 1e-4) {
+			continue;
+		}
+		vec3 e = min(P - bmin, bmax - P);
+		float edge = smoothstep(0.0, 1.0, min(e.x, min(e.y, e.z)) / max(r0.w, 1e-3));
+		float take = remaining * max(edge * rc_region_confidence(s.a) * fade, 1e-3);
+		result += s.rgb * take;
+		remaining -= take;
+	}
+	float used = 1.0 - remaining;
+	return used > 1e-6 ? vec4(result / used, 1.0) : vec4(0.0);
+}
+
+// ----------------------------------------------------------------
+
+void main() {
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 low = imageSize(out_gi);
+	if (any(greaterThanEqual(q, low))) {
+		return;
+	}
+	int scale = p.info.w;
+	ivec2 full = ivec2(p.misc2.yz);
+	ivec2 px = min(q * scale + scale / 2, full - 1); // the block's centre pixel
+	float d = texelFetch(depth_tex, px, 0).r;
+	if (d <= 0.0) {
+		imageStore(out_gi, q, vec4(-1.0, 0.0, 0.0, 0.0)); // sky
+		imageStore(out_n, q, vec4(0.5, 0.5, 1.0, 0.0));
+		return;
+	}
+	vec3 Pv = view_pos(vec2(px) + 0.5, d);
+	vec3 Nv = normalize(texelFetch(normal_tex, px, 0).xyz * 2.0 - 1.0);
+	vec3 P = (p.view_to_world * vec4(Pv, 1.0)).xyz;
+	vec3 N = normalize(mat3(p.view_to_world) * Nv);
+	vec3 V = normalize(mat3(p.view_to_world) * -Pv);
+	vec4 rc = rc_sample(P, N, N, V);
+	imageStore(out_gi, q, rc.a > 0.0 ? vec4(rc.rgb, -Pv.z) : vec4(-1.0, 0.0, 0.0, -Pv.z));
+	imageStore(out_n, q, vec4(Nv * 0.5 + 0.5, 1.0));
+}

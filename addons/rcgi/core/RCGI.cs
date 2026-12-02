@@ -41,6 +41,7 @@ public partial class RCGI : Node
 	private QualityLevel _quality = QualityLevel.High;
 
 	public enum VolumeSetupMode { RoomVolumes, CameraVolume }
+	public enum GiResolutionMode { Full, Half, Third, Quarter }
 	public enum ProbesInGeometryMode { Push, TurnOff }
 	public enum ShowBricksMode { Off, Level0, AllLevels }
 	// Shadows: own copies of the engine enums without their "Max" entry, which the inspector would offer
@@ -186,6 +187,12 @@ public partial class RCGI : Node
 	/// relative to the brighter of the two: 0.5 = up to 2x, 0.75 = up to 4x. Keeps shadow edges and
 	/// light boundaries sharp while still smoothing the probe grid's steps. 1 = no limit.
 	[Export(PropertyHint.Range, "0.05,1,0.05")] public float BlurMaxDifference = 0.8f;
+	/// Resolution the GI is looked up at on screen: Full = every pixel (as before), Half / Third / Quarter
+	/// = once per 2x2 / 3x3 / 4x4 pixels, upsampled by the materials from samples on their own surface
+	/// (same depth and facing). Where none matches - edges, thin things, glass - a pixel looks the GI up
+	/// itself. Indirect light changes slowly across a surface, so Half is nearly indistinguishable; the
+	/// lookup was the biggest per-frame cost of the GI (about 4x less at Half).
+	[Export] public GiResolutionMode GiResolution = GiResolutionMode.Half;
 	/// Contact shadows: short shadows where objects meet (a box on the floor, feet, a shelf on a wall) that
 	/// the lights' shadow maps are too coarse or too biased to show. Screen-space, from the depth buffer,
 	/// for the 4 strongest shadow-casting lights at the camera (in the game and the RCGI preview).
@@ -1516,6 +1523,7 @@ public partial class RCGI : Node
 		if (GetTree().IsConnected(SceneTree.SignalName.NodeRemoved, removed))
 			GetTree().Disconnect(SceneTree.SignalName.NodeRemoved, removed);
 		DetachContactShadows();
+		DetachScreenGi();
 		if (_isPreview)
 			RestoreEditorMaterials();
 	}
@@ -1781,6 +1789,7 @@ public partial class RCGI : Node
 		}
 		UpdateCapsules();
 		UpdateContactShadows();
+		UpdateScreenGi();
 		UpdateBoneBoxes();
 		UpdateVolumeDebug();
 		UpdateStreaming(delta);
@@ -1891,13 +1900,15 @@ public partial class RCGI : Node
 		}
 	}
 
-	/// Adds the effect to the camera's compositor, else (in the game) to the WorldEnvironment's, else gives
+	private void AttachContactShadows(Camera3D cam) => AttachEffect(_contact, cam, _contactHosts);
+
+	/// Adds `effect` to the camera's compositor, else (in the game) to the WorldEnvironment's, else gives
 	/// the camera a compositor of its own. (A camera's compositor replaces the environment's, so one is
-	/// only created where neither has one.)
-	private void AttachContactShadows(Camera3D cam)
+	/// only created where neither has one.) `hosts` remembers where, for DetachEffect.
+	private void AttachEffect(CompositorEffect effect, Camera3D cam, List<(Node Owner, Compositor Comp, bool Created)> hosts)
 	{
-		foreach (var h in _contactHosts)
-			if (h.Comp.CompositorEffects.Contains(_contact) && (h.Owner == cam || (cam.Compositor == null && h.Owner is WorldEnvironment)))
+		foreach (var h in hosts)
+			if (h.Comp.CompositorEffects.Contains(effect) && (h.Owner == cam || (cam.Compositor == null && h.Owner is WorldEnvironment)))
 				return;
 		Node owner = cam;
 		Compositor comp = cam.Compositor;
@@ -1914,41 +1925,153 @@ public partial class RCGI : Node
 			created = true;
 		}
 		Godot.Collections.Array<CompositorEffect> effects = comp.CompositorEffects;
-		if (!effects.Contains(_contact))
+		if (!effects.Contains(effect))
 		{
-			effects.Add(_contact);
+			effects.Add(effect);
 			comp.CompositorEffects = effects;
 		}
-		_contactHosts.Add((owner, comp, created));
+		hosts.Add((owner, comp, created));
+	}
+
+	/// Takes `effect` out of the compositors it was added to; a compositor we created goes once it holds
+	/// nothing else (the other effect may still use it).
+	private static void DetachEffect(CompositorEffect effect, List<(Node Owner, Compositor Comp, bool Created)> hosts)
+	{
+		foreach (var (owner, comp, created) in hosts)
+		{
+			if (!IsInstanceValid(owner) || !IsInstanceValid(comp))
+				continue;
+			Godot.Collections.Array<CompositorEffect> effects = comp.CompositorEffects;
+			if (effects.Remove(effect))
+				comp.CompositorEffects = effects;
+			if (created && effects.Count == 0 && owner is Camera3D cam && cam.Compositor == comp)
+			{
+				cam.Compositor = null;
+				comp.Dispose(); // ours: let it go now, not at a GC after the renderer is gone
+			}
+		}
+		hosts.Clear();
 	}
 
 	private void DetachContactShadows()
 	{
-		foreach (var (owner, comp, created) in _contactHosts)
-		{
-			if (!IsInstanceValid(owner))
-				continue;
-			Godot.Collections.Array<CompositorEffect> effects = comp.CompositorEffects;
-			if (effects.Remove(_contact))
-				comp.CompositorEffects = effects;
-			if (created && owner is Camera3D cam && cam.Compositor == comp)
-				cam.Compositor = null;
-			if (created)
-				comp.Dispose(); // ours: let it go now, not at a GC after the renderer is gone
-		}
-		_contactHosts.Clear();
 		if (_contact != null)
 		{
+			DetachEffect(_contact, _contactHosts);
 			_contact.Release(); // GPU resources freed while the renderer still runs
 			_contact.Dispose();
 		}
+		_contactHosts.Clear();
 		_contact = null;
 		if (_contactOn)
 		{
 			_contactOn = false;
 			SetMaterialParam(RCGISN.rcgi_contact_on, false);
+			SetMaterialParam(RCGISN.rcgi_contact_mask, new Variant()); // see DetachScreenGi
 			Array.Clear(_contactLights);
 		}
+	}
+
+	// ---------------------------------------------------------------- GI at reduced resolution (GiResolution)
+
+	private RCGIScreenGi _screenGi;
+	private readonly List<(Node Owner, Compositor Comp, bool Created)> _screenGiHosts = [];
+	private bool _screenGiOn;
+	private int _screenGiScale;
+	private RCGIScreenGi.Inputs _screenGiInputs;
+
+	/// RCGIScreenGi attached to the camera(s) while GiResolution is below Full and the materials use the
+	/// GI, fed the materials' GI inputs (textures, region table, biases) whenever they change.
+	private void UpdateScreenGi()
+	{
+		int scale = GiResolution switch { GiResolutionMode.Half => 2, GiResolutionMode.Third => 3, GiResolutionMode.Quarter => 4, _ => 1 };
+		if (scale == 1 || EffectiveMode != ModeRc)
+		{
+			DetachScreenGi();
+			return;
+		}
+		_screenGi ??= new RCGIScreenGi();
+		var cameras = new List<Camera3D>();
+#if TOOLS
+		if (_isPreview)
+			for (int i = 0; i < 4; i++)
+				if (EditorInterface.Singleton.GetEditorViewport3D(i)?.GetCamera3D() is Camera3D ec)
+					cameras.Add(ec);
+#endif
+		if (!_isPreview && GetViewport()?.GetCamera3D() is Camera3D cam)
+			cameras.Add(cam);
+		_screenGiHosts.RemoveAll(h => !IsInstanceValid(h.Owner));
+		foreach (Camera3D c in cameras)
+			AttachEffect(_screenGi, c, _screenGiHosts);
+
+		// What the materials sample, handed to the effect when anything differs.
+		Rid Tex(StringName n) => _materialParams.TryGetValue(n, out Variant v) && v.Obj is Texture2Drd t ? t.TextureRdRid : new Rid();
+		float F(StringName n, float d) => _materialParams.TryGetValue(n, out Variant v) ? (float)v.AsDouble() : d;
+		int I(StringName n, int d) => _materialParams.TryGetValue(n, out Variant v) ? v.AsInt32() : d;
+		bool B(StringName n, bool d) => _materialParams.TryGetValue(n, out Variant v) ? v.AsBool() : d;
+		var inp = new RCGIScreenGi.Inputs
+		{
+			ProbeData = Tex(RCGISN.rc_probe_data),
+			Irradiance = Tex(RCGISN.rc_irradiance),
+			Visibility = Tex(RCGISN.rc_visibility),
+			RegionCount = I(RCGISN.rc_region_count, 0),
+			VisRes = I(RCGISN.rc_vis_res, 12),
+			Tile = I(RCGISN.rc_tile, 8),
+			Scale = scale,
+			VisRange = F(RCGISN.rc_vis_range, 2f),
+			NormalBias = F(RCGISN.rc_normal_bias, 0.25f),
+			ViewBias = F(RCGISN.rc_view_bias, 0.25f),
+			UseVisibility = B(RCGISN.rc_use_visibility, true),
+			SmoothVisibility = B(RCGISN.rc_smooth_visibility, true),
+		};
+		if (_materialParams.TryGetValue(RCGISN.rc_region_table, out Variant table))
+		{
+			float[] t = table.AsFloat32Array();
+			Array.Copy(t, inp.RegionTable, Math.Min(t.Length, inp.RegionTable.Length));
+		}
+		if (!SameInputs(inp, _screenGiInputs))
+		{
+			_screenGiInputs = inp;
+			_screenGi.SetInputs(inp);
+		}
+		if (_screenGi.Ready && (!_screenGiOn || _screenGiScale != scale))
+		{
+			_screenGiOn = true;
+			_screenGiScale = scale;
+			SetMaterialParam(RCGISN.rcgi_screen_gi, _screenGi.Gi);
+			SetMaterialParam(RCGISN.rcgi_screen_gi_n, _screenGi.Normals);
+			SetMaterialParam(RCGISN.rcgi_screen_gi_scale, scale);
+			SetMaterialParam(RCGISN.rcgi_screen_gi_on, true);
+		}
+	}
+
+	private static bool SameInputs(RCGIScreenGi.Inputs a, RCGIScreenGi.Inputs b) =>
+		b != null && a.ProbeData == b.ProbeData && a.Irradiance == b.Irradiance && a.Visibility == b.Visibility
+		&& a.RegionCount == b.RegionCount && a.VisRes == b.VisRes && a.Tile == b.Tile && a.Scale == b.Scale
+		&& a.VisRange == b.VisRange && a.NormalBias == b.NormalBias && a.ViewBias == b.ViewBias
+		&& a.UseVisibility == b.UseVisibility && a.SmoothVisibility == b.SmoothVisibility
+		&& a.RegionTable.AsSpan().SequenceEqual(b.RegionTable);
+
+	private void DetachScreenGi()
+	{
+		if (_screenGiOn)
+		{
+			_screenGiOn = false;
+			SetMaterialParam(RCGISN.rcgi_screen_gi_on, false);
+			// Not left pointing at textures that are freed below: a material with an empty texture
+			// can't be drawn at all ("uniforms were never supplied").
+			SetMaterialParam(RCGISN.rcgi_screen_gi, new Variant());
+			SetMaterialParam(RCGISN.rcgi_screen_gi_n, new Variant());
+		}
+		if (_screenGi != null)
+		{
+			DetachEffect(_screenGi, _screenGiHosts);
+			_screenGi.Release();
+			_screenGi.Dispose();
+		}
+		_screenGiHosts.Clear();
+		_screenGi = null;
+		_screenGiInputs = null;
 	}
 
 	// ---------------------------------------------------------------- skeleton mesh occlusion capsules
