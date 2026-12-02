@@ -137,8 +137,9 @@ public partial class RCGI : Node
 	/// Placed RCGIVolumes only: just those within this distance (m) of the camera are built and kept in
 	/// GPU memory; the others cost nothing. Where a placed volume isn't loaded, whatever lies under it
 	/// lights the area (Camera Volume, Level Volume, or an AlwaysLoaded volume). When the nearby set
-	/// changes, the GI for it is built in the background while the current one keeps lighting, then
-	/// takes over; volumes unload a little farther out than they load. 0 = all always loaded.
+	/// changes, volumes are added to and removed from the running GI (no rebuild: the rest keeps its
+	/// light); a volume coming in fades in as its probes get light. Volumes unload a little farther out
+	/// than they load; at most 16 are loaded at once. 0 = all always loaded.
 	[Export(PropertyHint.Range, "0,500,1,or_greater,suffix:m")] public float LoadDistance;
 	/// A coarse volume over the whole level, always loaded, below every other volume: GI everywhere,
 	/// also where no finer volume is loaded (beyond Load Distance, outside the camera volume).
@@ -370,7 +371,7 @@ public partial class RCGI : Node
 	/// the camera (with SleepWhenSettled: awake bricks only).
 	[Export(PropertyHint.Range, "2,64,1,or_greater")] public float DistanceFalloff = 16f;
 	/// Keep load-time results (mesh BVHs, probe placement) in user://rcgi_cache between runs: a level
-	/// that didn't change starts faster, and streaming rebuilds of volumes seen before skip placement.
+	/// that didn't change starts faster (and so does a rebuild after an origin shift).
 	/// Entries are keyed by everything they depend on, so edits just miss the cache.
 	[Export] public bool UseDiskCache = true;
 	[ExportGroup("Advanced")]
@@ -1100,6 +1101,13 @@ public partial class RCGI : Node
 		Dictionary<RCGIVolume, Aabb> wanted = WantedLayout(_forceRebuild ? _shiftedLayout : Rc.Layout);
 		if (!_forceRebuild && SameLayout(wanted, Rc.Layout))
 			return;
+		// Volumes come and go in the running GI (RCGIManager.Regions): no rebuild, the rest keeps its light.
+		// A rebuild only for an origin shift / RequestRebuild, or when the GI has nothing built to change.
+		if (!_forceRebuild && wanted != null && Rc.CanChangeLayout)
+		{
+			Rc.ChangeLayout(wanted);
+			return;
+		}
 		_forceRebuild = false;
 		_shiftedLayout = null;
 		_pendingRc = new RCGIManager { Name = "RCGIManagerNext", Active = false, Layout = wanted };

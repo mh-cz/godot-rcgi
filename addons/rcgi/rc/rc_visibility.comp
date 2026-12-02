@@ -21,7 +21,7 @@ void main() {
 		return;
 	}
 	int gp = vis_list[slot];
-	if (probe_data[gp].w < 0.5) {
+	if (gp < 0 || probe_data[gp].w < 0.5) { // -1: its region was removed (RCGIManager.TakeVisibilityBatch)
 		return; // disabled probes have no atlas tile
 	}
 	int c = entry_of_global_probe(gp);

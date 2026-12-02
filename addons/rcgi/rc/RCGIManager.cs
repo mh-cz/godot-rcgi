@@ -32,7 +32,7 @@ using RDUniforms = Godot.Collections.Array<Godot.RDUniform>;
 ///   - merging ignores upper probes the lower probe can't see (links) and, per direction, those whose ray
 ///     start is behind a wall from this ray's end (parallax). Both are cached masks, computed at start
 ///     (spread over frames) and recomputed only near boxes that moved.
-/// Region layout is fixed after _Ready; box transforms, lights and emission are live.
+/// Regions come and go while running (streaming: RCGIManager.Regions); box transforms, lights and emission are live.
 [Tool] // runs in the editor for RCGI's editor preview; does nothing until RCGI attaches it
 public partial class RCGIManager : Node
 {
@@ -208,6 +208,7 @@ public partial class RCGIManager : Node
 		public float Blend;
 		public int FirstEntry; // level-0 entry; level l is FirstEntry + l
 		public bool Scrolls; // follows the camera (RCGIVolume.FollowCamera): ScrollRegions moves it in place
+		public Aabb Box; // the box it was built for (Layout): a different wanted box replaces the region
 	}
 
 	/// One cascade level of one region.
@@ -549,6 +550,8 @@ public partial class RCGIManager : Node
 	private void FinishStart()
 	{
 		_probeDataSent = (float[])_probeData.Clone(); // InitGpu's first upload
+		if (_layoutOk)
+			InitAllocators();
 		float[] regionTexels = PackRegionTexture();
 		_regionTable = new float[MaxRegions * 16];
 		Array.Copy(regionTexels, _regionTable, Math.Min(regionTexels.Length, _regionTable.Length));
@@ -591,7 +594,7 @@ public partial class RCGIManager : Node
 		{
 			Aabb box = Layout != null && Layout.TryGetValue(v, out Aabb b) ? b : new Aabb(v.Min, v.Max - v.Min);
 			_regions.Add(new RegionInfo { Node = v, Name = v.Name, Priority = v.Priority, Min = box.Position, Max = box.End,
-				Spacing = v.ProbeSpacing, Blend = v.BlendDistance, Scrolls = v.FollowCamera });
+				Spacing = v.ProbeSpacing, Blend = v.BlendDistance, Scrolls = v.FollowCamera, Box = box });
 			BuiltVolumes.Add(v);
 		}
 	}
@@ -600,56 +603,21 @@ public partial class RCGIManager : Node
 	{
 		var entries = new List<Entry>();
 		int linkOffset = 0, pdOffset = 0;
-		float scale = IntervalScale;
-		bool linear = Mathf.IsEqualApprox(scale, 1f);
 		for (int r = 0; r < _regions.Count; r++)
 		{
 			RegionInfo region = _regions[r];
 			region.FirstEntry = entries.Count;
-			Vector3 size = region.Max - region.Min;
-			float interval0 = Mathf.Max(IntervalFactor, 0.01f) * region.Spacing;
-			for (int l = 0; l < Cascades; l++)
+			foreach (Entry made in MakeEntries(region))
 			{
-				float s = region.Spacing * (1 << l);
-				var counts = new Vector3I(
-					Mathf.Max(2, Mathf.CeilToInt(size.X / s)),
-					Mathf.Max(2, Mathf.CeilToInt(size.Y / s)),
-					Mathf.Max(2, Mathf.CeilToInt(size.Z / s)));
-				Vector3 origin = region.Min + Vector3.One * (0.5f * s);
-				Vector3I gridBase = Vector3I.Zero, wrap = Vector3I.Zero;
-				if (region.Scrolls)
-				{
-					// Scrolling: whole bricks (the wrap moves by bricks), and coarser levels one brick more so
-					// they still cover the level below as each snaps to its own brick grid.
-					counts = (counts + Vector3I.One * (BrickSize - 1)) / BrickSize * BrickSize + (l > 0 ? Vector3I.One * BrickSize : Vector3I.Zero);
-					gridBase = ScrollBase(region.Min + size * 0.5f, s, counts);
-					origin = (Vector3)gridBase * s;
-					wrap = PosMod(gridBase, counts);
-				}
-				bool top = l == Cascades - 1;
-				var e = new Entry
-				{
-					Origin = origin,
-					Base = gridBase,
-					Wrap = wrap,
-					Spacing = s,
-					Counts = counts,
-					DirRes = DirectionResolution << l,
-					TStart = linear ? interval0 * l : interval0 * (Mathf.Pow(scale, l) - 1f) / (scale - 1f),
-					// The top level traces to infinity: a miss there really is sky. (A finite top interval
-					// made small regions treat everything beyond their reach as sky, so they came out brighter.)
-					TEnd = top ? TopRayLength : linear ? interval0 * (l + 1) : interval0 * (Mathf.Pow(scale, l + 1) - 1f) / (scale - 1f),
-					LinkOffset = top ? 0 : linkOffset,
-					ProbeCount = counts.X * counts.Y * counts.Z,
-					Level = l,
-					Region = r,
-					Upper = top ? -1 : entries.Count + 1,
-					PdOffset = l == 0 ? pdOffset : 0,
-				};
+				Entry e = made;
+				e.Region = r;
+				e.Upper = e.Upper < 0 ? -1 : entries.Count + 1;
+				e.LinkOffset = e.IsTop ? 0 : linkOffset;
+				e.PdOffset = e.Level == 0 ? pdOffset : 0;
 				entries.Add(e);
-				if (!top)
+				if (!e.IsTop)
 					linkOffset += e.ProbeCount;
-				if (l == 0)
+				if (e.Level == 0)
 					pdOffset += e.ProbeCount;
 			}
 		}
@@ -662,7 +630,54 @@ public partial class RCGIManager : Node
 				SetScrollBounds(region);
 				_hasScrolling = true;
 			}
+	}
 
+	/// A region's cascade levels (Cascades entries, level 0 first): grid, rays, intervals. Upper is 0 below
+	/// the top and -1 at it; Upper, PdOffset, LinkOffset and BrickOffset are the caller's to fill in.
+	private Entry[] MakeEntries(RegionInfo region)
+	{
+		var entries = new Entry[Cascades];
+		float scale = IntervalScale;
+		bool linear = Mathf.IsEqualApprox(scale, 1f);
+		Vector3 size = region.Max - region.Min;
+		float interval0 = Mathf.Max(IntervalFactor, 0.01f) * region.Spacing;
+		for (int l = 0; l < Cascades; l++)
+		{
+			float s = region.Spacing * (1 << l);
+			var counts = new Vector3I(
+				Mathf.Max(2, Mathf.CeilToInt(size.X / s)),
+				Mathf.Max(2, Mathf.CeilToInt(size.Y / s)),
+				Mathf.Max(2, Mathf.CeilToInt(size.Z / s)));
+			Vector3 origin = region.Min + Vector3.One * (0.5f * s);
+			Vector3I gridBase = Vector3I.Zero, wrap = Vector3I.Zero;
+			if (region.Scrolls)
+			{
+				// Scrolling: whole bricks (the wrap moves by bricks), and coarser levels one brick more so
+				// they still cover the level below as each snaps to its own brick grid.
+				counts = (counts + Vector3I.One * (BrickSize - 1)) / BrickSize * BrickSize + (l > 0 ? Vector3I.One * BrickSize : Vector3I.Zero);
+				gridBase = ScrollBase(region.Min + size * 0.5f, s, counts);
+				origin = (Vector3)gridBase * s;
+				wrap = PosMod(gridBase, counts);
+			}
+			bool top = l == Cascades - 1;
+			entries[l] = new Entry
+			{
+				Origin = origin,
+				Base = gridBase,
+				Wrap = wrap,
+				Spacing = s,
+				Counts = counts,
+				DirRes = DirectionResolution << l,
+				TStart = linear ? interval0 * l : interval0 * (Mathf.Pow(scale, l) - 1f) / (scale - 1f),
+				// The top level traces to infinity: a miss there really is sky. (A finite top interval
+				// made small regions treat everything beyond their reach as sky, so they came out brighter.)
+				TEnd = top ? TopRayLength : linear ? interval0 * (l + 1) : interval0 * (Mathf.Pow(scale, l + 1) - 1f) / (scale - 1f),
+				ProbeCount = counts.X * counts.Y * counts.Z,
+				Level = l,
+				Upper = top ? -1 : 0,
+			};
+		}
+		return entries;
 	}
 
 	/// Ray storage, sparse: only bricks that are traced get rays, one slot per grid probe of the brick (a
@@ -1086,7 +1101,8 @@ public partial class RCGIManager : Node
 	{
 		Entry e = _entries[ei];
 		long rays = (long)BrickProbeSlots(e, coord) * e.Dirs;
-		if (TotalRays + rays >= (1L << 30) - 1)
+		long rayStart = AllocRays(rays); // a removed region's block, else appended
+		if (rayStart < 0)
 			return null;
 		var probes = new List<int>();
 		if (e.Level != 0)
@@ -1109,8 +1125,7 @@ public partial class RCGIManager : Node
 			Added = true,
 		};
 		Vector3I nb = e.BrickCounts;
-		_brickTable[e.BrickOffset + coord.X + nb.X * (coord.Y + nb.Y * coord.Z)] = (uint)TotalRays;
-		TotalRays += rays;
+		_brickTable[e.BrickOffset + coord.X + nb.X * (coord.Y + nb.Y * coord.Z)] = (uint)rayStart;
 		_bricks.Add(b);
 		_bricksByEntry[ei].Add(b);
 		_brickAt[ei][coord] = b;
@@ -1121,10 +1136,7 @@ public partial class RCGIManager : Node
 			_brickOfProbe[ei][p] = b;
 		_brickHash.Add(b);
 		if (e.Level == 0)
-		{
-			b.Level0Slot = _level0Bricks.Count;
-			_level0Bricks.Add(b);
-		}
+			b.Level0Slot = AllocLevel0Slot(b);
 		created.Add(b);
 		if (!e.IsTop)
 			LinkUp(b, created);
@@ -1380,7 +1392,7 @@ public partial class RCGIManager : Node
 		{
 			int gp = _visQueue.Dequeue();
 			_visPending[gp] = false;
-			batch[k] = gp;
+			batch[k] = gp < _probeData.Length / 4 && _probeData[gp * 4 + 3] > 0.5f ? gp : -1;
 		}
 		return batch;
 	}
@@ -1971,7 +1983,7 @@ public partial class RCGIManager : Node
 		UsageBits = staging
 			? RenderingDevice.TextureUsageBits.CanCopyFromBit | RenderingDevice.TextureUsageBits.CanUpdateBit
 			: RenderingDevice.TextureUsageBits.SamplingBit | RenderingDevice.TextureUsageBits.CanCopyToBit
-				| RenderingDevice.TextureUsageBits.CanUpdateBit,
+				| RenderingDevice.TextureUsageBits.CanCopyFromBit | RenderingDevice.TextureUsageBits.CanUpdateBit,
 	};
 
 	private readonly List<Aabb> _emitterChanges = [];
@@ -3033,9 +3045,12 @@ public partial class RCGIManager : Node
 
 		_paramsBuffer = _rd.UniformBufferCreate(ParamsFloats * 4);
 		byte[] cascadeBytes = RCGI.ToBytes(PackEntries());
-		_cascadeBuffer = _rd.StorageBufferCreate((uint)cascadeBytes.Length, cascadeBytes);
+		// Room for MaxRegions regions: streaming adds and removes them in place (RCGIManager.Regions).
+		_cascadeBuffer = _rd.StorageBufferCreate((uint)Math.Max(cascadeBytes.Length, MaxRegions * Cascades * EntryFloats * 4));
+		_rd.BufferUpdate(_cascadeBuffer, 0, (uint)cascadeBytes.Length, cascadeBytes);
 		byte[] regionBytes = RCGI.ToBytes(PackRegionBuffer());
-		_regionBuffer = _rd.StorageBufferCreate((uint)regionBytes.Length, regionBytes);
+		_regionBuffer = _rd.StorageBufferCreate((uint)(MaxRegions * 8 * 4));
+		_rd.BufferUpdate(_regionBuffer, 0, (uint)regionBytes.Length, regionBytes);
 		byte[] probeBytes = RCGI.ToBytes(_probeDataSent);
 		_probeDataBuffer = _rd.StorageBufferCreate((uint)probeBytes.Length, probeBytes);
 		_probeTex = _rd.TextureCreate(ProbeTextureFormat(_probeDataSent.Length / 4 / ProbeDataWidth, staging: false),
@@ -3070,13 +3085,15 @@ public partial class RCGIManager : Node
 		// freed, and before every probe is traced once, merges would read that as radiance (with another
 		// probe layout it's garbage: a scene flooded with light). Zero = no light, a miss.
 		// Per level-0 probe: light blur weight + neighbour mask (rc_irradiance), recomputed with emitter light.
-		_blurCacheBuffer = _rd.StorageBufferCreate((uint)(Math.Max(ProbeCount0, 1) * 4));
-		_rd.BufferClear(_blurCacheBuffer, 0, (uint)(Math.Max(ProbeCount0, 1) * 4));
+		// Per-probe buffers hold the probe data's capacity (whole rows): streaming grows them from there.
+		int probeCap = Math.Max(_probeData.Length / 4, 1);
+		_blurCacheBuffer = _rd.StorageBufferCreate((uint)(probeCap * 4));
+		_rd.BufferClear(_blurCacheBuffer, 0, (uint)(probeCap * 4));
 		// Settling: level-0 probe -> its brick's slot in _level0Bricks (by grid cell: probes that come on
 		// later belong to the same bricks), and the bricks' change maxima the irradiance pass writes.
 		_level0Bricks.Clear();
 		var level0 = _level0Bricks;
-		var brickOf = new uint[Math.Max(ProbeCount0, 1)];
+		var brickOf = new uint[probeCap];
 		Array.Fill(brickOf, 0xFFFFFFFFu);
 		for (int e = 0; e < _entries.Length; e++)
 		{
@@ -3099,11 +3116,8 @@ public partial class RCGIManager : Node
 		_level0BrickCount = _level0Bricks.Count;
 		_brickOfSlots = brickOf;
 		_brickOfProbeBuffer = _rd.StorageBufferCreate((uint)(brickOf.Length * 4), UintBytes(brickOf));
-		// One change slot per level-0 brick cell: bricks added later (AddBrick) need no bigger buffer.
-		int level0Cells = 1;
-		foreach (Entry en in _entries)
-			if (en.Level == 0)
-				level0Cells += en.BrickCounts.X * en.BrickCounts.Y * en.BrickCounts.Z;
+		// One change slot per level-0 brick cell (InitAllocators): grown when regions are added (AllocLevel0Slot).
+		int level0Cells = Math.Max(_brickChangeCap, 1);
 		_brickChangeBuffer = _rd.StorageBufferCreate((uint)(level0Cells * 4));
 		_rd.BufferClear(_brickChangeBuffer, 0, (uint)(level0Cells * 4));
 		// Per ray: transmittance of transparent objects on its interval (rc_trace); written by full traces.
@@ -3427,6 +3441,8 @@ public partial class RCGIManager : Node
 		for (int i = 0; i < n; i++)
 		{
 			Brick b = _level0Bricks[i];
+			if (b == null)
+				continue; // its region was removed
 			// Skeleton meshes' (and smoothed) changes are left to their own settling: an animating one keeps
 			// its light changing, and waking around it would keep the whole neighbourhood re-tracing.
 			if (BinaryPrimitives.ReadUInt32LittleEndian(read.Data.AsSpan(i * 4)) > limit && b.MovingFrame + MovingSettleFrames < read.From)

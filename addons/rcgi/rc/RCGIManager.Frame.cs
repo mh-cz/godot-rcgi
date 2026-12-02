@@ -239,6 +239,7 @@ public partial class RCGIManager
 			_seenHitIdEpoch = _scene.HitIdEpoch;
 			MarkAllChanged(ModeFull);
 		}
+		ApplyLayoutRequests(); // streaming: volumes added / removed in place (RCGIManager.Regions)
 		ScrollRegions();
 		DetectGeometryChanges();
 		DetectLightChanges();
