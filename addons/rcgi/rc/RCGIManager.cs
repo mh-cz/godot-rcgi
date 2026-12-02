@@ -1910,12 +1910,52 @@ public partial class RCGIManager : Node
 		}
 		if (ready == null)
 			return;
+		bool fade = _scene.FadeInTime > 0f;
+		long now = System.Diagnostics.Stopwatch.GetTimestamp();
 		foreach (int gp in ready)
 		{
 			_pendingProbes.Remove(gp);
 			if (_probeData[gp * 4 + 3] >= ProbePending)
 				_probeData[gp * 4 + 3] -= ProbePending;
+			if (fade)
+			{
+				_probeData[gp * 4 + 3] = SlotOf(gp) + 1 - FadeSpan; // fully out; UpdateFading brings it in
+				_fading[gp] = now;
+			}
 		}
+		UploadProbeData();
+	}
+
+	/// Probes fading in (RCGI.FadeInTime) -> when they started. Their slot value sits up to FadeSpan below
+	/// slot + 1 (rc_probe_fade: rounding still gives the slot, every "on" test still holds).
+	private readonly Dictionary<int, long> _fading = [];
+	private const float FadeSpan = 0.45f;
+	private readonly List<int> _fadeDone = [];
+
+	/// Every frame: each fading probe's weight moved on with the time since it got its light.
+	private void UpdateFading()
+	{
+		if (_fading.Count == 0)
+			return;
+		double time = Mathf.Max(_scene.FadeInTime, 1e-3f);
+		long now = System.Diagnostics.Stopwatch.GetTimestamp();
+		_fadeDone.Clear();
+		foreach (var (gp, start) in _fading)
+		{
+			float w = _probeData[gp * 4 + 3];
+			if (w <= 0.5f || w >= ProbePending)
+			{
+				_fadeDone.Add(gp); // went off (or is waiting for light again) meanwhile
+				continue;
+			}
+			float f = (float)((now - start) / (double)System.Diagnostics.Stopwatch.Frequency / time);
+			float whole = MathF.Floor(w + 0.5f);
+			_probeData[gp * 4 + 3] = f >= 1f ? whole : whole - FadeSpan * (1f - f);
+			if (f >= 1f)
+				_fadeDone.Add(gp);
+		}
+		foreach (int gp in _fadeDone)
+			_fading.Remove(gp);
 		UploadProbeData();
 	}
 

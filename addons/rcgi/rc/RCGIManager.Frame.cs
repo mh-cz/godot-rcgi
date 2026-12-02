@@ -246,6 +246,7 @@ public partial class RCGIManager
 		DetectSettingChanges();
 		ReadBrickChanges();
 		UpdatePendingProbes(); // before the visibility batch: a map traced this frame is in use next frame
+		UpdateFading();
 		int[] visBatch = TakeVisibilityBatch();
 		int[] maskList = TakeMaskBatch(out int[] maskOffsets, out int[] maskCounts);
 		long tDetect = Stopwatch.GetTimestamp();

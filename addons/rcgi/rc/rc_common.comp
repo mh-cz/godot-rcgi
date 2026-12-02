@@ -189,6 +189,11 @@ int probe_slot(int gp) {
 }
 
 // Its light can be sampled (on, and not pending).
+// A probe fading in after it got its light (RCGI.FadeInTime; rc_sample.gdshaderinc rc_probe_fade).
+float probe_fade(float w) {
+	return clamp(1.0 - (floor(w + 0.5) - w) / 0.45, 0.0, 1.0);
+}
+
 bool probe_ready(vec4 pd) {
 	return pd.w > 0.5 && pd.w < PROBE_PENDING;
 }

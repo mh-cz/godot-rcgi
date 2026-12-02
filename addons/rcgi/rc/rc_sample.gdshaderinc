@@ -28,6 +28,12 @@ group_uniforms;
 const int RC_PROBE_DATA_WIDTH = 1024; // must match RCGIManager.ProbeDataWidth
 const float RC_PROBE_PENDING = 4194304.0; // rc_common PROBE_PENDING: on, but no light yet
 
+// A probe that just got its light fades in (RCGI.FadeInTime): its slot value sits up to 0.45 below
+// slot + 1 meanwhile (rounding still gives the slot). 0 = just came on, 1 = fully in.
+float rc_probe_fade(float w) {
+	return clamp(1.0 - (floor(w + 0.5) - w) / 0.45, 0.0, 1.0);
+}
+
 vec2 rc_sign_nz(vec2 v) {
 	return vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
 }
@@ -101,7 +107,8 @@ float rc_probe_visibility_factor(int slot, vec3 dir, float dist, float range, fl
 
 // One region's level-0 probes. Returns rgb = irradiance, a = total probe weight (0 = none usable).
 // N = geometric normal (offset, probe weights), S = shading normal (irradiance direction, e.g. normal-mapped).
-vec4 rc_sample_region(int r, vec3 P, vec3 N, vec3 S, vec3 V) {
+// fade = how far its probes here have faded in (weighted; 1 = all in): the region takes that share.
+vec4 rc_sample_region(int r, vec3 P, vec3 N, vec3 S, vec3 V, out float fade) {
 	vec4 r2 = rc_region(r, 2);
 	vec4 r3 = rc_region(r, 3);
 	vec3 origin = r2.xyz;
@@ -122,7 +129,7 @@ vec4 rc_sample_region(int r, vec3 P, vec3 N, vec3 S, vec3 V) {
 	vec2 vis_inv_size = 1.0 / vec2(textureSize(rc_visibility, 0));
 
 	vec3 sum = vec3(0.0);
-	float wsum = 0.0;
+	float wsum = 0.0, wfull = 0.0;
 	for (int i = 0; i < 8; i++) {
 		ivec3 off = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
 		ivec3 pc = base + off;
@@ -161,10 +168,13 @@ vec4 rc_sample_region(int r, vec3 P, vec3 N, vec3 S, vec3 V) {
 
 		vec4 irr = rc_probe_irradiance_at(slot, tile_uv, irr_offset);
 		w *= tri.x * tri.y * tri.z * irr.a;
+		wfull += w;
+		w *= rc_probe_fade(pd.w);
 		sum += irr.rgb * w;
 		wsum += w;
 	}
-	return wsum > 1e-5 ? vec4(sum / wsum, wsum) : vec4(0.0);
+	fade = wfull > 1e-5 ? wsum / wfull : 0.0;
+	return wfull > 1e-5 ? vec4(sum / max(wsum, 1e-8), wfull) : vec4(0.0);
 }
 
 // Debug view: each region's share of the point as a colour (hue by region order, i.e. priority).
@@ -214,13 +224,15 @@ vec4 rc_sample(vec3 P, vec3 N, vec3 S, vec3 V) {
 		if (any(lessThan(P, bmin)) || any(greaterThan(P, bmax))) {
 			continue;
 		}
-		vec4 s = rc_sample_region(r, P, N, S, V);
-		if (s.a <= 1e-5) {
+		float fade;
+		vec4 s = rc_sample_region(r, P, N, S, V, fade);
+		if (s.a <= 1e-5 || fade <= 1e-4) {
 			continue;
 		}
 		vec3 e = min(P - bmin, bmax - P);
 		float edge = smoothstep(0.0, 1.0, min(e.x, min(e.y, e.z)) / max(r0.w, 1e-3));
-		float take = remaining * max(edge * rc_region_confidence(s.a), 1e-3);
+		// Probes fading in take only their share: the rest still comes from the regions below.
+		float take = remaining * max(edge * rc_region_confidence(s.a) * fade, 1e-3);
 		result += s.rgb * take;
 		remaining -= take;
 	}

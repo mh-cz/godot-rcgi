@@ -277,6 +277,10 @@ public partial class RCGI : Node
 	/// marked update; each step more also re-lights the bricks within BounceWakeDistance of the last ones,
 	/// so with 4 an animating skeleton mesh kept the whole level re-tracing for a small indirect effect.
 	[Export(PropertyHint.Range, "1,16")] public int MovingSettleUpdates = 1;
+	/// Lighting that appears while moving - ground a camera volume scrolls onto, a volume loading in,
+	/// probes coming on around something that moved - fades in over this time (s) instead of popping:
+	/// it blends from what lit the spot before (a coarser volume, the neighbouring probes). 0 = at once.
+	[Export(PropertyHint.Range, "0,3,0.05,or_greater,suffix:s")] public float FadeInTime = 0.5f;
 	[ExportGroup("Shadows")]
 	/// Godot's own (direct-light) shadows, which the GI doesn't use (it traces its own): shadow atlas size
 	/// and layout, filter quality, per-lamp blur / bias / opacity overrides, and a limit on how many lamps
