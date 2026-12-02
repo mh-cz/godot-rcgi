@@ -473,6 +473,10 @@ public partial class RCGI : Node
 	/// bone for skeleton meshes (colour per bone), per surface for other meshes. On top of everything, in
 	/// the game and the editor preview.
 	[Export] public bool ShowBoneBoxes;
+	/// Draws each camera volume (Volume Setup = Camera Volumes) where it is now - they scroll with the
+	/// camera - as a translucent box with solid edges, one colour per level: finest cyan, then yellow,
+	/// magenta, green... In the game and the editor preview.
+	[Export] public bool ShowCameraVolumes;
 
 	public enum QualityLevel { Low, Medium, High, Ultra, Custom }
 
@@ -1778,6 +1782,7 @@ public partial class RCGI : Node
 		UpdateCapsules();
 		UpdateContactShadows();
 		UpdateBoneBoxes();
+		UpdateVolumeDebug();
 		UpdateStreaming(delta);
 	}
 
@@ -1794,6 +1799,19 @@ public partial class RCGI : Node
 		}
 		if (_boneBoxes != null && _boneBoxes.IsNodeReady())
 			_boneBoxes.Visible = ShowBoneBoxes; // (its _Ready hides it)
+	}
+
+	private RCGIVolumeDebug _volumeDebug;
+
+	private void UpdateVolumeDebug()
+	{
+		if (ShowCameraVolumes && _volumeDebug == null)
+		{
+			_volumeDebug = new RCGIVolumeDebug { Name = "CameraVolumeBoxes", Scene = this };
+			AddChild(_volumeDebug, false, InternalMode.Back); // never saved, not in the scene dock
+		}
+		if (_volumeDebug != null && _volumeDebug.IsNodeReady())
+			_volumeDebug.Visible = ShowCameraVolumes;
 	}
 
 	// ---------------------------------------------------------------- contact shadows

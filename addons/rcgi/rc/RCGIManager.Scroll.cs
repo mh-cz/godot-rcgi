@@ -21,6 +21,29 @@ public partial class RCGIManager
 			Mathf.RoundToInt(b.Z / BrickSize)) * BrickSize;
 	}
 
+	/// Main thread (RCGI.ShowCameraVolumes): the camera-following regions' boxes where they are now, with
+	/// their probe spacing - as of the last frame's work (copied before the next one starts).
+	public void CameraVolumeBoxes(List<(Aabb Box, float Spacing)> into)
+	{
+		into.Clear();
+		lock (_cameraBoxes)
+			into.AddRange(_cameraBoxes);
+	}
+
+	private readonly List<(Aabb Box, float Spacing)> _cameraBoxes = [];
+
+	/// Main thread, while the worker is idle (CaptureInputs).
+	private void CopyCameraBoxes()
+	{
+		lock (_cameraBoxes)
+		{
+			_cameraBoxes.Clear();
+			foreach (RegionInfo r in _regions)
+				if (r.Scrolls)
+					_cameraBoxes.Add((new Aabb(r.Min, r.Max - r.Min), r.Spacing));
+		}
+	}
+
 	/// A scrolling region's box: its level-0 probes' cells.
 	private void SetScrollBounds(RegionInfo r)
 	{

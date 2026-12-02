@@ -171,6 +171,7 @@ public partial class RCGIManager
 				&& IsDynamicLight(lights[i]);
 		}
 		CaptureSkeletonMeshes();
+		CopyCameraBoxes(); // for RCGI.ShowCameraVolumes
 		if (_wantPlacementGeometry)
 		{
 			_wantPlacementGeometry = false;
