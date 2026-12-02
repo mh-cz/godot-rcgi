@@ -3878,19 +3878,32 @@ public partial class RCGI : Node
 
 	private void ReadSky(out Color top, out Color horizon, out Color ground)
 	{
-		Color t = new(0.25f, 0.45f, 0.8f), h = new(0.65f, 0.72f, 0.8f), g = new(0.2f, 0.18f, 0.16f);
+		// What the camera shows behind the level. No environment, or a background that isn't a colour or a
+		// sky (canvas, keep, camera feed) = black. (A built-in blue sky used to light every level whose
+		// environment had no ProceduralSkyMaterial - e.g. the default Clear Color background - from above.)
+		Color t = new(0, 0, 0), h = t, g = t;
 		float energy = 1f;
-		if (Environment != null && Environment.BackgroundMode == Godot.Environment.BGMode.Color)
+		Godot.Environment env = Environment;
+		if (env != null && env.BackgroundMode is Godot.Environment.BGMode.Color or Godot.Environment.BGMode.ClearColor)
 		{
-			t = h = g = Environment.BackgroundColor;
-			energy = Environment.BackgroundEnergyMultiplier;
+			t = h = g = env.BackgroundMode == Godot.Environment.BGMode.Color
+				? env.BackgroundColor
+				: ProjectSettings.GetSetting("rendering/environment/defaults/default_clear_color", new Color(0.3f, 0.3f, 0.3f)).AsColor();
+			energy = env.BackgroundEnergyMultiplier;
 		}
-		else if (Environment?.Sky?.SkyMaterial is ProceduralSkyMaterial psm)
+		else if (env?.BackgroundMode == Godot.Environment.BGMode.Sky && env.Sky?.SkyMaterial is ProceduralSkyMaterial psm)
 		{
 			t = psm.SkyTopColor;
 			h = psm.SkyHorizonColor;
 			g = psm.GroundBottomColor;
 			energy = psm.SkyEnergyMultiplier;
+		}
+		else if (env?.BackgroundMode == Godot.Environment.BGMode.Sky && env.Sky?.SkyMaterial != null)
+		{
+			// Physical / panorama / shader skies can't be read here: a neutral daylight sky stands in.
+			t = new(0.25f, 0.45f, 0.8f);
+			h = new(0.65f, 0.72f, 0.8f);
+			g = new(0.2f, 0.18f, 0.16f);
 		}
 		top = t.SrgbToLinear() * energy;
 		horizon = h.SrgbToLinear() * energy;
