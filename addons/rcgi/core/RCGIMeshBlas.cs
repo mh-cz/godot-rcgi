@@ -35,47 +35,90 @@ public sealed class RCGIMeshBlas
 
 	/// Appends the surface's BVH nodes and triangles (leaf order) to the shared buffers. Returns null
 	/// (with a reason) when the surface can't be traced.
-	public static RCGIMeshBlas Build(Mesh mesh, int surface, List<byte> nodeBuffer, List<byte> triBuffer, out string error)
+	/// A BVH build started on the main thread (StartRigid / StartSkinned: the mesh arrays are read there)
+	/// and run on a background task. Append adds the result to the shared buffers (main thread, any number
+	/// of times: a build that didn't fit is retried after reclaiming space).
+	public sealed class Job
 	{
-		if (!ReadSurface(mesh, surface, out Godot.Collections.Array _, out List<Tri> tris, out error))
-			return null;
-		return FromTriangles(tris, nodeBuffer, triBuffer, out error);
+		private readonly Task<(List<(int Piece, Prepared P)> Pieces, string Error)> _task;
+
+		internal Job(Task<(List<(int, Prepared)>, string)> task) => _task = task;
+
+		internal static Job Failed(string error) => new(Task.FromResult((new List<(int, Prepared)>(), error)));
+
+		public bool IsCompleted => _task.IsCompleted;
+
+		public void Wait() => _task.Wait();
+
+		/// Piece -> BVH (a rigid surface: piece 0). Empty if nothing could be built (error says why).
+		public Dictionary<int, RCGIMeshBlas> Append(List<byte> nodeBuffer, List<byte> triBuffer, out string error)
+		{
+			var (pieces, err) = _task.Result;
+			error = err;
+			var result = new Dictionary<int, RCGIMeshBlas>();
+			foreach (var (piece, p) in pieces)
+			{
+				if (p.Error != null)
+				{
+					error = p.Error;
+					continue;
+				}
+				result[piece] = RCGIMeshBlas.Append(p, nodeBuffer, triBuffer);
+			}
+			if (result.Count == 0 && error == null)
+				error = "no triangles";
+			return result;
+		}
+	}
+
+	/// A rigid surface's BVH: arrays read now (main thread), built on a background task.
+	public static Job StartRigid(Mesh mesh, int surface)
+	{
+		if (!ReadArrays(mesh, surface, skinned: false, out SurfaceData data, out string error))
+			return Job.Failed(error);
+		return new Job(Task.Run(() =>
+		{
+			if (!Triangulate(data, out List<Tri> tris, out string err))
+				return (new List<(int, Prepared)>(), err);
+			Prepared p = Prepare(tris);
+			return (new List<(int, Prepared)> { (0, p) }, p.Error);
+		}));
 	}
 
 	/// Decides the rigid pieces of a skinned surface: given each skin bind's triangle bounds (mesh space),
 	/// returns for each bind to keep the piece it belongs to and the mesh-space -> piece-space transform
-	/// (that piece's bind pose). Binds left out are dropped.
+	/// (that piece's bind pose). Binds left out are dropped. Runs on the build's background task.
 	public delegate Dictionary<int, (int Piece, Transform3D Space)> PieceMapper(Dictionary<int, Aabb> bindBounds);
 
 	/// Skinned surface, approximated as rigid pieces: each triangle goes to the skin bind with the most
 	/// weight on its vertices, `mapPieces` groups binds into pieces (e.g. small bones into their parent),
 	/// and each piece's triangles get their own BVH in the piece's space, so an instance placed at the
-	/// piece bone's pose follows the animation. Returns piece -> BVH.
-	public static Dictionary<int, RCGIMeshBlas> BuildSkinned(Mesh mesh, int surface, PieceMapper mapPieces,
-		List<byte> nodeBuffer, List<byte> triBuffer, out string error)
+	/// piece bone's pose follows the animation. Arrays read now (main thread), the rest on a background task.
+	public static Job StartSkinned(Mesh mesh, int surface, PieceMapper mapPieces)
 	{
-		var result = new Dictionary<int, RCGIMeshBlas>();
-		if (!ReadSurface(mesh, surface, out Godot.Collections.Array arrays, out List<Tri> tris, out error))
-			return result;
-		Variant bonesVar = arrays[(int)Mesh.ArrayType.Bones], weightsVar = arrays[(int)Mesh.ArrayType.Weights];
-		if (bonesVar.VariantType == Variant.Type.Nil || weightsVar.VariantType == Variant.Type.Nil)
+		if (!ReadArrays(mesh, surface, skinned: true, out SurfaceData data, out string error))
+			return Job.Failed(error);
+		return new Job(Task.Run(() =>
 		{
-			error = "no bone weights";
-			return result;
-		}
-		int[] bones = bonesVar.AsInt32Array();
-		float[] weights = weightsVar.AsFloat32Array();
-		int vertexCount = arrays[(int)Mesh.ArrayType.Vertex].AsVector3Array().Length;
+			if (!Triangulate(data, out List<Tri> tris, out string err))
+				return (new List<(int, Prepared)>(), err);
+			return PrepareSkinned(data, tris, mapPieces);
+		}));
+	}
+
+	private static (List<(int, Prepared)>, string) PrepareSkinned(SurfaceData data, List<Tri> tris, PieceMapper mapPieces)
+	{
+		var result = new List<(int, Prepared)>();
+		int[] bones = data.Bones;
+		float[] weights = data.Weights;
+		int vertexCount = data.Verts.Length;
 		int per = vertexCount > 0 ? bones.Length / vertexCount : 0; // 4 or 8 influences per vertex
 		if (per == 0 || weights.Length != bones.Length)
-		{
-			error = "unexpected bone weight layout";
-			return result;
-		}
+			return (result, "unexpected bone weight layout");
 
 		var byBind = new Dictionary<int, List<Tri>>();
 		// Per triangle: total weight per bind over its 3 vertices (at most 3 * per distinct binds; small
-		// arrays instead of a dictionary - this runs for every triangle of the skeleton mesh at load).
+		// arrays instead of a dictionary - this runs for every triangle of the skeleton mesh).
 		var scoreBind = new int[3 * per];
 		var scoreWeight = new float[3 * per];
 		foreach (Tri t in tris)
@@ -125,7 +168,6 @@ public sealed class RCGIMeshBlas
 			bindBounds[bind] = box;
 		}
 		Dictionary<int, (int Piece, Transform3D Space)> plan = mapPieces(bindBounds);
-
 		var byPiece = new Dictionary<int, List<Tri>>();
 		foreach (var (bind, list) in byBind)
 		{
@@ -141,44 +183,61 @@ public sealed class RCGIMeshBlas
 				pieceTris.Add(mirrored ? new Tri { A = a, B = c, C = b } : new Tri { A = a, B = b, C = c });
 			}
 		}
-		// Each piece's BVH is independent: build them in parallel, then append in order (the buffers come
-		// out exactly as with a sequential build).
+		// Each piece's BVH is independent: build them in parallel, appended in order later (the buffers
+		// come out exactly as with a sequential build).
 		var pieces = new List<KeyValuePair<int, List<Tri>>>(byPiece);
 		var prepared = new Prepared[pieces.Count];
 		Parallel.For(0, pieces.Count, i => prepared[i] = Prepare(pieces[i].Value));
 		for (int i = 0; i < pieces.Count; i++)
-		{
-			if (prepared[i].Error != null)
-			{
-				error = prepared[i].Error;
-				continue;
-			}
-			result[pieces[i].Key] = Append(prepared[i], nodeBuffer, triBuffer);
-		}
-		if (result.Count == 0 && error == null)
-			error = "no weighted triangles";
-		return result;
+			result.Add((pieces[i].Key, prepared[i]));
+		return (result, pieces.Count == 0 ? "no weighted triangles" : null);
 	}
 
-	private static bool ReadSurface(Mesh mesh, int surface, out Godot.Collections.Array arrays, out List<Tri> tris, out string error)
+	/// A surface's arrays, copied out of the engine (main thread) for a build on any thread.
+	private sealed class SurfaceData
+	{
+		public Vector3[] Verts, Normals;
+		public int[] Indices, Bones;
+		public float[] Weights;
+	}
+
+	private static bool ReadArrays(Mesh mesh, int surface, bool skinned, out SurfaceData data, out string error)
 	{
 		error = null;
-		arrays = null;
-		tris = null;
+		data = null;
 		// Only ArrayMesh can hold other primitive types; PrimitiveMeshes (sphere, cylinder, ...) are triangles.
 		if (mesh is ArrayMesh am && am.SurfaceGetPrimitiveType(surface) != Mesh.PrimitiveType.Triangles)
 		{
 			error = "not a triangle surface";
 			return false;
 		}
-		arrays = mesh.SurfaceGetArrays(surface);
-		Vector3[] verts = arrays[(int)Mesh.ArrayType.Vertex].AsVector3Array();
+		Godot.Collections.Array arrays = mesh.SurfaceGetArrays(surface);
+		data = new SurfaceData { Verts = arrays[(int)Mesh.ArrayType.Vertex].AsVector3Array() };
 		Variant normalsVar = arrays[(int)Mesh.ArrayType.Normal];
-		Vector3[] normals = normalsVar.VariantType == Variant.Type.Nil ? null : normalsVar.AsVector3Array();
+		data.Normals = normalsVar.VariantType == Variant.Type.Nil ? null : normalsVar.AsVector3Array();
+		Variant indexVar = arrays[(int)Mesh.ArrayType.Index];
+		data.Indices = indexVar.VariantType == Variant.Type.Nil ? [] : indexVar.AsInt32Array();
+		if (skinned)
+		{
+			Variant bonesVar = arrays[(int)Mesh.ArrayType.Bones], weightsVar = arrays[(int)Mesh.ArrayType.Weights];
+			if (bonesVar.VariantType == Variant.Type.Nil || weightsVar.VariantType == Variant.Type.Nil)
+			{
+				error = "no bone weights";
+				return false;
+			}
+			data.Bones = bonesVar.AsInt32Array();
+			data.Weights = weightsVar.AsFloat32Array();
+		}
+		return true;
+	}
+
+	private static bool Triangulate(SurfaceData data, out List<Tri> tris, out string error)
+	{
+		error = null;
+		Vector3[] verts = data.Verts, normals = data.Normals;
 		if (normals != null && normals.Length != verts.Length)
 			normals = null;
-		Variant indexVar = arrays[(int)Mesh.ArrayType.Index];
-		int[] indices = indexVar.VariantType == Variant.Type.Nil ? [] : indexVar.AsInt32Array();
+		int[] indices = data.Indices;
 		int triCount = (indices.Length > 0 ? indices.Length : verts.Length) / 3;
 
 		// Triangles oriented outward: cross(e1, e2) agrees with the vertex normals. Without normals use
@@ -205,20 +264,13 @@ public sealed class RCGIMeshBlas
 	}
 
 	/// One surface's BVH and triangle data, built without touching the shared buffers (thread-safe).
-	private sealed class Prepared
+	internal sealed class Prepared
 	{
 		public byte[] Nodes, Tris;
 		public int Count;
 		public string Key;
 		public Vector3 Lo, Hi;
 		public string Error;
-	}
-
-	private static RCGIMeshBlas FromTriangles(List<Tri> tris, List<byte> nodeBuffer, List<byte> triBuffer, out string error)
-	{
-		Prepared p = Prepare(tris);
-		error = p.Error;
-		return p.Error == null ? Append(p, nodeBuffer, triBuffer) : null;
 	}
 
 	/// Prepare with the disk cache (RCGIDiskCache): the BVH depends only on the triangles.

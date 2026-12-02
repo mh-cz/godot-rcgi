@@ -873,6 +873,7 @@ public partial class RCGI : Node
 				Register(n as MeshInstance3D);
 		}
 		_initialCollect = false;
+		FinishBlasJobs(wait: true); // the BVHs were built in parallel; added in registration order
 		BuildMeshSdf();
 		// By method name, not C# events: in the editor a C# rebuild reloads the assembly, and a delegate
 		// connection into the old one crashes the editor.
@@ -1759,6 +1760,8 @@ public partial class RCGI : Node
 			foreach (MeshInstance3D mi in new List<MeshInstance3D>(_tracked))
 				if (!IsInstanceValid(mi))
 					Unregister(mi);
+			if (_blasJobs.Count > 0)
+				FinishBlasJobs(wait: false); // meshes added at runtime: their BVHs were built in the background
 			PollMaterialEdits();
 		}
 		UpdateCapsules();
@@ -2124,6 +2127,7 @@ public partial class RCGI : Node
 	{
 		if (mi == null || mi.Mesh == null || !_tracked.Add(mi))
 			return;
+		_registerGen[mi] = ++_registerCount;
 		_structureChanged = true;
 		_snapFrame = ulong.MaxValue;
 		_pollAll = true;
@@ -2220,36 +2224,38 @@ public partial class RCGI : Node
 				AddSkinnedSurface(mi, surface, src, sm);
 				continue;
 			}
-			if (!_blasCache.TryGetValue((mi.Mesh, surface), out RCGIMeshBlas blas) && !_noRoom.Contains((mi.Mesh, surface)))
-			{
-				long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-				blas = BuildWithinCapacity(() =>
-				{
-					RCGIMeshBlas b = RCGIMeshBlas.Build(mi.Mesh, surface, _blasNodeList, _triangleList, out string error);
-					return (b == null ? null : new List<RCGIMeshBlas> { b }, error);
-				}, $"{mi.Name} surface {surface}", out bool noRoom)?[0];
-				_blasMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-				if (noRoom)
-					_noRoom.Add((mi.Mesh, surface));
-				else
-					_blasCache[(mi.Mesh, surface)] = blas; // null = can't be traced, don't retry
-			}
-			if (blas == null)
+			var key = (mi.Mesh, surface);
+			if (_noRoom.Contains(key))
 				continue;
-			AddMeshPiece(new MeshSource
+			int gen = _registerGen[mi];
+			int s = surface;
+			void Add(RCGIMeshBlas blas)
 			{
-				Alive = true,
-				Node = mi,
-				Surface = surface,
-				Blas = blas,
-				TwoSided = mi.HasMeta(RCGISN.rcgi_two_sided) && mi.GetMeta(RCGISN.rcgi_two_sided).AsBool(),
-				Albedo = TracedAlbedo(src),
-				Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
-				EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
-				Material = sm,
-				Transparent = transparent,
-				Transmit = transparent ? Transmittance(src) : default,
-			});
+				if (blas == null || !IsCurrent(mi, gen))
+					return;
+				AddMeshPiece(new MeshSource
+				{
+					Alive = true,
+					Node = mi,
+					Surface = s,
+					Blas = blas,
+					TwoSided = mi.HasMeta(RCGISN.rcgi_two_sided) && mi.GetMeta(RCGISN.rcgi_two_sided).AsBool(),
+					Albedo = TracedAlbedo(src),
+					Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
+					EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
+					Material = sm,
+					Transparent = transparent,
+					Transmit = transparent ? Transmittance(src) : default,
+				});
+				_structureChanged = true;
+			}
+			if (_blasCache.TryGetValue(key, out RCGIMeshBlas cached))
+				Add(cached);
+			else
+				// Built on a background task; the piece is added when it's done (FinishBlasJobs).
+				QueueBlas(key, () => RCGIMeshBlas.StartRigid(mi.Mesh, s), $"{mi.Name} surface {surface}",
+					pieces => _blasCache[key] = pieces.GetValueOrDefault(0), // null = can't be traced, don't retry
+					pieces => Add(pieces.GetValueOrDefault(0)));
 		}
 		if (whole != null)
 			DropWholeOverride(mi); // the per-surface GI materials take over
@@ -2278,6 +2284,7 @@ public partial class RCGI : Node
 	{
 		if (!_tracked.Remove(mi))
 			return;
+		_registerGen.Remove(mi); // a BVH still being built for it isn't added (IsCurrent)
 		if (_terrains.RemoveAll(t => t.Node == mi) > 0)
 			TerrainsChanged();
 		_structureChanged = true;
@@ -2398,10 +2405,10 @@ public partial class RCGI : Node
 	/// than MinBonePieceSize (or is a leaf, with MergeLeafBones) hands everything to its parent - if that
 	/// parent has its own triangles in this surface. Each bind maps to its final bone and that
 	/// bone's bind pose (from the skin, or derived from the skeleton rest for bones without one).
-	private Dictionary<int, (int Piece, Transform3D Space)> PlanBonePieces(Skeleton3D skeleton, Transform3D[] bindPoses,
+	private Dictionary<int, (int Piece, Transform3D Space)> PlanBonePieces(SkeletonRest skeleton, Transform3D[] bindPoses,
 		int[] bindBones, Transform3D meshToWorld, Dictionary<int, Aabb> bindBounds)
 	{
-		int boneCount = skeleton.GetBoneCount();
+		int boneCount = skeleton.Parent.Length;
 		var boneBox = new Dictionary<int, Aabb>();
 		int anyBind = -1;
 		foreach (var (bind, box) in bindBounds)
@@ -2412,14 +2419,14 @@ public partial class RCGI : Node
 			// World size at the rest pose, through the same chain skinning uses (node x bone pose x bind
 			// pose): mesh vertices aren't in the node's units (her armature is scaled 0.005; the bind
 			// poses scale back up), so meshToWorld alone made every piece ~200x too small.
-			Aabb w = (meshToWorld * skeleton.GetBoneGlobalRest(bone) * bindPoses[bind]) * box;
+			Aabb w = (meshToWorld * skeleton.GlobalRest[bone] * bindPoses[bind]) * box;
 			boneBox[bone] = boneBox.TryGetValue(bone, out Aabb have) ? have.Merge(w) : w;
 			anyBind = bind;
 		}
 		var plan = new Dictionary<int, (int, Transform3D)>();
 		if (anyBind < 0)
 			return plan;
-		_skinnedBones += boneBox.Count;
+		System.Threading.Interlocked.Add(ref _skinnedBones, boneBox.Count); // on a build task
 
 		// Deepest bones first, so a merged finger tip has reached the middle segment before that one is
 		// tested (with the tip's triangles included).
@@ -2427,7 +2434,7 @@ public partial class RCGI : Node
 		var order = new List<int>(boneCount);
 		for (int b = 0; b < boneCount; b++)
 		{
-			for (int p = skeleton.GetBoneParent(b); p >= 0; p = skeleton.GetBoneParent(p))
+			for (int p = skeleton.Parent[b]; p >= 0; p = skeleton.Parent[p])
 				depth[b]++;
 			order.Add(b);
 		}
@@ -2437,8 +2444,8 @@ public partial class RCGI : Node
 		var isLeaf = new bool[boneCount];
 		Array.Fill(isLeaf, true);
 		for (int b = 0; b < boneCount; b++)
-			if (skeleton.GetBoneParent(b) >= 0)
-				isLeaf[skeleton.GetBoneParent(b)] = false;
+			if (skeleton.Parent[b] >= 0)
+				isLeaf[skeleton.Parent[b]] = false;
 		// Only merge into a parent that has triangles of its own in this surface. Otherwise a piece would
 		// travel up through bones this mesh doesn't use (a hands-only mesh: forearm, upper arm, shoulder)
 		// and end up on a bone that moves nothing like it - both hands met in the spine as one rigid
@@ -2449,7 +2456,7 @@ public partial class RCGI : Node
 		{
 			foreach (int bone in order)
 			{
-				int parent = skeleton.GetBoneParent(bone);
+				int parent = skeleton.Parent[bone];
 				if (parent < 0 || !ownGeometry.Contains(parent) || !boneBox.TryGetValue(bone, out Aabb box))
 					continue;
 				Vector3 size = box.Size;
@@ -2461,7 +2468,7 @@ public partial class RCGI : Node
 				mergedInto[bone] = parent;
 			}
 		}
-		_skinnedPieces += boneBox.Count;
+		System.Threading.Interlocked.Add(ref _skinnedPieces, boneBox.Count);
 
 		// Bind pose of a bone without its own bind: Godot's bind poses are inverse(global rest) x M for a
 		// mesh-to-skeleton offset M shared by all binds; recover M from any bind.
@@ -2469,10 +2476,10 @@ public partial class RCGI : Node
 		for (int b = 0; b < bindPoses.Length; b++)
 			if (bindBones[b] >= 0 && !bindOfBone.ContainsKey(bindBones[b]))
 				bindOfBone[bindBones[b]] = b;
-		Transform3D offset = skeleton.GetBoneGlobalRest(bindBones[anyBind]) * bindPoses[anyBind];
+		Transform3D offset = skeleton.GlobalRest[bindBones[anyBind]] * bindPoses[anyBind];
 		Transform3D BindPoseOf(int bone) => bindOfBone.TryGetValue(bone, out int b)
 			? bindPoses[b]
-			: skeleton.GetBoneGlobalRest(bone).AffineInverse() * offset;
+			: skeleton.GlobalRest[bone].AffineInverse() * offset;
 
 		foreach (int bind in bindBounds.Keys)
 		{
@@ -2522,53 +2529,145 @@ public partial class RCGI : Node
 			}
 		}
 
-		if (!_skinnedCache.TryGetValue((mi.Mesh, surface, skin), out Dictionary<int, RCGIMeshBlas> pieces))
+		var key = (mi.Mesh, surface, skin);
+		if (_noRoom.Contains(key))
+			return;
+		int gen = _registerGen[mi];
+		void Add(Dictionary<int, RCGIMeshBlas> pieces)
 		{
-			if (_noRoom.Contains((mi.Mesh, surface, skin)))
+			if (!IsCurrent(mi, gen) || !IsInstanceValid(skeleton))
 				return;
-			long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-			// Piece sizes are measured at the rest pose through the skinning chain, so where the node
-			// stands doesn't matter; its scale does (and is shared by later instances of this mesh).
-			Transform3D meshToWorld = mi.GlobalTransform;
-			Dictionary<int, RCGIMeshBlas> built = null;
-			List<RCGIMeshBlas> fitted = BuildWithinCapacity(() =>
+			foreach (var (bone, blas) in pieces)
 			{
-				built = RCGIMeshBlas.BuildSkinned(mi.Mesh, surface,
-					bounds => PlanBonePieces(skeleton, bindPoses, bindBones, meshToWorld, bounds),
-					_blasNodeList, _triangleList, out string error);
-				return (built.Count > 0 ? new List<RCGIMeshBlas>(built.Values) : null, error);
-			}, $"{mi.Name} surface {surface}", out bool noRoom);
-			pieces = fitted != null ? built : [];
-			_blasMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-			if (noRoom)
-			{
-				_noRoom.Add((mi.Mesh, surface, skin));
-				return;
+				if (bone < 0 || bone >= skeleton.GetBoneCount())
+					continue;
+				if (!AddMeshPiece(new MeshSource
+				{
+					Alive = true,
+					Node = mi,
+					Surface = surface,
+					Blas = blas,
+					Skeleton = skeleton,
+					Bone = bone,
+					TwoSided = true,
+					Albedo = TracedAlbedo(src),
+					Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
+					EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
+					Material = sm,
+				}))
+					break;
 			}
-			_skinnedCache[(mi.Mesh, surface, skin)] = pieces;
+			_structureChanged = true;
 		}
-		foreach (var (bone, blas) in pieces)
+		if (_skinnedCache.TryGetValue(key, out Dictionary<int, RCGIMeshBlas> cached))
 		{
-			if (bone < 0 || bone >= skeleton.GetBoneCount())
-				continue;
-			if (!AddMeshPiece(new MeshSource
+			Add(cached);
+			return;
+		}
+		// Piece sizes are measured at the rest pose through the skinning chain, so where the node stands
+		// doesn't matter; its scale does (and is shared by later instances of this mesh). The skeleton's
+		// rest pose is copied here: the pieces are planned on the build's background task.
+		Transform3D meshToWorld = mi.GlobalTransform;
+		var rest = new SkeletonRest(skeleton);
+		QueueBlas(key, () => RCGIMeshBlas.StartSkinned(mi.Mesh, surface,
+				bounds => PlanBonePieces(rest, bindPoses, bindBones, meshToWorld, bounds)),
+			$"{mi.Name} surface {surface}", pieces => _skinnedCache[key] = pieces, Add);
+	}
+
+	/// A skeleton's bone hierarchy and rest poses, copied for use off the main thread.
+	private sealed class SkeletonRest
+	{
+		public readonly int[] Parent;
+		public readonly Transform3D[] GlobalRest;
+
+		public SkeletonRest(Skeleton3D skeleton)
+		{
+			int n = skeleton.GetBoneCount();
+			Parent = new int[n];
+			GlobalRest = new Transform3D[n];
+			for (int b = 0; b < n; b++)
 			{
-				Alive = true,
-				Node = mi,
-				Surface = surface,
-				Blas = blas,
-				Skeleton = skeleton,
-				Bone = bone,
-				TwoSided = true,
-				Albedo = TracedAlbedo(src),
-				Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
-				EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
-				Material = sm,
-			}))
-				return;
+				Parent[b] = skeleton.GetBoneParent(b);
+				GlobalRest[b] = skeleton.GetBoneGlobalRest(b);
+			}
 		}
 	}
 
+	// ---------------------------------------------------------------- background BVH builds
+
+	/// A mesh surface's BVH being built (RCGIMeshBlas.Job). Every registration that needs it while it runs
+	/// waits on the same job.
+	private sealed class BlasJob
+	{
+		public object Key;
+		public RCGIMeshBlas.Job Job;
+		public string What;
+		public Action<Dictionary<int, RCGIMeshBlas>> Cache;
+		public readonly List<Action<Dictionary<int, RCGIMeshBlas>>> Waiters = [];
+	}
+
+	private readonly List<BlasJob> _blasJobs = [];
+	private readonly Dictionary<object, BlasJob> _blasJobByKey = [];
+	private readonly Dictionary<MeshInstance3D, int> _registerGen = [];
+	private int _registerCount;
+
+	/// Whether `mi` is still tracked by the registration that numbered it `gen` (not removed, or removed
+	/// and added again, while its BVH was being built).
+	private bool IsCurrent(MeshInstance3D mi, int gen) =>
+		IsInstanceValid(mi) && _tracked.Contains(mi) && _registerGen.TryGetValue(mi, out int g) && g == gen;
+
+	/// Starts a BVH build (or joins the one running for `key`); `done` gets the result on the main thread.
+	private void QueueBlas(object key, Func<RCGIMeshBlas.Job> start, string what, Action<Dictionary<int, RCGIMeshBlas>> cache,
+		Action<Dictionary<int, RCGIMeshBlas>> done)
+	{
+		if (!_blasJobByKey.TryGetValue(key, out BlasJob job))
+		{
+			job = new BlasJob { Key = key, Job = start(), What = what, Cache = cache };
+			_blasJobs.Add(job);
+			_blasJobByKey[key] = job;
+		}
+		job.Waiters.Add(done);
+	}
+
+	/// Main thread, while no GI worker reads the scene: finished builds go into the shared buffers (in the
+	/// order they were started), and their waiting pieces are added. wait: finish all, waiting for them.
+	private void FinishBlasJobs(bool wait)
+	{
+		for (int i = 0; i < _blasJobs.Count;)
+		{
+			BlasJob j = _blasJobs[i];
+			if (!j.Job.IsCompleted)
+			{
+				if (!wait)
+				{
+					i++;
+					continue;
+				}
+				long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+				j.Job.Wait();
+				_blasMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+			}
+			_blasJobs.RemoveAt(i);
+			_blasJobByKey.Remove(j.Key);
+			Dictionary<int, RCGIMeshBlas> built = null;
+			List<RCGIMeshBlas> fitted = BuildWithinCapacity(() =>
+			{
+				built = j.Job.Append(_blasNodeList, _triangleList, out string error);
+				return (built.Count > 0 ? new List<RCGIMeshBlas>(built.Values) : null, error);
+			}, j.What, out bool noRoom);
+			if (noRoom)
+			{
+				_noRoom.Add(j.Key);
+				continue;
+			}
+			Dictionary<int, RCGIMeshBlas> pieces = fitted != null ? built : [];
+			j.Cache(pieces);
+			foreach (var done in j.Waiters)
+				done(pieces);
+			_snapFrame = ulong.MaxValue;
+			_pollAll = true;
+		}
+	}
 
 	private int _untracedTransparent;
 	private readonly Dictionary<string, Shader> _surfaceShaders = [];

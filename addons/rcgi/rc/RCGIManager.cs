@@ -404,7 +404,9 @@ public partial class RCGIManager : Node
 	private readonly Texture2Drd _irradianceTexture = new();
 	private readonly Texture2Drd _irradianceBlurTexture = new(); // RCGI.Blur: what the materials sample (rc_blur)
 	private readonly Texture2Drd _visibilityTexture = new();
-	private ImageTexture _probeDataTexture;
+	private readonly Texture2Drd _probeDataTexture = new(); // _probeTex: probe data for the materials
+	private Rid _probeTex;
+	private float[] _probeDataSent = []; // what the GPU has (UploadProbeData sends the rows that differ)
 	private float[] _regionTable = []; // vec4 array uniform, sent as a PackedFloat32Array (a PackedColorArray gets colour-converted)
 	/// Regions the material shader can read (rc_region_table: 4 vec4 each, a uniform array).
 	public const int MaxRegions = 16;
@@ -546,8 +548,7 @@ public partial class RCGIManager : Node
 
 	private void FinishStart()
 	{
-		_probeDataTexture = ImageTexture.CreateFromImage(Image.CreateFromData(
-			ProbeDataWidth, _probeData.Length / 4 / ProbeDataWidth, false, Image.Format.Rgbaf, RCGI.ToBytes(_probeData)));
+		_probeDataSent = (float[])_probeData.Clone(); // InitGpu's first upload
 		float[] regionTexels = PackRegionTexture();
 		_regionTable = new float[MaxRegions * 16];
 		Array.Copy(regionTexels, _regionTable, Math.Min(regionTexels.Length, _regionTable.Length));
@@ -1917,19 +1918,61 @@ public partial class RCGIManager : Node
 		return -1;
 	}
 
-	/// Probe data changed (RePlace): to the GPU buffer and the materials' texture.
+	/// Probe data changed (RePlace, scrolling, probes coming on): the rows of ProbeDataWidth probes that
+	/// differ from what the GPU has go to the buffer and the materials' texture (a staging texture copied
+	/// in place); the rest isn't sent. Compared here, on the caller's thread (the GI worker).
 	private void UploadProbeData()
 	{
-		byte[] bytes = RCGI.ToBytes(_probeData);
-		Rid buffer = _probeDataBuffer;
+		int rowFloats = ProbeDataWidth * 4, rows = _probeData.Length / rowFloats;
+		var ranges = new List<(int Row, byte[] Bytes)>();
+		ReadOnlySpan<float> now = _probeData, sent = _probeDataSent;
+		for (int r = 0; r < rows;)
+		{
+			if (now.Slice(r * rowFloats, rowFloats).SequenceEqual(sent.Slice(r * rowFloats, rowFloats)))
+			{
+				r++;
+				continue;
+			}
+			// A run of changed rows, bridging short unchanged gaps (fewer, larger copies).
+			int end = r + 1;
+			for (int gap = 0; end < rows && gap <= 4; end++)
+				gap = now.Slice(end * rowFloats, rowFloats).SequenceEqual(sent.Slice(end * rowFloats, rowFloats)) ? gap + 1 : 0;
+			while (end > r + 1 && now.Slice((end - 1) * rowFloats, rowFloats).SequenceEqual(sent.Slice((end - 1) * rowFloats, rowFloats)))
+				end--;
+			var bytes = new byte[(end - r) * rowFloats * 4];
+			Buffer.BlockCopy(_probeData, r * rowFloats * 4, bytes, 0, bytes.Length);
+			ranges.Add((r, bytes));
+			r = end;
+		}
+		if (ranges.Count == 0)
+			return;
+		Array.Copy(_probeData, _probeDataSent, _probeData.Length);
 		RenderThread(() =>
 		{
-			if (_rd != null && buffer.IsValid)
-				_rd.BufferUpdate(buffer, 0, (uint)bytes.Length, bytes);
+			if (_rd == null || !_probeDataBuffer.IsValid || !_probeTex.IsValid)
+				return;
+			foreach (var (row, bytes) in ranges)
+			{
+				int n = bytes.Length / (rowFloats * 4);
+				_rd.BufferUpdate(_probeDataBuffer, (uint)(row * rowFloats * 4), (uint)bytes.Length, bytes);
+				Rid staging = _rd.TextureCreate(ProbeTextureFormat(n, staging: true), new RDTextureView(), [bytes]);
+				_rd.TextureCopy(staging, _probeTex, Vector3.Zero, new Vector3(0, row, 0), new Vector3(ProbeDataWidth, n, 1), 0, 0, 0, 0);
+				_rd.FreeRid(staging);
+			}
 		});
-		Image image = Image.CreateFromData(ProbeDataWidth, _probeData.Length / 4 / ProbeDataWidth, false, Image.Format.Rgbaf, bytes);
-		OnMain(() => _probeDataTexture?.Update(image));
 	}
+
+	private static RDTextureFormat ProbeTextureFormat(int rows, bool staging) => new()
+	{
+		Format = RenderingDevice.DataFormat.R32G32B32A32Sfloat,
+		TextureType = RenderingDevice.TextureType.Type2D,
+		Width = ProbeDataWidth,
+		Height = (uint)rows,
+		UsageBits = staging
+			? RenderingDevice.TextureUsageBits.CanCopyFromBit | RenderingDevice.TextureUsageBits.CanUpdateBit
+			: RenderingDevice.TextureUsageBits.SamplingBit | RenderingDevice.TextureUsageBits.CanCopyToBit
+				| RenderingDevice.TextureUsageBits.CanUpdateBit,
+	};
 
 	private readonly List<Aabb> _emitterChanges = [];
 	private readonly Stack<int> _freeSlots = new(); // unused irradiance / visibility atlas slots
@@ -2993,8 +3036,11 @@ public partial class RCGIManager : Node
 		_cascadeBuffer = _rd.StorageBufferCreate((uint)cascadeBytes.Length, cascadeBytes);
 		byte[] regionBytes = RCGI.ToBytes(PackRegionBuffer());
 		_regionBuffer = _rd.StorageBufferCreate((uint)regionBytes.Length, regionBytes);
-		byte[] probeBytes = RCGI.ToBytes(_probeData);
+		byte[] probeBytes = RCGI.ToBytes(_probeDataSent);
 		_probeDataBuffer = _rd.StorageBufferCreate((uint)probeBytes.Length, probeBytes);
+		_probeTex = _rd.TextureCreate(ProbeTextureFormat(_probeDataSent.Length / 4 / ProbeDataWidth, staging: false),
+			new RDTextureView(), [probeBytes]);
+		_probeDataTexture.TextureRdRid = _probeTex;
 		// Scene geometry and lights: sized by their data, grown by Dispatch when it outgrows them (Grow).
 		// The first upload is complete: the scene's versions start ahead of ours.
 		_geoCaps = new uint[GeoBuffers];
@@ -3682,6 +3728,7 @@ public partial class RCGIManager : Node
 		_irradianceTexture.TextureRdRid = new Rid();
 		_irradianceBlurTexture.TextureRdRid = new Rid();
 		_visibilityTexture.TextureRdRid = new Rid();
+		_probeDataTexture.TextureRdRid = new Rid();
 		if (_rd == null)
 			return;
 		foreach (Rid rid in AllRids())
@@ -3700,7 +3747,7 @@ public partial class RCGIManager : Node
 		_brickOfProbeBuffer, _brickChangeBuffer,
 		_hitBuffer, _directBuffer,
 		_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer, _brickRayBuffer,
-		_irrTex, _irrBlurTex, _blurTmpA, _blurTmpB, _visTex, _emitTex, _linearSampler, _nearestSampler,
+		_irrTex, _irrBlurTex, _blurTmpA, _blurTmpB, _visTex, _emitTex, _probeTex, _linearSampler, _nearestSampler,
 	];
 
 	public override void _ExitTree()
@@ -3712,6 +3759,7 @@ public partial class RCGIManager : Node
 		_irradianceTexture.TextureRdRid = new Rid();
 		_irradianceBlurTexture.TextureRdRid = new Rid();
 		_visibilityTexture.TextureRdRid = new Rid();
+		_probeDataTexture.TextureRdRid = new Rid();
 		RenderingDevice rd = _rd;
 		_rd = null;
 		if (rd == null)
