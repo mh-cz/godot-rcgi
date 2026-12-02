@@ -41,7 +41,6 @@ public partial class RCGI : Node
 	private QualityLevel _quality = QualityLevel.High;
 
 	public enum VolumeSetupMode { RoomVolumes, CameraVolume }
-	public enum GiResolutionMode { Full, Half, Third, Quarter }
 	public enum ProbesInGeometryMode { Push, TurnOff }
 	public enum ShowBricksMode { Off, Level0, AllLevels }
 	// Shadows: own copies of the engine enums without their "Max" entry, which the inspector would offer
@@ -187,12 +186,12 @@ public partial class RCGI : Node
 	/// relative to the brighter of the two: 0.5 = up to 2x, 0.75 = up to 4x. Keeps shadow edges and
 	/// light boundaries sharp while still smoothing the probe grid's steps. 1 = no limit.
 	[Export(PropertyHint.Range, "0.05,1,0.05")] public float BlurMaxDifference = 0.8f;
-	/// Resolution the GI is looked up at on screen: Full = every pixel (as before), Half / Third / Quarter
-	/// = once per 2x2 / 3x3 / 4x4 pixels, upsampled by the materials from samples on their own surface
-	/// (same depth and facing). Where none matches - edges, thin things, glass - a pixel looks the GI up
-	/// itself. Indirect light changes slowly across a surface, so Half is nearly indistinguishable; the
-	/// lookup was the biggest per-frame cost of the GI (about 4x less at Half).
-	[Export] public GiResolutionMode GiResolution = GiResolutionMode.Half;
+	/// How finely the GI is looked up on screen: once per N x N pixels - 1 = every pixel, 2 = half
+	/// resolution, 3 = a third, 4 = a quarter... The materials upsample it from samples on their own surface
+	/// (same depth and facing); where none matches - edges, thin things, glass - a pixel looks the GI up
+	/// itself. Indirect light changes slowly across a surface, so even 4 is hard to tell from 1, while the
+	/// lookup was the biggest per-frame cost of the GI. Higher values soften GI detail on small objects.
+	[Export(PropertyHint.Range, "1,8,1")] public int GiResolution = 2;
 	/// Contact shadows: short shadows where objects meet (a box on the floor, feet, a shelf on a wall) that
 	/// the lights' shadow maps are too coarse or too biased to show. Screen-space, from the depth buffer,
 	/// for the 4 strongest shadow-casting lights at the camera (in the game and the RCGI preview).
@@ -1981,11 +1980,11 @@ public partial class RCGI : Node
 	private int _screenGiScale;
 	private RCGIScreenGi.Inputs _screenGiInputs;
 
-	/// RCGIScreenGi attached to the camera(s) while GiResolution is below Full and the materials use the
+	/// RCGIScreenGi attached to the camera(s) while GiResolution is above 1 and the materials use the
 	/// GI, fed the materials' GI inputs (textures, region table, biases) whenever they change.
 	private void UpdateScreenGi()
 	{
-		int scale = GiResolution switch { GiResolutionMode.Half => 2, GiResolutionMode.Third => 3, GiResolutionMode.Quarter => 4, _ => 1 };
+		int scale = Mathf.Clamp(GiResolution, 1, 8);
 		if (scale == 1 || EffectiveMode != ModeRc)
 		{
 			DetachScreenGi();
