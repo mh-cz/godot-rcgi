@@ -200,6 +200,11 @@ public partial class RCGI : Node
 	/// How far (m) contact shadows reach from the shadowed surface towards the light. Longer catches
 	/// bigger gaps but costs more and shows more screen-space errors (things just off screen cast none).
 	[Export(PropertyHint.Range, "0.05,2,0.05,or_greater,suffix:m")] public float ContactShadowLength = 0.3f;
+	/// Contact shadows computed once per N x N pixels (1 = every pixel, 2 = half resolution...), upsampled
+	/// by the materials from samples on their own surface. Higher = cheaper, slightly softer.
+	[Export(PropertyHint.Range, "1,4,1")] public int ContactShadowResolution = 2;
+	/// Steps marched towards each light per pixel. Fewer = cheaper; too few can step over thin occluders.
+	[Export(PropertyHint.Range, "2,32,1")] public int ContactShadowSteps = 8;
 	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
 	/// Keep them below half the thinnest wall's thickness.
 	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.13f;
@@ -1831,6 +1836,7 @@ public partial class RCGI : Node
 	private readonly float[] _contactLights = new float[16];
 	private readonly List<(float Score, Light3D Light)> _contactCandidates = [];
 	private bool _contactOn;
+	private int _contactScale;
 
 	/// Contact shadows (RCGIContactShadows): attached to the camera(s) while ContactShadows > 0, fed the
 	/// 4 strongest shadow-casting lights at the camera every frame.
@@ -1889,11 +1895,20 @@ public partial class RCGI : Node
 			reach[k] = l is OmniLight3D om ? om.OmniRange : l is SpotLight3D sl ? sl.SpotRange : 1e9f;
 		}
 		_contact.SetLights(lights, ranges, reach, Mathf.Clamp(ContactShadows, 0f, 1f), Mathf.Max(0.2f, ContactShadowLength));
+		_contact.SetQuality(ContactShadowResolution, ContactShadowSteps);
 		_contact.UpdateTextures();
+		if (_contactOn && _contactScale != Math.Clamp(ContactShadowResolution, 1, 4))
+		{
+			_contactScale = Math.Clamp(ContactShadowResolution, 1, 4);
+			SetMaterialParam(RCGISN.rcgi_contact_scale, _contactScale);
+		}
 		if (!_contactOn && _contact.Ready)
 		{
 			_contactOn = true;
 			SetMaterialParam(RCGISN.rcgi_contact_mask, _contact.Mask);
+			SetMaterialParam(RCGISN.rcgi_contact_mask_depth, _contact.MaskDepth);
+			_contactScale = Math.Clamp(ContactShadowResolution, 1, 4);
+			SetMaterialParam(RCGISN.rcgi_contact_scale, _contactScale);
 			SetMaterialParam(RCGISN.rcgi_contact_on, true);
 		}
 		if (_contactOn && !_contactLights.AsSpan().SequenceEqual(lights))
@@ -1971,6 +1986,7 @@ public partial class RCGI : Node
 			_contactOn = false;
 			SetMaterialParam(RCGISN.rcgi_contact_on, false);
 			SetMaterialParam(RCGISN.rcgi_contact_mask, new Variant()); // see DetachScreenGi
+			SetMaterialParam(RCGISN.rcgi_contact_mask_depth, new Variant());
 			Array.Clear(_contactLights);
 		}
 	}

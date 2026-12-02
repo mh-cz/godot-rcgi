@@ -7,6 +7,9 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1, rgba8) uniform restrict writeonly image2D mask;
+// At reduced resolution (RCGI.ContactShadowResolution): the view depth of each sample, for the materials'
+// depth-aware upsampling (rcgi_surface).
+layout(set = 0, binding = 3, r16f) uniform restrict writeonly image2D mask_depth;
 
 layout(set = 0, binding = 2, std140) uniform Params {
 	mat4 proj; // camera projection as the renderer uses it: view z < 0 in front, ndc z = depth buffer value
@@ -14,11 +17,11 @@ layout(set = 0, binding = 2, std140) uniform Params {
 	vec4 lights[4]; // view space: xyz position (w = 1, point / spot) or direction to the light (w = 2); w = 0 unused
 	vec4 ranges; // per light: how far to march (m), already capped by the light's distance for points
 	vec4 reach; // per light: its range (m) - beyond it the light adds nothing, so nothing to shadow
-	vec4 misc; // x strength (0..1), y thickness (m), z width, w height
+	vec4 misc; // x strength (0..1), y thickness (m), z width, w height (full resolution)
+	ivec4 info; // x scale (full-res pixels per mask pixel), y march steps
 }
 p;
 
-const int STEPS = 14;
 
 // View-space z of depth buffer value d (= ndc z for this projection).
 float view_z(float d) {
@@ -49,14 +52,18 @@ float depth_at(ivec2 px) {
 }
 
 void main() {
-	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 size = ivec2(p.misc.zw);
-	if (any(greaterThanEqual(px, size))) {
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(q, imageSize(mask)))) {
 		return;
 	}
+	ivec2 size = ivec2(p.misc.zw);
+	int scale = max(p.info.x, 1);
+	int steps = max(p.info.y, 1);
+	ivec2 px = min(q * scale + scale / 2, size - 1); // the block's centre pixel
 	float d = depth_at(px);
 	if (d <= 0.0) {
-		imageStore(mask, px, vec4(1.0)); // sky
+		imageStore(mask, q, vec4(1.0)); // sky
+		imageStore(mask_depth, q, vec4(0.0));
 		return;
 	}
 	vec2 c = vec2(px) + 0.5;
@@ -68,8 +75,9 @@ void main() {
 		vec4 light = p.lights[k];
 		reached = reached || light.w == 2.0 || (light.w == 1.0 && distance(light.xyz, P) < p.reach[k]);
 	}
+	imageStore(mask_depth, q, vec4(-P.z));
 	if (!reached) {
-		imageStore(mask, px, vec4(1.0));
+		imageStore(mask, q, vec4(1.0));
 		return;
 	}
 	// Normal from the depth buffer: of the two neighbours per axis, the one on the same surface
@@ -111,9 +119,9 @@ void main() {
 		// beside a pillar towards a lamp behind it) lands behind its front face too, just deeper. Real
 		// contact enters the object right behind that face, so only a thin shell counts: a few cm
 		// (more far away, where depth is coarser) plus what one step can cover in depth.
-		float shell = min(thickness, 0.03 + 0.004 * dist + abs(L.z) * len / float(STEPS) * 1.5);
-		for (int i = 0; i < STEPS; i++) {
-			float s = (float(i) + jitter) / float(STEPS);
+		float shell = min(thickness, 0.03 + 0.004 * dist + abs(L.z) * len / float(steps) * 1.5);
+		for (int i = 0; i < steps; i++) {
+			float s = (float(i) + jitter) / float(steps);
 			vec3 q = start + L * (s * len);
 			if (q.z >= -0.01) {
 				break; // behind the camera
@@ -134,5 +142,5 @@ void main() {
 			}
 		}
 	}
-	imageStore(mask, px, lit);
+	imageStore(mask, q, lit);
 }

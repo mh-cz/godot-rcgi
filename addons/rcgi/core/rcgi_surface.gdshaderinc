@@ -36,6 +36,8 @@ uniform float rcgi_capsule_strength = 1.0;
 // (Reading the depth texture here would move these materials out of the opaque pass.)
 uniform bool rcgi_contact_on = false;
 uniform sampler2D rcgi_contact_mask : filter_nearest, repeat_disable, hint_default_white;
+uniform sampler2D rcgi_contact_mask_depth : filter_nearest, repeat_disable; // view depth per mask sample
+uniform int rcgi_contact_scale = 1; // full-res pixels per mask pixel (RCGI.ContactShadowResolution)
 uniform vec4 rcgi_contact_lights[4];
 uniform bool rcgi_capsule_receive = true; // false on skeleton meshes' own materials // 1 = show only the GI (indirect) light; 2 = RC region map (colour = region share)
 
@@ -124,10 +126,33 @@ void vertex() {
 void fragment() {
 	v_contact = vec4(1.0);
 	if (rcgi_contact_on) {
-		ivec2 px = ivec2(FRAGCOORD.xy);
 		ivec2 ts = textureSize(rcgi_contact_mask, 0);
-		if (ts == ivec2(VIEWPORT_SIZE) && px.x < ts.x && px.y < ts.y) {
-			v_contact = texelFetch(rcgi_contact_mask, px, 0); // from another viewport's size: unused
+		int cs = max(rcgi_contact_scale, 1);
+		// From another viewport's size: unused.
+		if (abs(ts.x * cs - int(VIEWPORT_SIZE.x)) < cs && abs(ts.y * cs - int(VIEWPORT_SIZE.y)) < cs) {
+			if (cs == 1) {
+				v_contact = texelFetch(rcgi_contact_mask, ivec2(FRAGCOORD.xy), 0);
+			} else {
+				// The 4 mask samples around this pixel, bilinear, from this pixel's own surface only (depth
+				// within a few percent); none on it = no contact shadow here.
+				vec2 lp = FRAGCOORD.xy / float(cs) - 0.5;
+				ivec2 b = ivec2(floor(lp));
+				vec2 f = lp - vec2(b);
+				float z = -VERTEX.z;
+				vec4 sum = vec4(0.0);
+				float wsum = 0.0;
+				for (int i = 0; i < 4; i++) {
+					ivec2 o = ivec2(i & 1, i >> 1);
+					ivec2 q = clamp(b + o, ivec2(0), ts - 1);
+					float dz = abs(texelFetch(rcgi_contact_mask_depth, q, 0).r - z) / max(z, 1e-3);
+					float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y) * clamp(1.0 - dz / 0.03, 0.0, 1.0);
+					sum += texelFetch(rcgi_contact_mask, q, 0) * w;
+					wsum += w;
+				}
+				if (wsum > 1e-3) {
+					v_contact = sum / wsum;
+				}
+			}
 		}
 	}
 	vec4 tex = texture(albedo_texture, UV);

@@ -14,6 +14,8 @@ public partial class RCGIContactShadows : CompositorEffect
 {
 	/// What the materials sample (its RID is set on the render thread once the mask exists).
 	public readonly Texture2Drd Mask = new();
+	/// View depth of each mask sample (reduced resolution: the materials upsample by it).
+	public readonly Texture2Drd MaskDepth = new();
 	/// The mask exists: the materials may be given Mask (with no texture behind it they fail to draw).
 	public bool Ready => _maskTex.IsValid;
 
@@ -23,13 +25,14 @@ public partial class RCGIContactShadows : CompositorEffect
 	private volatile float[] _ranges = new float[4];
 	private volatile float[] _reach = new float[4];
 	private volatile float _strength, _thickness = 0.3f;
+	private volatile int _scale = 1, _steps = 8;
 
 	private RenderingDevice _rd;
-	private Rid _shader, _pipeline, _maskTex, _params, _sampler;
+	private Rid _shader, _pipeline, _maskTex, _depthTex, _params, _sampler;
 	private Vector2I _maskSize;
 	private bool _failed, _released;
 	private Godot.Collections.Array<RDUniform> _uniforms;
-	private Rid _boundDepth, _boundMask;
+	private Rid _boundDepth, _boundMask, _boundMaskDepth;
 
 	public RCGIContactShadows()
 	{
@@ -49,19 +52,31 @@ public partial class RCGIContactShadows : CompositorEffect
 		{
 			if (_released || _rd == null || (want == _maskSize && _maskTex.IsValid))
 				return;
-			Rid old = _maskTex;
-			_maskTex = _rd.TextureCreate(new RDTextureFormat
-			{
-				Format = RenderingDevice.DataFormat.R8G8B8A8Unorm,
-				Width = (uint)want.X,
-				Height = (uint)want.Y,
-				UsageBits = RenderingDevice.TextureUsageBits.SamplingBit | RenderingDevice.TextureUsageBits.StorageBit
-					| RenderingDevice.TextureUsageBits.CanUpdateBit,
-			}, new RDTextureView());
+			Rid old = _maskTex, oldDepth = _depthTex;
+			_maskTex = Create(want, RenderingDevice.DataFormat.R8G8B8A8Unorm);
+			_depthTex = Create(want, RenderingDevice.DataFormat.R16Sfloat);
 			_maskSize = want;
 			Mask.TextureRdRid = _maskTex;
+			MaskDepth.TextureRdRid = _depthTex;
 			RetireLater(old);
+			RetireLater(oldDepth);
 		}));
+	}
+
+	private Rid Create(Vector2I size, RenderingDevice.DataFormat format) => _rd.TextureCreate(new RDTextureFormat
+	{
+		Format = format,
+		Width = (uint)size.X,
+		Height = (uint)size.Y,
+		UsageBits = RenderingDevice.TextureUsageBits.SamplingBit | RenderingDevice.TextureUsageBits.StorageBit
+			| RenderingDevice.TextureUsageBits.CanUpdateBit,
+	}, new RDTextureView());
+
+	/// Mask resolution (full-res pixels per mask pixel, 1-4) and march steps per light.
+	public void SetQuality(int scale, int steps)
+	{
+		_scale = Math.Clamp(scale, 1, 4);
+		_steps = Math.Clamp(steps, 1, 64);
 	}
 
 	/// reach: each light's range (m; directional lights: any), beyond which it isn't marched towards.
@@ -87,16 +102,18 @@ public partial class RCGIContactShadows : CompositorEffect
 		Vector2I size = buffers.GetInternalSize();
 		if (size.X <= 0 || size.Y <= 0)
 			return;
-		if (size != _maskSize || !_maskTex.IsValid)
+		int scale = _scale;
+		var low = new Vector2I((size.X + scale - 1) / scale, (size.Y + scale - 1) / scale);
+		if (low != _maskSize || !_maskTex.IsValid)
 		{
-			_wantedSize = size; // made before the next frame (UpdateTextures; see RCGIScreenGi)
+			_wantedSize = low; // made before the next frame (UpdateTextures; see RCGIScreenGi)
 			return;
 		}
 
 		// Lights to view space.
 		Transform3D toView = data.GetCamTransform().AffineInverse();
 		float[] world = _lights, ranges = _ranges, reach = _reach;
-		var f = new float[16 + 16 + 4 + 4 + 4];
+		var f = new float[16 + 16 + 4 + 4 + 4 + 4];
 		Projection proj = data.GetViewProjection(0);
 		for (int c = 0; c < 4; c++)
 		{
@@ -118,6 +135,8 @@ public partial class RCGIContactShadows : CompositorEffect
 		f[43] = size.Y;
 		byte[] bytes = new byte[f.Length * 4];
 		Buffer.BlockCopy(f, 0, bytes, 0, bytes.Length);
+		BitConverter.TryWriteBytes(bytes.AsSpan(44 * 4), scale); // ivec4 info
+		BitConverter.TryWriteBytes(bytes.AsSpan(45 * 4), _steps);
 		if (!_params.IsValid)
 			_params = _rd.UniformBufferCreate((uint)bytes.Length, bytes);
 		else
@@ -126,10 +145,11 @@ public partial class RCGIContactShadows : CompositorEffect
 		// The uniform descriptions are built once and only re-pointed when a texture changes: new RDUniform
 		// objects every frame piled up as C# wrappers until a GC (thousands reported leaked at exit).
 		Rid depth = buffers.GetDepthLayer(0);
-		if (_uniforms == null || depth != _boundDepth || _maskTex != _boundMask)
+		if (_uniforms == null || depth != _boundDepth || _maskTex != _boundMask || _depthTex != _boundMaskDepth)
 		{
 			_boundDepth = depth;
 			_boundMask = _maskTex;
+			_boundMaskDepth = _depthTex;
 			var depthU = new RDUniform { UniformType = RenderingDevice.UniformType.SamplerWithTexture, Binding = 0 };
 			depthU.AddId(_sampler);
 			depthU.AddId(depth);
@@ -137,14 +157,16 @@ public partial class RCGIContactShadows : CompositorEffect
 			maskU.AddId(_maskTex);
 			var paramsU = new RDUniform { UniformType = RenderingDevice.UniformType.UniformBuffer, Binding = 2 };
 			paramsU.AddId(_params);
-			_uniforms = [depthU, maskU, paramsU];
+			var maskDepthU = new RDUniform { UniformType = RenderingDevice.UniformType.Image, Binding = 3 };
+			maskDepthU.AddId(_depthTex);
+			_uniforms = [depthU, maskU, paramsU, maskDepthU];
 		}
 		Rid set = UniformSetCacheRD.GetCache(_shader, 0, _uniforms);
 
 		long list = _rd.ComputeListBegin();
 		_rd.ComputeListBindComputePipeline(list, _pipeline);
 		_rd.ComputeListBindUniformSet(list, set, 0);
-		_rd.ComputeListDispatch(list, (uint)((size.X + 7) / 8), (uint)((size.Y + 7) / 8), 1);
+		_rd.ComputeListDispatch(list, (uint)((low.X + 7) / 8), (uint)((low.Y + 7) / 8), 1);
 		_rd.ComputeListEnd();
 	}
 
@@ -208,10 +230,11 @@ public partial class RCGIContactShadows : CompositorEffect
 			return;
 		_released = true;
 		Mask.TextureRdRid = new Rid();
+		MaskDepth.TextureRdRid = new Rid();
 		RenderingDevice rd = _rd;
-		Rid[] rids = [_maskTex, _params, _pipeline, _shader, _sampler, .. _retired.ConvertAll(r => r.Tex)];
+		Rid[] rids = [_maskTex, _depthTex, _params, _pipeline, _shader, _sampler, .. _retired.ConvertAll(r => r.Tex)];
 		_retired.Clear();
-		_maskTex = _params = _pipeline = _shader = _sampler = new Rid();
+		_maskTex = _depthTex = _params = _pipeline = _shader = _sampler = new Rid();
 		_uniforms = null;
 		if (rd == null)
 			return;
