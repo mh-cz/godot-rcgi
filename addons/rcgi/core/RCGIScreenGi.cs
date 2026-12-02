@@ -41,6 +41,30 @@ public partial class RCGIScreenGi : CompositorEffect
 
 	public void SetInputs(Inputs inputs) => _in = inputs;
 
+	private Vector2I _wantedSize; // what the last frame needed (render thread), made by UpdateTextures
+
+	/// Main thread, once per frame: if a frame needed textures of another size, they are made now - on the
+	/// render thread before the next frame draws - and the materials are pointed at them.
+	public void UpdateTextures()
+	{
+		Vector2I want = _wantedSize;
+		if (_released || want == Vector2I.Zero || (want == _lowSize && _giTex.IsValid))
+			return;
+		RenderingServer.CallOnRenderThread(Callable.From(() =>
+		{
+			if (_released || _rd == null || (want == _lowSize && _giTex.IsValid))
+				return;
+			Rid oldGi = _giTex, oldN = _nTex;
+			_giTex = Create(want, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
+			_nTex = Create(want, RenderingDevice.DataFormat.R8G8B8A8Unorm);
+			_lowSize = want;
+			Gi.TextureRdRid = _giTex;
+			Normals.TextureRdRid = _nTex;
+			RetireLater(oldGi);
+			RetireLater(oldN);
+		}));
+	}
+
 	public override void _RenderCallback(int effectCallbackType, RenderData renderData)
 	{
 		if (effectCallbackType != (int)EffectCallbackTypeEnum.PreOpaque || _failed || _released || _in is not Inputs inp)
@@ -50,6 +74,7 @@ public partial class RCGIScreenGi : CompositorEffect
 		if (renderData.GetRenderSceneBuffers() is not RenderSceneBuffersRD buffers || renderData.GetRenderSceneData() is not RenderSceneData data)
 			return;
 		_rd ??= RenderingServer.GetRenderingDevice();
+		FreeRetired();
 		if (!_shader.IsValid && !Compile())
 			return;
 		Vector2I size = buffers.GetInternalSize();
@@ -59,16 +84,10 @@ public partial class RCGIScreenGi : CompositorEffect
 		var low = new Vector2I((size.X + scale - 1) / scale, (size.Y + scale - 1) / scale);
 		if (low != _lowSize || !_giTex.IsValid)
 		{
-			Rid oldGi = _giTex, oldN = _nTex; // freed after the materials point at the new ones
-			_giTex = Create(low, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
-			_nTex = Create(low, RenderingDevice.DataFormat.R8G8B8A8Unorm);
-			_lowSize = low;
-			Gi.TextureRdRid = _giTex;
-			Normals.TextureRdRid = _nTex;
-			if (oldGi.IsValid)
-				_rd.FreeRid(oldGi);
-			if (oldN.IsValid)
-				_rd.FreeRid(oldN);
+			// Made at the start of the next frame (UpdateTextures), not here in the middle of drawing one:
+			// replaced while a frame draws, the materials' bindings to them broke for good (editor).
+			_wantedSize = low;
+			return;
 		}
 		Rid normal = buffers.HasTexture("forward_clustered", "normal_roughness")
 			? buffers.GetTexture("forward_clustered", "normal_roughness") : new Rid();
@@ -147,6 +166,33 @@ public partial class RCGIScreenGi : CompositorEffect
 			| RenderingDevice.TextureUsageBits.CanUpdateBit,
 	}, new RDTextureView());
 
+	// Textures replaced (new size) are freed a few frames later, not at once: the materials' bindings for
+	// the frame being drawn still use them, and freeing a texture kills every binding that uses it -
+	// materials then failed to draw ("uniforms were never supplied for set 3") until rebound.
+	private readonly System.Collections.Generic.List<(Rid Tex, int Frames)> _retired = [];
+
+	private void RetireLater(Rid tex)
+	{
+		if (tex.IsValid)
+			_retired.Add((tex, 3));
+	}
+
+	private void FreeRetired()
+	{
+		for (int i = _retired.Count - 1; i >= 0; i--)
+		{
+			var (tex, frames) = _retired[i];
+			if (frames > 0)
+			{
+				_retired[i] = (tex, frames - 1);
+				continue;
+			}
+			if (tex.IsValid)
+				_rd.FreeRid(tex);
+			_retired.RemoveAt(i);
+		}
+	}
+
 	private bool Compile()
 	{
 		string src = "#version 450\n" + FileAccess.GetFileAsString(RCGIPaths.Core + "/rcgi_screen_gi.comp");
@@ -187,7 +233,8 @@ public partial class RCGIScreenGi : CompositorEffect
 		Gi.TextureRdRid = new Rid();
 		Normals.TextureRdRid = new Rid();
 		RenderingDevice rd = _rd;
-		Rid[] rids = [_giTex, _nTex, _params, _pipeline, _shader, _nearest, _linear];
+		Rid[] rids = [_giTex, _nTex, _params, _pipeline, _shader, _nearest, _linear, .. _retired.ConvertAll(r => r.Tex)];
+		_retired.Clear();
 		_giTex = _nTex = _params = _pipeline = _shader = _nearest = _linear = new Rid();
 		_uniforms = null;
 		if (rd == null)

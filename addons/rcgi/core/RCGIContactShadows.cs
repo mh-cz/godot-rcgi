@@ -36,6 +36,33 @@ public partial class RCGIContactShadows : CompositorEffect
 		AccessResolvedDepth = true;
 	}
 
+	private Vector2I _wantedSize;
+
+	/// Main thread, once per frame: a mask of the size the last frame needed, made before the next one draws.
+	public void UpdateTextures()
+	{
+		Vector2I want = _wantedSize;
+		if (_released || want == Vector2I.Zero || (want == _maskSize && _maskTex.IsValid))
+			return;
+		RenderingServer.CallOnRenderThread(Callable.From(() =>
+		{
+			if (_released || _rd == null || (want == _maskSize && _maskTex.IsValid))
+				return;
+			Rid old = _maskTex;
+			_maskTex = _rd.TextureCreate(new RDTextureFormat
+			{
+				Format = RenderingDevice.DataFormat.R8G8B8A8Unorm,
+				Width = (uint)want.X,
+				Height = (uint)want.Y,
+				UsageBits = RenderingDevice.TextureUsageBits.SamplingBit | RenderingDevice.TextureUsageBits.StorageBit
+					| RenderingDevice.TextureUsageBits.CanUpdateBit,
+			}, new RDTextureView());
+			_maskSize = want;
+			Mask.TextureRdRid = _maskTex;
+			RetireLater(old);
+		}));
+	}
+
 	public void SetLights(float[] worldLights, float[] ranges, float strength, float thickness)
 	{
 		_lights = worldLights;
@@ -51,6 +78,7 @@ public partial class RCGIContactShadows : CompositorEffect
 		if (renderData.GetRenderSceneBuffers() is not RenderSceneBuffersRD buffers || renderData.GetRenderSceneData() is not RenderSceneData data)
 			return;
 		_rd ??= RenderingServer.GetRenderingDevice();
+		FreeRetired();
 		if (!_shader.IsValid && !Compile())
 			return;
 		Vector2I size = buffers.GetInternalSize();
@@ -58,19 +86,8 @@ public partial class RCGIContactShadows : CompositorEffect
 			return;
 		if (size != _maskSize || !_maskTex.IsValid)
 		{
-			Rid old = _maskTex; // freed after the materials point at the new one (never at nothing)
-			_maskTex = _rd.TextureCreate(new RDTextureFormat
-			{
-				Format = RenderingDevice.DataFormat.R8G8B8A8Unorm,
-				Width = (uint)size.X,
-				Height = (uint)size.Y,
-				UsageBits = RenderingDevice.TextureUsageBits.SamplingBit | RenderingDevice.TextureUsageBits.StorageBit
-					| RenderingDevice.TextureUsageBits.CanUpdateBit,
-			}, new RDTextureView());
-			_maskSize = size;
-			Mask.TextureRdRid = _maskTex;
-			if (old.IsValid)
-				_rd.FreeRid(old);
+			_wantedSize = size; // made before the next frame (UpdateTextures; see RCGIScreenGi)
+			return;
 		}
 
 		// Lights to view space.
@@ -127,6 +144,33 @@ public partial class RCGIContactShadows : CompositorEffect
 		_rd.ComputeListEnd();
 	}
 
+	// Textures replaced (new size) are freed a few frames later, not at once: the materials' bindings for
+	// the frame being drawn still use them, and freeing a texture kills every binding that uses it -
+	// materials then failed to draw ("uniforms were never supplied for set 3") until rebound.
+	private readonly System.Collections.Generic.List<(Rid Tex, int Frames)> _retired = [];
+
+	private void RetireLater(Rid tex)
+	{
+		if (tex.IsValid)
+			_retired.Add((tex, 3));
+	}
+
+	private void FreeRetired()
+	{
+		for (int i = _retired.Count - 1; i >= 0; i--)
+		{
+			var (tex, frames) = _retired[i];
+			if (frames > 0)
+			{
+				_retired[i] = (tex, frames - 1);
+				continue;
+			}
+			if (tex.IsValid)
+				_rd.FreeRid(tex);
+			_retired.RemoveAt(i);
+		}
+	}
+
 	private bool Compile()
 	{
 		string src = "#version 450\n" + FileAccess.GetFileAsString(RCGIPaths.Core + "/rcgi_contact.comp");
@@ -161,7 +205,8 @@ public partial class RCGIContactShadows : CompositorEffect
 		_released = true;
 		Mask.TextureRdRid = new Rid();
 		RenderingDevice rd = _rd;
-		Rid[] rids = [_maskTex, _params, _pipeline, _shader, _sampler];
+		Rid[] rids = [_maskTex, _params, _pipeline, _shader, _sampler, .. _retired.ConvertAll(r => r.Tex)];
+		_retired.Clear();
 		_maskTex = _params = _pipeline = _shader = _sampler = new Rid();
 		_uniforms = null;
 		if (rd == null)

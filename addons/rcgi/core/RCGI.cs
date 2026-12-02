@@ -1887,6 +1887,7 @@ public partial class RCGI : Node
 			ranges[k] = Mathf.Max(ContactShadowLength, 0.01f);
 		}
 		_contact.SetLights(lights, ranges, Mathf.Clamp(ContactShadows, 0f, 1f), Mathf.Max(0.2f, ContactShadowLength));
+		_contact.UpdateTextures();
 		if (!_contactOn && _contact.Ready)
 		{
 			_contactOn = true;
@@ -2029,6 +2030,7 @@ public partial class RCGI : Node
 			float[] t = table.AsFloat32Array();
 			Array.Copy(t, inp.RegionTable, Math.Min(t.Length, inp.RegionTable.Length));
 		}
+		_screenGi.UpdateTextures();
 		if (!SameInputs(inp, _screenGiInputs))
 		{
 			_screenGiInputs = inp;
