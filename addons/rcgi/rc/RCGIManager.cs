@@ -228,7 +228,7 @@ public partial class RCGIManager : Node
 		// probe data stays where it is, at storage = (logical + Wrap) mod Counts (rc_common c_probe_index).
 		public Vector3I Wrap;
 		public Vector3I Base; // world grid coords (in this level's spacing) of logical probe (0,0,0)
-		public int ScrollEpoch; // counts scrolls: placement computed before one is stale (ApplyRePlace)
+		public int ScrollEpoch; // counts layout changes of this entry slot (region added / removed): older placement jobs are stale
 		public int Dirs => DirRes * DirRes;
 		public Vector3I BrickCounts => new((Counts.X + BrickSize - 1) / BrickSize, (Counts.Y + BrickSize - 1) / BrickSize,
 			(Counts.Z + BrickSize - 1) / BrickSize);
@@ -1616,16 +1616,26 @@ public partial class RCGIManager : Node
 		foreach (Aabb changed in _emitterChanges)
 			MarkEmitterChanged(changed);
 		_emitterChanges.Clear();
-		if (_replaceTask != null && _replaceTask.IsCompleted)
+		if (_replaceTask != null)
 		{
+			// Chunks the task finished (nearest the camera first) come on now; the rest as they finish.
+			bool done = _replaceTask.IsCompleted;
 			var (zoneChanged, jobs) = (_replaceChanged, _replaceJobs);
-			_replaceTask = null;
-			ApplyRePlace(zoneChanged, jobs);
+			if (done)
+				_replaceTask = null;
+			ApplyRePlace(zoneChanged, jobs, final: done);
+			if (done && _replaceCancel)
+				foreach (var (area, geometry) in zoneChanged)
+					AddPlacementDirty(area, geometry); // cancelled: what it didn't finish is placed again
+			if (done)
+				_replaceCancel = false;
 		}
 		// While geometry keeps moving, re-place at most every ProbeUpdateInterval (the first change after a
-		// quiet spell goes right away); whatever moved since is picked up by the next one.
+		// quiet spell goes right away); whatever moved since is picked up by the next one. Placement for
+		// new ground (scrolling, volumes streaming in) isn't held back.
 		if (_replaceTask == null && _placementDirty.Count > 0
-			&& Time.GetTicksMsec() - _lastRePlaceMs >= (ulong)(Mathf.Max(_scene.ProbeUpdateInterval, 0f) * 1000f))
+			&& (Time.GetTicksMsec() - _lastRePlaceMs >= (ulong)(Mathf.Max(_scene.ProbeUpdateInterval, 0f) * 1000f)
+				|| !_placementDirty.Any(c => c.Geometry)))
 		{
 			// Static geometry changed: placement's view of the level is read from the nodes on the main
 			// thread first (CaptureInputs, before the next frame's work), then the re-place starts.
@@ -1645,18 +1655,25 @@ public partial class RCGIManager : Node
 	private sealed class RePlaceJob
 	{
 		public int Entry;
-		public int[] Probes;
+		public Entry E0; // the entry as it was at the start (the task places from it)
+		public int[] Probes; // storage indices at the start
+		public Vector3I[] World; // their world grid coords (E0.Base + logical): where results apply after a scroll
 		public (Vector3 Offset, bool Keep)[] Results;
 		public PlacementParams Params; // made on the main thread (skeleton mesh zones snapshot)
-		public int Epoch; // the entry's ScrollEpoch when started
+		public int Epoch; // the entry's ScrollEpoch (layout: region added / removed) when started
+		public volatile int Done; // probes [0, Done) are placed (the task publishes after each chunk)
+		public int Applied; // probes [0, Applied) were applied (ApplyRePlace)
 	}
 
 	private System.Threading.Tasks.Task _replaceTask;
 	private List<(Aabb Box, bool Geometry)> _replaceChanged;
 	private List<RePlaceJob> _replaceJobs;
+	private volatile bool _replaceCancel; // the camera left most of what the running task places
+	private const int RePlaceChunk = 2048;
 
 	/// Probe placement around static geometry that moved (at most every RCGI.ProbeUpdateInterval while it moves),
-	/// computed on a worker from the current geometry; ApplyRePlace takes the result a frame or two later.
+	/// new ground a camera volume scrolled onto and volumes streaming in. Computed on a background task,
+	/// nearest the camera first and in chunks: ApplyRePlace turns each chunk on as soon as it's done.
 	private void StartRePlace(List<(Aabb Box, bool Geometry)> changed)
 	{
 		// The placement geometry was read from the nodes (main thread) only if static geometry changed (see
@@ -1664,6 +1681,7 @@ public partial class RCGIManager : Node
 		// world. Its distance field is then built on the task below, before placing.
 		bool buildSdf = _placementSdfStale;
 		_placementSdfStale = false;
+		Vector3 cam = _inCam ?? Vector3.Zero;
 		var jobs = new List<RePlaceJob>();
 		foreach (RegionInfo region in _regions)
 		{
@@ -1676,16 +1694,22 @@ public partial class RCGIManager : Node
 				if (zone.Intersects(new Aabb(region.Min, region.Max - region.Min)))
 					GridRange(e0, zone, i => probes.Add(i));
 			}
-			if (probes.Count > 0)
-			{
-				int[] list = [.. probes];
-				Array.Sort(list);
-				jobs.Add(new RePlaceJob { Entry = region.FirstEntry, Probes = list, Results = new (Vector3, bool)[list.Length], Params = pp,
-					Epoch = e0.ScrollEpoch });
-			}
+			if (probes.Count == 0)
+				continue;
+			int[] list = [.. probes];
+			var dist = new float[list.Length];
+			for (int k = 0; k < list.Length; k++)
+				dist[k] = (e0.Origin + (Vector3)e0.Logical(list[k]) * e0.Spacing).DistanceSquaredTo(cam);
+			Array.Sort(dist, list); // nearest the camera first
+			var world = new Vector3I[list.Length];
+			for (int k = 0; k < list.Length; k++)
+				world[k] = e0.Base + e0.Logical(list[k]);
+			jobs.Add(new RePlaceJob { Entry = region.FirstEntry, E0 = e0, Probes = list, World = world,
+				Results = new (Vector3, bool)[list.Length], Params = pp, Epoch = e0.ScrollEpoch });
 		}
 		_replaceChanged = changed;
 		_replaceJobs = jobs;
+		_replaceCancel = false;
 		var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, System.Environment.ProcessorCount / 2) };
 		_replaceTask = System.Threading.Tasks.Task.Run(() =>
 		{
@@ -1695,15 +1719,45 @@ public partial class RCGIManager : Node
 			_scene.EmissiveDistance(Vector3.Zero, 0f);
 			foreach (RePlaceJob job in jobs)
 			{
-				Entry e0 = _entries[job.Entry];
+				Entry e0 = job.E0;
 				PlacementParams pp = job.Params;
-				Parallel.For(0, job.Probes.Length, options, k =>
+				for (int from = 0; from < job.Probes.Length && !_replaceCancel; from += RePlaceChunk)
 				{
-					PlaceOne(e0, job.Probes[k], pp, out Vector3 off, out bool keep);
-					job.Results[k] = (off, keep);
-				});
+					int to = Math.Min(from + RePlaceChunk, job.Probes.Length);
+					Parallel.For(from, to, options, k =>
+					{
+						PlaceOne(e0, job.Probes[k], pp, out Vector3 off, out bool keep);
+						job.Results[k] = (off, keep);
+					});
+					job.Done = to;
+				}
 			}
 		});
+	}
+
+	/// After a level-0 entry scrolled: a running placement whose unfinished probes are now mostly outside
+	/// the region (the camera jumped away) is cancelled, so placement for where the camera is starts now.
+	private void CheckRePlaceRelevance(int ei)
+	{
+		if (_replaceTask == null || _replaceCancel || _replaceJobs == null)
+			return;
+		Entry e = _entries[ei];
+		int inside = 0, left = 0;
+		foreach (RePlaceJob job in _replaceJobs)
+		{
+			if (job.Entry != ei)
+				continue;
+			for (int k = job.Done; k < job.Probes.Length; k++)
+			{
+				Vector3I l = job.World[k] - e.Base;
+				if (l.X >= 0 && l.Y >= 0 && l.Z >= 0 && l.X < e.Counts.X && l.Y < e.Counts.Y && l.Z < e.Counts.Z)
+					inside++;
+				else
+					left++;
+			}
+		}
+		if (left > inside)
+			_replaceCancel = true;
 	}
 
 	/// The re-placed probes (StartRePlace) applied: moved probes are re-traced
@@ -1717,7 +1771,7 @@ public partial class RCGIManager : Node
 		return e;
 	}
 
-	private void ApplyRePlace(List<(Aabb Box, bool Geometry)> changed, List<RePlaceJob> jobs)
+	private void ApplyRePlace(List<(Aabb Box, bool Geometry)> changed, List<RePlaceJob> jobs, bool final)
 	{
 		bool rebuild = false;
 		int movedCount = 0, onCount = 0, offCount = 0;
@@ -1725,21 +1779,23 @@ public partial class RCGIManager : Node
 		var touched = new HashSet<Brick>(); // bricks whose probes moved, came on or went off
 		var probeEdits = new Dictionary<Brick, (List<int> On, HashSet<int> Off)>();
 		var changedProbes = new List<(int Entry, int Probe)>();
-		bool stale = false;
 		foreach (RePlaceJob job in jobs)
 		{
 			int e = job.Entry;
 			Entry e0 = _entries[e];
+			int done = job.Done, from = job.Applied;
+			job.Applied = done;
 			if (job.Epoch != e0.ScrollEpoch)
-			{
-				stale = true; // the region scrolled meanwhile: these indices now stand for other places
-				continue;
-			}
-			int[] probes = job.Probes;
+				continue; // its region was removed (or another took its place) meanwhile
 			var results = job.Results;
-			for (int k = 0; k < probes.Length; k++)
+			for (int k = from; k < done; k++)
 			{
-				int i = probes[k], gp = e0.PdOffset + i;
+				// Results belong to world grid cells: after a scroll, to the storage slot that holds the
+				// cell now (none if it left the region).
+				Vector3I l = job.World[k] - e0.Base;
+				if (l.X < 0 || l.Y < 0 || l.Z < 0 || l.X >= e0.Counts.X || l.Y >= e0.Counts.Y || l.Z >= e0.Counts.Z)
+					continue;
+				int i = e0.Index(l), gp = e0.PdOffset + i;
 				var (off, keep) = results[k];
 				bool wasOn = _probeData[gp * 4 + 3] > 0.5f;
 				var oldOff = new Vector3(_probeData[gp * 4], _probeData[gp * 4 + 1], _probeData[gp * 4 + 2]);
@@ -1802,9 +1858,6 @@ public partial class RCGIManager : Node
 			b.Probes = probes.ToArray();
 			b.Cost = (long)b.Probes.Length * _entries[b.Entry].Dirs;
 		}
-		if (stale)
-			foreach (var (area, geometry) in changed)
-				AddPlacementDirty(area, geometry); // placed again at the new positions
 		// Bricks that gained probes merge from the level above: make sure those bricks exist (in a
 		// scrolled region the level above may have moved past them).
 		foreach (Brick b in touched)
@@ -1827,16 +1880,25 @@ public partial class RCGIManager : Node
 					EnqueueVisibility(gp);
 				EnqueueMask(e, i);
 			}
-			// Their rays start somewhere else now: re-trace around a geometry change, and the bricks whose
-			// probes changed (all a skeleton mesh zone changes).
-			foreach (var (area, geometry) in changed)
-				if (geometry)
-					MarkChanged(area, ModeFull);
+			// Their rays start somewhere else now: the bricks whose probes changed (all a skeleton mesh zone
+			// changes), and around a geometry change everything that sees it (below, once).
 			foreach (Brick b in touched)
 				if (b != null)
 					MarkBrick(b, ModeFull);
-			GD.Print($"RC: probes re-placed around a change: {movedCount} moved, {onCount} on, {offCount} off" +
-				(created.Count > 0 ? $", {created.Count} bricks added" : ""));
+			_rpMoved += movedCount;
+			_rpOn += onCount;
+			_rpOff += offCount;
+			_rpBricks += created.Count;
+		}
+		if (final)
+		{
+			foreach (var (area, geometry) in changed)
+				if (geometry)
+					MarkChanged(area, ModeFull);
+			if (_rpMoved + _rpOn + _rpOff > 0)
+				GD.Print($"RC: probes re-placed around a change: {_rpMoved} moved, {_rpOn} on, {_rpOff} off" +
+					(_rpBricks > 0 ? $", {_rpBricks} bricks added" : "") + (_replaceCancel ? " (cancelled: the camera left)" : ""));
+			_rpMoved = _rpOn = _rpOff = _rpBricks = 0;
 		}
 		if (rebuild)
 		{
@@ -1844,6 +1906,8 @@ public partial class RCGIManager : Node
 			OnMain(_scene.RequestRebuild);
 		}
 	}
+
+	private int _rpMoved, _rpOn, _rpOff, _rpBricks; // a running placement's applied chunks, for its log line
 
 	private static int NeighbourIndex(int x, int y, int z) => (x + 1) + 3 * (y + 1) + 9 * (z + 1);
 

@@ -102,7 +102,6 @@ public partial class RCGIManager
 		e.Base = newBase;
 		e.Wrap = PosMod(newBase, e.Counts);
 		e.Origin = (Vector3)newBase * e.Spacing;
-		e.ScrollEpoch++;
 		_entries[ei] = e;
 		foreach (Brick b in _bricksByEntry[ei])
 			b.Neighbours = null; // neighbours by position change at the wrap seam
@@ -156,7 +155,10 @@ public partial class RCGIManager
 		if (area is not Aabb changed)
 			return null;
 		if (e.Level == 0)
+		{
 			AddPlacementDirty(changed, geometry: false); // placed (and lit) like probes coming on (masks too)
+			CheckRePlaceRelevance(ei);
+		}
 		else
 		{
 			// The level below merges from these probes: masks of its probes that can reach them. (Not
