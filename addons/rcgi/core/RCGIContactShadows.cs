@@ -21,6 +21,7 @@ public partial class RCGIContactShadows : CompositorEffect
 	// w = 1 point / spot, 2 directional, 0 unused), march lengths, strength, thickness.
 	private volatile float[] _lights = new float[16];
 	private volatile float[] _ranges = new float[4];
+	private volatile float[] _reach = new float[4];
 	private volatile float _strength, _thickness = 0.3f;
 
 	private RenderingDevice _rd;
@@ -63,8 +64,10 @@ public partial class RCGIContactShadows : CompositorEffect
 		}));
 	}
 
-	public void SetLights(float[] worldLights, float[] ranges, float strength, float thickness)
+	/// reach: each light's range (m; directional lights: any), beyond which it isn't marched towards.
+	public void SetLights(float[] worldLights, float[] ranges, float[] reach, float strength, float thickness)
 	{
+		_reach = reach;
 		_lights = worldLights;
 		_ranges = ranges;
 		_strength = strength;
@@ -92,8 +95,8 @@ public partial class RCGIContactShadows : CompositorEffect
 
 		// Lights to view space.
 		Transform3D toView = data.GetCamTransform().AffineInverse();
-		float[] world = _lights, ranges = _ranges;
-		var f = new float[16 + 16 + 4 + 4];
+		float[] world = _lights, ranges = _ranges, reach = _reach;
+		var f = new float[16 + 16 + 4 + 4 + 4];
 		Projection proj = data.GetViewProjection(0);
 		for (int c = 0; c < 4; c++)
 		{
@@ -107,11 +110,12 @@ public partial class RCGIContactShadows : CompositorEffect
 			Vector3 view = w == 1f ? toView * v : w == 2f ? (toView.Basis * v).Normalized() : Vector3.Zero;
 			f[16 + k * 4] = view.X; f[16 + k * 4 + 1] = view.Y; f[16 + k * 4 + 2] = view.Z; f[16 + k * 4 + 3] = w;
 			f[32 + k] = ranges[k];
+			f[36 + k] = reach[k];
 		}
-		f[36] = _strength;
-		f[37] = _thickness;
-		f[38] = size.X;
-		f[39] = size.Y;
+		f[40] = _strength;
+		f[41] = _thickness;
+		f[42] = size.X;
+		f[43] = size.Y;
 		byte[] bytes = new byte[f.Length * 4];
 		Buffer.BlockCopy(f, 0, bytes, 0, bytes.Length);
 		if (!_params.IsValid)

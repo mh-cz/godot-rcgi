@@ -191,7 +191,7 @@ public partial class RCGI : Node
 	/// (same depth and facing); where none matches - edges, thin things, glass - a pixel looks the GI up
 	/// itself. Indirect light changes slowly across a surface, so even 4 is hard to tell from 1, while the
 	/// lookup was the biggest per-frame cost of the GI. Higher values soften GI detail on small objects.
-	[Export(PropertyHint.Range, "1,8,1")] public int GiResolution = 2;
+	[Export(PropertyHint.Range, "1,4,1")] public int GiResolution = 2;
 	/// Contact shadows: short shadows where objects meet (a box on the floor, feet, a shelf on a wall) that
 	/// the lights' shadow maps are too coarse or too biased to show. Screen-space, from the depth buffer,
 	/// for the 4 strongest shadow-casting lights at the camera (in the game and the RCGI preview).
@@ -297,8 +297,9 @@ public partial class RCGI : Node
 	[Export] public bool OverrideShadows = true;
 	[ExportSubgroup("Omni / spot shadow atlas")]
 	/// Size (px) of the texture all omni and spot shadows share (project default 4096). Bigger = sharper
-	/// lamp shadows, more VRAM (8192 = 256 MB at 32 bits, half that at 16).
-	[Export(PropertyHint.Enum, "1024:1024,2048:2048,4096:4096,8192:8192,16384:16384")] public int ShadowAtlasSize = 8192;
+	/// lamp shadows, more VRAM (8192 = 256 MB at 32 bits, half that at 16) and slower shadow lookups: in the
+	/// lab 8192 cost 3-8% more frame time than 4096 for shadows that looked the same.
+	[Export(PropertyHint.Enum, "1024:1024,2048:2048,4096:4096,8192:8192,16384:16384")] public int ShadowAtlasSize = 4096;
 	/// 16-bit depth for the atlas: half the memory and bandwidth, slightly more shadow acne.
 	[Export] public bool ShadowAtlas16Bits = true;
 	/// The atlas is split into 4 quadrants, each into this many equal slots. Lamps covering the most
@@ -1876,6 +1877,7 @@ public partial class RCGI : Node
 		_contactCandidates.Sort((a, b) => b.Score.CompareTo(a.Score));
 		var lights = new float[16];
 		var ranges = new float[4];
+		var reach = new float[4];
 		for (int k = 0; k < 4 && k < _contactCandidates.Count; k++)
 		{
 			Light3D l = _contactCandidates[k].Light;
@@ -1884,8 +1886,9 @@ public partial class RCGI : Node
 			lights[k * 4] = v.X; lights[k * 4 + 1] = v.Y; lights[k * 4 + 2] = v.Z;
 			lights[k * 4 + 3] = directional ? 2f : 1f;
 			ranges[k] = Mathf.Max(ContactShadowLength, 0.01f);
+			reach[k] = l is OmniLight3D om ? om.OmniRange : l is SpotLight3D sl ? sl.SpotRange : 1e9f;
 		}
-		_contact.SetLights(lights, ranges, Mathf.Clamp(ContactShadows, 0f, 1f), Mathf.Max(0.2f, ContactShadowLength));
+		_contact.SetLights(lights, ranges, reach, Mathf.Clamp(ContactShadows, 0f, 1f), Mathf.Max(0.2f, ContactShadowLength));
 		_contact.UpdateTextures();
 		if (!_contactOn && _contact.Ready)
 		{
@@ -1984,7 +1987,7 @@ public partial class RCGI : Node
 	/// GI, fed the materials' GI inputs (textures, region table, biases) whenever they change.
 	private void UpdateScreenGi()
 	{
-		int scale = Mathf.Clamp(GiResolution, 1, 8);
+		int scale = Mathf.Clamp(GiResolution, 1, 32);
 		if (scale == 1 || EffectiveMode != ModeRc)
 		{
 			DetachScreenGi();

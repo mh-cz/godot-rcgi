@@ -13,6 +13,7 @@ layout(set = 0, binding = 2, std140) uniform Params {
 	// (reversed: 1 at the near plane), ndc y pointing down the screen
 	vec4 lights[4]; // view space: xyz position (w = 1, point / spot) or direction to the light (w = 2); w = 0 unused
 	vec4 ranges; // per light: how far to march (m), already capped by the light's distance for points
+	vec4 reach; // per light: its range (m) - beyond it the light adds nothing, so nothing to shadow
 	vec4 misc; // x strength (0..1), y thickness (m), z width, w height
 }
 p;
@@ -60,6 +61,17 @@ void main() {
 	}
 	vec2 c = vec2(px) + 0.5;
 	vec3 P = view_pos(c, d);
+	// Only lights whose range reaches this point matter (most pixels are in range of one or two of the
+	// four): with none, nothing else is computed.
+	bool reached = false;
+	for (int k = 0; k < 4; k++) {
+		vec4 light = p.lights[k];
+		reached = reached || light.w == 2.0 || (light.w == 1.0 && distance(light.xyz, P) < p.reach[k]);
+	}
+	if (!reached) {
+		imageStore(mask, px, vec4(1.0));
+		return;
+	}
 	// Normal from the depth buffer: of the two neighbours per axis, the one on the same surface
 	// (nearer in depth) - the other may be across an edge.
 	vec3 l = view_pos(c - vec2(1, 0), depth_at(px - ivec2(1, 0))), r = view_pos(c + vec2(1, 0), depth_at(px + ivec2(1, 0)));
@@ -82,6 +94,9 @@ void main() {
 			continue;
 		}
 		vec3 L = light.w == 1.0 ? light.xyz - P : light.xyz;
+		if (light.w == 1.0 && length(L) >= p.reach[k]) {
+			continue; // out of its range
+		}
 		float len = p.ranges[k];
 		if (light.w == 1.0) {
 			len = min(len, length(L) * 0.9);
