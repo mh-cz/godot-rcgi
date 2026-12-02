@@ -357,7 +357,7 @@ public partial class RCGI : Node
 	[Export] public UpscaleMode Upscale = UpscaleMode.Bilinear;
 	/// Share of the window's resolution (per axis) the 3D is rendered at: 0.77 = 59% of the pixels,
 	/// 0.67 = 45%, 0.5 = 25%. Lower is faster and softer (more so on textured surfaces).
-	[Export(PropertyHint.Range, "0.25,1,0.01")] public float RenderScale = 0.77f;
+	[Export(PropertyHint.Range, "0.25,1,0.01")] public float RenderScale = 1f;
 	/// FSR / FSR 2 sharpening: 0 = sharpest, 2 = none (Godot's default 0.2).
 	[Export(PropertyHint.Range, "0,2,0.01")] public float FsrSharpness = 0.2f;
 	[ExportGroup("Performance")]

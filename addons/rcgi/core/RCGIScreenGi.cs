@@ -223,7 +223,7 @@ public partial class RCGIScreenGi : CompositorEffect
 
 	private bool Compile()
 	{
-		string src = FileAccess.GetFileAsString(RCGIPaths.Core + "/rcgi_screen_gi.comp");
+		string src = RCGIPaths.ReadShader(RCGIPaths.Core + "/rcgi_screen_gi.comp");
 		Rid Build(string defines, string name)
 		{
 			RDShaderSpirV spirv = _rd.ShaderCompileSpirVFromSource(new RDShaderSource

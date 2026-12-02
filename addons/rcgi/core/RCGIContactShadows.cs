@@ -199,7 +199,7 @@ public partial class RCGIContactShadows : CompositorEffect
 
 	private bool Compile()
 	{
-		string src = "#version 450\n" + FileAccess.GetFileAsString(RCGIPaths.Core + "/rcgi_contact.comp");
+		string src = "#version 450\n" + RCGIPaths.ReadShader(RCGIPaths.Core + "/rcgi_contact.comp");
 		RDShaderSpirV spirv = _rd.ShaderCompileSpirVFromSource(new RDShaderSource
 		{
 			Language = RenderingDevice.ShaderLanguage.Glsl,

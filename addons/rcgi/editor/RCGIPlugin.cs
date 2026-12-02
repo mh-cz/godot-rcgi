@@ -1,19 +1,23 @@
 #if TOOLS
 using Godot;
 
-/// Registers the RCGIVolume gizmo (Project Settings > Plugins > "Radiance Cascades GI") and two toggles in
+/// Registers the export plugin that puts the compute shader sources into exports (RCGIExportPlugin: required
+/// for GI in an exported game), the RCGIVolume gizmo (Project Settings > Plugins > "Radiance Cascades GI") and two toggles in
 /// the 3D viewport toolbar: "RCGI Volumes" (click volume faces to select them, or not) and "RCGI preview"
 /// (run the GI in the editor viewport; see RCGI's editor preview).
 [Tool]
 public partial class RCGIPlugin : EditorPlugin
 {
 	private RCGIVolumeGizmoPlugin _gizmo;
+	private RCGIExportPlugin _export;
 	private Button _pickToggle, _previewToggle;
 
 	public override void _EnterTree()
 	{
 		_gizmo = new RCGIVolumeGizmoPlugin { UndoRedo = GetUndoRedo() };
 		AddNode3DGizmoPlugin(_gizmo);
+		_export = new RCGIExportPlugin();
+		AddExportPlugin(_export); // the compute shader sources, which exports would leave out
 		_pickToggle = new Button
 		{
 			Text = "RCGI Volumes",
@@ -86,6 +90,9 @@ public partial class RCGIPlugin : EditorPlugin
 		if (_gizmo != null)
 			RemoveNode3DGizmoPlugin(_gizmo);
 		_gizmo = null;
+		if (_export != null)
+			RemoveExportPlugin(_export);
+		_export = null;
 	}
 
 	private void OnSceneChanged(Node sceneRoot) => RefreshVolumes();

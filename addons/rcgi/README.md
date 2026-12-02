@@ -1,6 +1,6 @@
 # Radiance Cascades GI (rcgi)
 
-Real-time global illumination for Redot / Godot 4 (C#, Forward+ or Mobile renderer).
+Real-time global illumination for Redot / Godot 4 (C#, Forward+ renderer only).
 
 ## Layout
 
@@ -13,7 +13,8 @@ Real-time global illumination for Redot / Godot 4 (C#, Forward+ or Mobile render
 ## Setup
 
 1. Copy `addons/rcgi` into the project, build the C# solution, and enable **Radiance Cascades GI** in
-   Project Settings > Plugins (for the volume gizmos).
+   Project Settings > Plugins. Required: besides the volume gizmos, the plugin puts the GI's compute
+   shader sources (`*.comp`) into exports - without it an exported game runs with no GI.
 2. Add a **RCGI** node (Add Node > RCGI) next to your level. That's all that's required:
    - the level is RCGI's parent (everything next to and below it), the sun is the first
      DirectionalLight3D, the sky comes from the first WorldEnvironment (override them under *Scene*);

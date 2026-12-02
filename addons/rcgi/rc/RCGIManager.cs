@@ -3323,7 +3323,7 @@ public partial class RCGIManager : Node
 		if (name is "rc_trace" or "rc_merge" or "rc_irradiance" or "rc_parallax")
 			src.Append("#define RC_BRICK_RAYS\n");
 		foreach (string part in parts)
-			src.Append(FileAccess.GetFileAsString(part.Contains('/') ? $"{RCGIPaths.Root}/{part}.comp" : $"{RCGIPaths.Rc}/{part}.comp")).Append('\n');
+			src.Append(RCGIPaths.ReadShader(part.Contains('/') ? $"{RCGIPaths.Root}/{part}.comp" : $"{RCGIPaths.Rc}/{part}.comp")).Append('\n');
 
 		// GLSL -> SPIR-V is most of the start-up cost here: streaming starts a manager whenever the loaded
 		// volumes change, so compiled code is kept for the session (keyed by the full source).
