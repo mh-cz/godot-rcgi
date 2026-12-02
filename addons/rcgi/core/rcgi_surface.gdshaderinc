@@ -63,55 +63,12 @@ float rcgi_capsule_occlusion(vec3 P, vec3 N) {
 	return mix(1.0, vis, rcgi_capsule_strength);
 }
 
-// GI at reduced resolution (RCGI.GiResolution, RCGIScreenGi): light + view depth per low-res pixel,
-// and its view normal. Upsampled from the samples on this pixel's own surface, else looked up here.
+// Screen GI (RCGIScreenGi): this pixel's irradiance, a = 1 where GI covers it, made after the depth
+// prepass. Opaque materials only read it: the GI lookup itself (rc_sample) is in the compute pass, as its
+// code here made every pixel slower to shade (registers) even where it never ran. Alpha-blended materials
+// aren't in the depth prepass, so they still look it up themselves.
 uniform bool rcgi_screen_gi_on = false;
 uniform sampler2D rcgi_screen_gi : filter_nearest, repeat_disable;
-uniform sampler2D rcgi_screen_gi_n : filter_nearest, repeat_disable;
-uniform int rcgi_screen_gi_scale = 2;
-
-// The 4 low-res samples around this pixel, weighted bilinearly and by how well they match its depth and
-// facing. a = 1: used (rgb = irradiance, or none if the samples say no region covers it); a = 0: no sample
-// on this surface - the caller looks the GI up itself.
-vec4 rcgi_screen_gi_at(vec2 frag, vec2 viewport, float z, vec3 nv) {
-	ivec2 ts = textureSize(rcgi_screen_gi, 0);
-	if (abs(ts.x * rcgi_screen_gi_scale - int(viewport.x)) >= rcgi_screen_gi_scale
-		|| abs(ts.y * rcgi_screen_gi_scale - int(viewport.y)) >= rcgi_screen_gi_scale) {
-		return vec4(0.0); // made for another viewport size
-	}
-	vec2 lp = frag / float(rcgi_screen_gi_scale) - 0.5;
-	ivec2 b = ivec2(floor(lp));
-	vec2 f = lp - vec2(b);
-	vec3 sum = vec3(0.0);
-	float wsum = 0.0, none = 0.0;
-	for (int i = 0; i < 4; i++) {
-		ivec2 o = ivec2(i & 1, i >> 1);
-		ivec2 q = clamp(b + o, ivec2(0), ts - 1);
-		vec4 s = texelFetch(rcgi_screen_gi, q, 0);
-		if (s.a <= 0.0) {
-			continue; // sky
-		}
-		vec3 qn = texelFetch(rcgi_screen_gi_n, q, 0).xyz * 2.0 - 1.0;
-		float bw = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
-		// Same surface: depth within a few percent (more at grazing angles) and facing the same way.
-		float dz = abs(s.a - z) / max(z, 1e-3);
-		float tol = 0.02 + 0.06 * (1.0 - abs(nv.z));
-		float w = bw * clamp(1.0 - dz / tol, 0.0, 1.0) * smoothstep(0.7, 0.95, dot(qn, nv)) + 1e-6 * bw;
-		if (w < 1e-4) {
-			continue;
-		}
-		if (s.r < 0.0) {
-			none += w; // no region covers that sample
-			continue;
-		}
-		sum += s.rgb * w;
-		wsum += w;
-	}
-	if (wsum + none < 0.05) {
-		return vec4(0.0);
-	}
-	return wsum > none ? vec4(sum / wsum, 1.0) : vec4(-1.0);
-}
 
 varying vec3 v_world_pos;
 varying vec3 v_world_normal;
@@ -187,22 +144,15 @@ void fragment() {
 		vec3 bumped = TANGENT * nxy.x + BINORMAL * nxy.y + NORMAL * sqrt(max(0.0, 1.0 - dot(nxy, nxy)));
 		s = normalize((INV_VIEW_MATRIX * vec4(normalize(mix(NORMAL, bumped, normal_scale)), 0.0)).xyz);
 #endif
-		vec3 v = normalize(CAMERA_POSITION_WORLD - v_world_pos);
 		vec4 rc = vec4(0.0);
-		bool looked_up = false;
-#ifndef GI_ALPHA_BLEND
-		if (rcgi_screen_gi_on) {
-			// View-space normal facing the camera, as in Godot's normal buffer.
-			vec4 up = rcgi_screen_gi_at(FRAGCOORD.xy, VIEWPORT_SIZE, -VERTEX.z, normalize(NORMAL));
-			if (up.a != 0.0) {
-				rc = up.a > 0.0 ? up : vec4(0.0);
-				looked_up = true;
-			}
+#ifdef GI_ALPHA_BLEND
+		rc = rc_sample(v_world_pos, n, s, normalize(CAMERA_POSITION_WORLD - v_world_pos));
+#else
+		// Made for this viewport's size only (another viewport, or a resize not caught up yet: none).
+		if (rcgi_screen_gi_on && textureSize(rcgi_screen_gi, 0) == ivec2(VIEWPORT_SIZE)) {
+			rc = texelFetch(rcgi_screen_gi, ivec2(FRAGCOORD.xy), 0);
 		}
 #endif
-		if (!looked_up) {
-			rc = rc_sample(v_world_pos, n, s, v);
-		}
 		gi = vec4(rc.rgb * rc_energy * rcgi_capsule_occlusion(v_world_pos, n), rc.a);
 	}
 	IRRADIANCE = gi;

@@ -1,17 +1,20 @@
 using Godot;
 using System;
 
-/// GI at reduced resolution (RCGI.GiResolution): a compositor effect that runs after Godot's depth prepass,
-/// before the opaque pass, and does the GI lookup once per low-res pixel (rcgi_screen_gi.comp). The level
-/// materials upsample it from samples on their own surface (depth and normal match) and do the lookup
-/// themselves only where none matches (edges, thin things) - rcgi_surface.
+/// Screen GI (RCGI.GiResolution): a compositor effect that runs after Godot's depth prepass, before the
+/// opaque pass (rcgi_screen_gi.comp). A low-res pass does the GI lookup once per low-res pixel; a full-res
+/// pass upsamples it from samples on each pixel's own surface (depth and normal match) and does the lookup
+/// itself only where none matches (edges, thin things) - or for every pixel at GiResolution 1. The opaque
+/// level materials just read the result (rcgi_surface): the lookup's code in the material made every
+/// level pixel slower to shade, even though it rarely ran.
 /// RCGI attaches it to the camera(s) like the contact shadows and hands it the materials' GI inputs.
 [Tool]
 public partial class RCGIScreenGi : CompositorEffect
 {
-	/// What the materials read: light + view depth, and view normals (RIDs set on the render thread).
-	public readonly Texture2Drd Gi = new(), Normals = new();
-	public bool Ready => _giTex.IsValid;
+	/// What the materials read: full-res irradiance, a = 1 where GI covers the pixel (RID set on the render
+	/// thread).
+	public readonly Texture2Drd Gi = new();
+	public bool Ready => _fullTex.IsValid;
 
 	/// The materials' GI inputs (RCGI, main thread): a new object each time something changes.
 	public sealed class Inputs
@@ -29,10 +32,10 @@ public partial class RCGIScreenGi : CompositorEffect
 	private volatile Inputs _in;
 
 	private RenderingDevice _rd;
-	private Rid _shader, _pipeline, _giTex, _nTex, _params, _nearest, _linear;
-	private Vector2I _lowSize;
+	private Rid _shader, _pipeline, _resolveShader, _resolvePipeline, _giTex, _nTex, _fullTex, _params, _nearest, _linear;
+	private Vector2I _lowSize, _fullSize;
 	private bool _failed, _released;
-	private Godot.Collections.Array<RDUniform> _uniforms;
+	private Godot.Collections.Array<RDUniform> _uniforms, _resolveUniforms;
 	private Rid[] _bound = [];
 
 	public RCGIScreenGi()
@@ -44,27 +47,33 @@ public partial class RCGIScreenGi : CompositorEffect
 
 	public void SetInputs(Inputs inputs) => _in = inputs;
 
-	private Vector2I _wantedSize; // what the last frame needed (render thread), made by UpdateTextures
+	// What the last frame needed (render thread; low-res and full-res size), made by UpdateTextures.
+	private (Vector2I Low, Vector2I Full) _wanted;
+
+	private bool HasTextures((Vector2I Low, Vector2I Full) want) =>
+		want.Low == _lowSize && want.Full == _fullSize && _fullTex.IsValid;
 
 	/// Main thread, once per frame: if a frame needed textures of another size, they are made now - on the
 	/// render thread before the next frame draws - and the materials are pointed at them.
 	public void UpdateTextures()
 	{
-		Vector2I want = _wantedSize;
-		if (_released || want == Vector2I.Zero || (want == _lowSize && _giTex.IsValid))
+		var want = _wanted;
+		if (_released || want.Full == Vector2I.Zero || HasTextures(want))
 			return;
 		RenderingServer.CallOnRenderThread(Callable.From(() =>
 		{
-			if (_released || _rd == null || (want == _lowSize && _giTex.IsValid))
+			if (_released || _rd == null || HasTextures(want))
 				return;
-			Rid oldGi = _giTex, oldN = _nTex;
-			_giTex = Create(want, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
-			_nTex = Create(want, RenderingDevice.DataFormat.R8G8B8A8Unorm);
-			_lowSize = want;
-			Gi.TextureRdRid = _giTex;
-			Normals.TextureRdRid = _nTex;
+			Rid oldGi = _giTex, oldN = _nTex, oldFull = _fullTex;
+			_giTex = Create(want.Low, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
+			_nTex = Create(want.Low, RenderingDevice.DataFormat.R8G8B8A8Unorm);
+			_fullTex = Create(want.Full, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
+			_lowSize = want.Low;
+			_fullSize = want.Full;
+			Gi.TextureRdRid = _fullTex;
 			RetireLater(oldGi);
 			RetireLater(oldN);
+			RetireLater(oldFull);
 		}));
 	}
 
@@ -85,12 +94,13 @@ public partial class RCGIScreenGi : CompositorEffect
 		if (size.X <= 0 || size.Y <= 0)
 			return;
 		int scale = Math.Max(inp.Scale, 1);
-		var low = new Vector2I((size.X + scale - 1) / scale, (size.Y + scale - 1) / scale);
-		if (low != _lowSize || !_giTex.IsValid)
+		// At scale 1 there is no low-res pass: 1x1 placeholders keep the bindings valid.
+		var low = scale > 1 ? new Vector2I((size.X + scale - 1) / scale, (size.Y + scale - 1) / scale) : Vector2I.One;
+		if (!HasTextures((low, size)))
 		{
 			// Made at the start of the next frame (UpdateTextures), not here in the middle of drawing one:
 			// replaced while a frame draws, the materials' bindings to them broke for good (editor).
-			_wantedSize = low;
+			_wanted = (low, size);
 			return;
 		}
 		Rid normal = buffers.HasTexture("forward_clustered", "normal_roughness")
@@ -130,7 +140,7 @@ public partial class RCGIScreenGi : CompositorEffect
 
 		// Uniform descriptions rebuilt only when a texture changes (see RCGIContactShadows).
 		Rid depth = buffers.GetDepthLayer(0);
-		Rid[] now = [depth, normal, _giTex, _nTex, probeData, irradiance, visibility, _params];
+		Rid[] now = [depth, normal, _giTex, _nTex, _fullTex, probeData, irradiance, visibility, _params];
 		if (_uniforms == null || !now.AsSpan().SequenceEqual(_bound))
 		{
 			_bound = now;
@@ -151,13 +161,20 @@ public partial class RCGIScreenGi : CompositorEffect
 			paramsU.AddId(_params);
 			_uniforms = [Tex(0, _nearest, depth), Tex(1, _nearest, normal), Img(2, _giTex), Img(3, _nTex),
 				Tex(4, _nearest, probeData), Tex(5, _linear, irradiance), Tex(6, _nearest, visibility), paramsU];
+			_resolveUniforms = [.. _uniforms, Img(8, _fullTex)];
 		}
-		Rid set = UniformSetCacheRD.GetCache(_shader, 0, _uniforms);
 
 		long list = _rd.ComputeListBegin();
-		_rd.ComputeListBindComputePipeline(list, _pipeline);
-		_rd.ComputeListBindUniformSet(list, set, 0);
-		_rd.ComputeListDispatch(list, (uint)((low.X + 7) / 8), (uint)((low.Y + 7) / 8), 1);
+		if (scale > 1)
+		{
+			_rd.ComputeListBindComputePipeline(list, _pipeline);
+			_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_shader, 0, _uniforms), 0);
+			_rd.ComputeListDispatch(list, (uint)((low.X + 7) / 8), (uint)((low.Y + 7) / 8), 1);
+			_rd.ComputeListAddBarrier(list);
+		}
+		_rd.ComputeListBindComputePipeline(list, _resolvePipeline);
+		_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_resolveShader, 0, _resolveUniforms), 0);
+		_rd.ComputeListDispatch(list, (uint)((size.X + 7) / 8), (uint)((size.Y + 7) / 8), 1);
 		_rd.ComputeListEnd();
 	}
 
@@ -206,20 +223,30 @@ public partial class RCGIScreenGi : CompositorEffect
 
 	private bool Compile()
 	{
-		string src = "#version 450\n" + FileAccess.GetFileAsString(RCGIPaths.Core + "/rcgi_screen_gi.comp");
-		RDShaderSpirV spirv = _rd.ShaderCompileSpirVFromSource(new RDShaderSource
+		string src = FileAccess.GetFileAsString(RCGIPaths.Core + "/rcgi_screen_gi.comp");
+		Rid Build(string defines, string name)
 		{
-			Language = RenderingDevice.ShaderLanguage.Glsl,
-			SourceCompute = src,
-		});
-		if (!string.IsNullOrEmpty(spirv.CompileErrorCompute))
+			RDShaderSpirV spirv = _rd.ShaderCompileSpirVFromSource(new RDShaderSource
+			{
+				Language = RenderingDevice.ShaderLanguage.Glsl,
+				SourceCompute = "#version 450\n" + defines + src,
+			});
+			if (!string.IsNullOrEmpty(spirv.CompileErrorCompute))
+			{
+				GD.PushError($"GI: screen GI shader ({name}) failed to compile:\n{spirv.CompileErrorCompute}");
+				return new Rid();
+			}
+			return _rd.ShaderCreateFromSpirV(spirv, name);
+		}
+		_shader = Build("", "rcgi_screen_gi");
+		_resolveShader = Build("#define RESOLVE\n", "rcgi_screen_gi_resolve");
+		if (!_shader.IsValid || !_resolveShader.IsValid)
 		{
-			GD.PushError($"GI: screen GI shader failed to compile:\n{spirv.CompileErrorCompute}");
 			_failed = true;
 			return false;
 		}
-		_shader = _rd.ShaderCreateFromSpirV(spirv, "rcgi_screen_gi");
 		_pipeline = _rd.ComputePipelineCreate(_shader);
+		_resolvePipeline = _rd.ComputePipelineCreate(_resolveShader);
 		_nearest = _rd.SamplerCreate(new RDSamplerState
 		{
 			MagFilter = RenderingDevice.SamplerFilter.Nearest,
@@ -242,12 +269,12 @@ public partial class RCGIScreenGi : CompositorEffect
 			return;
 		_released = true;
 		Gi.TextureRdRid = new Rid();
-		Normals.TextureRdRid = new Rid();
 		RenderingDevice rd = _rd;
-		Rid[] rids = [_giTex, _nTex, _params, _pipeline, _shader, _nearest, _linear, .. _retired.ConvertAll(r => r.Tex)];
+		Rid[] rids = [_giTex, _nTex, _fullTex, _params, _resolvePipeline, _pipeline, _resolveShader, _shader, _nearest, _linear,
+			.. _retired.ConvertAll(r => r.Tex)];
 		_retired.Clear();
-		_giTex = _nTex = _params = _pipeline = _shader = _nearest = _linear = new Rid();
-		_uniforms = null;
+		_giTex = _nTex = _fullTex = _params = _pipeline = _shader = _resolvePipeline = _resolveShader = _nearest = _linear = new Rid();
+		_uniforms = _resolveUniforms = null;
 		if (rd == null)
 			return;
 		RenderingServer.CallOnRenderThread(Callable.From(() =>

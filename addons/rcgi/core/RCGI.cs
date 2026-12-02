@@ -187,9 +187,9 @@ public partial class RCGI : Node
 	/// light boundaries sharp while still smoothing the probe grid's steps. 1 = no limit.
 	[Export(PropertyHint.Range, "0.05,1,0.05")] public float BlurMaxDifference = 0.8f;
 	/// How finely the GI is looked up on screen: once per N x N pixels - 1 = every pixel, 2 = half
-	/// resolution, 3 = a third, 4 = a quarter... The materials upsample it from samples on their own surface
-	/// (same depth and facing); where none matches - edges, thin things, glass - a pixel looks the GI up
-	/// itself. Indirect light changes slowly across a surface, so even 4 is hard to tell from 1, while the
+	/// resolution, 3 = a third, 4 = a quarter... Each pixel upsamples it from samples on its own surface
+	/// (same depth and facing); where none matches - edges, thin things - the pixel's own lookup is done
+	/// (all in a compute pass, RCGIScreenGi; glass looks it up in its material). Indirect light changes slowly across a surface, so even 4 is hard to tell from 1, while the
 	/// lookup was the biggest per-frame cost of the GI. Higher values soften GI detail on small objects.
 	[Export(PropertyHint.Range, "1,4,1")] public int GiResolution = 2;
 	/// Contact shadows: short shadows where objects meet (a box on the floor, feet, a shelf on a wall) that
@@ -1996,15 +1996,14 @@ public partial class RCGI : Node
 	private RCGIScreenGi _screenGi;
 	private readonly List<(Node Owner, Compositor Comp, bool Created)> _screenGiHosts = [];
 	private bool _screenGiOn;
-	private int _screenGiScale;
 	private RCGIScreenGi.Inputs _screenGiInputs;
 
-	/// RCGIScreenGi attached to the camera(s) while GiResolution is above 1 and the materials use the
-	/// GI, fed the materials' GI inputs (textures, region table, biases) whenever they change.
+	/// RCGIScreenGi attached to the camera(s) while the materials use the GI (at any GiResolution: the opaque
+	/// materials' GI comes only from it), fed the materials' GI inputs (textures, region table, biases) whenever they change.
 	private void UpdateScreenGi()
 	{
 		int scale = Mathf.Clamp(GiResolution, 1, 32);
-		if (scale == 1 || EffectiveMode != ModeRc)
+		if (EffectiveMode != ModeRc)
 		{
 			DetachScreenGi();
 			return;
@@ -2054,13 +2053,10 @@ public partial class RCGI : Node
 			_screenGiInputs = inp;
 			_screenGi.SetInputs(inp);
 		}
-		if (_screenGi.Ready && (!_screenGiOn || _screenGiScale != scale))
+		if (_screenGi.Ready && !_screenGiOn)
 		{
 			_screenGiOn = true;
-			_screenGiScale = scale;
 			SetMaterialParam(RCGISN.rcgi_screen_gi, _screenGi.Gi);
-			SetMaterialParam(RCGISN.rcgi_screen_gi_n, _screenGi.Normals);
-			SetMaterialParam(RCGISN.rcgi_screen_gi_scale, scale);
 			SetMaterialParam(RCGISN.rcgi_screen_gi_on, true);
 		}
 	}
@@ -2081,7 +2077,6 @@ public partial class RCGI : Node
 			// Not left pointing at textures that are freed below: a material with an empty texture
 			// can't be drawn at all ("uniforms were never supplied").
 			SetMaterialParam(RCGISN.rcgi_screen_gi, new Variant());
-			SetMaterialParam(RCGISN.rcgi_screen_gi_n, new Variant());
 		}
 		if (_screenGi != null)
 		{

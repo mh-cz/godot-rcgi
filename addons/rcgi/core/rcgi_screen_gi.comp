@@ -1,16 +1,26 @@
-// GI at reduced resolution (RCGIScreenGi, RCGI.GiResolution): after Godot's depth prepass, one GI lookup
-// per low-res pixel - the full-res pixel at the centre of its block, its world position from the depth
-// buffer and its normal from the normal buffer. The level materials upsample the result (only from
-// samples on their own surface, else they do the lookup themselves: rcgi_surface).
-// Output: gi.rgb = irradiance (before rc_energy; r < 0: no region covers the point), gi.a = view depth
-// (0 = sky); nrm.xyz = view-space normal * 0.5 + 0.5.
+// Screen GI (RCGIScreenGi, RCGI.GiResolution), after Godot's depth prepass, in two passes:
+// - low-res pass (this file without RESOLVE): one GI lookup per low-res pixel - the full-res pixel at the
+//   centre of its block, its world position from the depth buffer and its normal from the normal buffer.
+//   Output: gi.rgb = irradiance (before rc_energy; r < 0: no region covers the point), gi.a = view depth
+//   (0 = sky); nrm.xyz = view-space normal * 0.5 + 0.5.
+// - resolve pass (RESOLVE): per full-res pixel, the low-res samples on its own surface upsampled, else
+//   (edges, thin things; or every pixel at scale 1) its own lookup. Output: rgb = irradiance, a = 1 where
+//   GI covers the pixel (0: the material keeps the engine's ambient). The level materials only read it.
+//   (The lookup used to be in the materials themselves: rarely run, yet its code alone made every level
+//   pixel ~40% slower to shade - registers. In compute it costs only where it runs.)
 // The lookup is rc_sample() from rc/rc_sample.gdshaderinc, in GLSL - keep the two in sync.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1) uniform sampler2D normal_tex; // Godot's normal_roughness buffer
+#ifdef RESOLVE
+layout(set = 0, binding = 2, rgba16f) uniform restrict readonly image2D low_gi;
+layout(set = 0, binding = 3, rgba8) uniform restrict readonly image2D low_n;
+layout(set = 0, binding = 8, rgba16f) uniform restrict writeonly image2D out_full;
+#else
 layout(set = 0, binding = 2, rgba16f) uniform restrict writeonly image2D out_gi;
 layout(set = 0, binding = 3, rgba8) uniform restrict writeonly image2D out_n;
+#endif
 layout(set = 0, binding = 4) uniform sampler2D rc_probe_data;
 layout(set = 0, binding = 5) uniform sampler2D rc_irradiance; // linear
 layout(set = 0, binding = 6) uniform sampler2D rc_visibility;
@@ -197,6 +207,73 @@ vec4 rc_sample(vec3 P, vec3 N, vec3 S, vec3 V) {
 
 // ----------------------------------------------------------------
 
+#ifdef RESOLVE
+// The 4 low-res samples around full-res pixel `frag`, weighted bilinearly and by how well they match its
+// view depth z and view normal nv. a = 1: used (rgb = irradiance, or none if the samples say no region
+// covers it: rgb < 0); a = 0: no sample on this surface.
+vec4 upsample(vec2 frag, float z, vec3 nv, int scale) {
+	ivec2 ts = imageSize(low_gi);
+	vec2 lp = frag / float(scale) - 0.5;
+	ivec2 b = ivec2(floor(lp));
+	vec2 f = lp - vec2(b);
+	vec3 sum = vec3(0.0);
+	float wsum = 0.0, none = 0.0;
+	for (int i = 0; i < 4; i++) {
+		ivec2 o = ivec2(i & 1, i >> 1);
+		ivec2 q = clamp(b + o, ivec2(0), ts - 1);
+		vec4 s = imageLoad(low_gi, q);
+		if (s.a <= 0.0) {
+			continue; // sky
+		}
+		vec3 qn = imageLoad(low_n, q).xyz * 2.0 - 1.0;
+		float bw = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+		// Same surface: depth within a few percent (more at grazing angles) and facing the same way.
+		float dz = abs(s.a - z) / max(z, 1e-3);
+		float tol = 0.02 + 0.06 * (1.0 - abs(nv.z));
+		float w = bw * clamp(1.0 - dz / tol, 0.0, 1.0) * smoothstep(0.7, 0.95, dot(qn, nv)) + 1e-6 * bw;
+		if (w < 1e-4) {
+			continue;
+		}
+		if (s.r < 0.0) {
+			none += w; // no region covers that sample
+			continue;
+		}
+		sum += s.rgb * w;
+		wsum += w;
+	}
+	if (wsum + none < 0.05) {
+		return vec4(0.0);
+	}
+	return wsum > none ? vec4(sum / wsum, 1.0) : vec4(-1.0, 0.0, 0.0, 1.0);
+}
+
+void main() {
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 full = imageSize(out_full);
+	if (any(greaterThanEqual(px, full))) {
+		return;
+	}
+	float d = texelFetch(depth_tex, px, 0).r;
+	if (d <= 0.0) {
+		imageStore(out_full, px, vec4(0.0)); // sky
+		return;
+	}
+	vec3 Pv = view_pos(vec2(px) + 0.5, d);
+	vec3 Nv = normalize(texelFetch(normal_tex, px, 0).xyz * 2.0 - 1.0);
+	int scale = p.info.w;
+	if (scale > 1) {
+		vec4 up = upsample(vec2(px) + 0.5, -Pv.z, Nv, scale);
+		if (up.a > 0.0) {
+			imageStore(out_full, px, up.r < 0.0 ? vec4(0.0) : up);
+			return;
+		}
+	}
+	vec3 P = (p.view_to_world * vec4(Pv, 1.0)).xyz;
+	vec3 N = normalize(mat3(p.view_to_world) * Nv);
+	vec3 V = normalize(mat3(p.view_to_world) * -Pv);
+	imageStore(out_full, px, rc_sample(P, N, N, V));
+}
+#else
 void main() {
 	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 low = imageSize(out_gi);
@@ -221,3 +298,4 @@ void main() {
 	imageStore(out_gi, q, rc.a > 0.0 ? vec4(rc.rgb, -Pv.z) : vec4(-1.0, 0.0, 0.0, -Pv.z));
 	imageStore(out_n, q, vec4(Nv * 0.5 + 0.5, 1.0));
 }
+#endif
