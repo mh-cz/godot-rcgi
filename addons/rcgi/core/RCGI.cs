@@ -102,7 +102,7 @@ public partial class RCGI : Node
 	/// Where the GI's probes are (each choice shows its own options below; Load Distance and Level Volume
 	/// work with both):
 	/// - Room Volumes: the RCGIVolume nodes placed in the scene ("Generate GI volumes" makes one per
-	///   room). With none placed, one automatic volume covers the whole level (density from Quality).
+	///   room). With none placed there is no GI (unless Level Volume is on).
 	///   Best for indoor levels.
 	/// - Camera Volumes: nested volumes around the camera, for open areas and big worlds - fine probes
 	///   close by, each next one twice the size and spacing (CameraVolumeLevels): detail near the camera,
@@ -122,8 +122,7 @@ public partial class RCGI : Node
 	/// Editor: one RCGIVolume per room - each child of the level node that has geometry (descending through
 	/// single-child wrappers) gets a volume fitted to its meshes, probe spacing from Quality, smaller rooms
 	/// (corridors, ducts) taking priority where they overlap. They become children of this node, replacing
-	/// the previous ones; adjust them freely afterwards. Without any RCGIVolume the whole level is covered
-	/// by one automatic volume when the game starts.
+	/// the previous ones; adjust them freely afterwards.
 	[ExportToolButton("Generate GI volumes")]
 	public Callable GenerateVolumesButton => Callable.From(GenerateVolumes);
 	/// Extent (m) of the innermost camera volume, centred on the camera.
@@ -350,7 +349,7 @@ public partial class RCGI : Node
 	/// Most probe directions re-merged per frame for skeleton meshes, within MergeBudget (their changes
 	/// re-merging into the levels below); beyond this they take more frames instead.
 	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int SkeletonMeshMergeBudget = 150_000;
-	/// Level-0 probes the automatic volume (no RCGIVolume in the scene) and "Generate GI volumes" aim for;
+	/// Level-0 probes "Generate GI volumes" aims for (over all the rooms it makes);
 	/// probe spacing follows from the volume (never below 0.25 m). Set by Quality.
 	[Export(PropertyHint.Range, "5000,500000,5000,or_greater")] public int AutoProbeBudget = 60000;
 	/// Most mesh triangles traced at once (all mesh surfaces in use, ~112 bytes of GPU memory each with

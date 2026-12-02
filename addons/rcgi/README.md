@@ -64,9 +64,10 @@ Building the level:
 
 Choosing the setup (RCGI's **Volumes** group; the inspector only shows what applies):
 - **Volume Setup = Room Volumes** (default): placed RCGIVolume nodes (**Generate GI volumes** makes one
-  per room), or one automatic volume over the whole level when none are placed. Indoor levels.
-- **Volume Setup = Camera Volume**: one volume follows the camera (size, spacing, step); placed
-  RCGIVolumes still add detail where they exist. Open areas and big worlds.
+  per room). With none placed there is no GI unless **Level Volume** is on. Indoor levels.
+- **Volume Setup = Camera Volume**: nested volumes follow the camera (**Camera Volume Levels**, each
+  twice the size and spacing of the one inside), scrolling in place; placed RCGIVolumes still add detail
+  where they exist. Open areas and big worlds.
 - With either: **Load Distance** streams the placed volumes, **Level Volume** adds a coarse always-loaded
   volume under everything. **Terrain Meshes** (own group) works with any setup; **Use Disk Cache** is in
   Advanced > Performance.

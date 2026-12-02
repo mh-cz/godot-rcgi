@@ -489,10 +489,10 @@ public partial class RCGIManager : Node
 		if (_regions.Count == 0)
 		{
 			if (Layout == null)
-				GD.PushWarning("RC: no RCGIVolume nodes in the scene; Radiance Cascades is disabled.");
-			else // streaming: no volume near the camera
-				ApplyMode();
+				GD.PushWarning("RC: no RCGIVolume in the scene, so no GI: place volumes (\"Generate GI volumes\" on the RCGI " +
+					"node makes one per room), tick Level Volume, or use Camera Volumes.");
 			_layoutOk = false;
+			ApplyMode(); // the materials use the engine's ambient light
 			return;
 		}
 		if (_regions.Count > MaxRegions)
@@ -577,19 +577,6 @@ public partial class RCGIManager : Node
 			int p = b.Priority.CompareTo(a.Priority);
 			return p != 0 ? p : a.ProbeSpacing.CompareTo(b.ProbeSpacing);
 		});
-		if (nodes.Count == 0 && Layout == null)
-		{
-			// No RCGIVolume: one around the level, probe spacing from RCGI.AutoProbeBudget.
-			Aabb bounds = _scene.StaticBounds().Grow(0.25f);
-			float spacing = RCGI.SpacingForBudget(bounds.Size.X * bounds.Size.Y * bounds.Size.Z, _scene.AutoProbeBudget);
-			var auto = new RCGIVolume { Name = "AutoVolume", Size = bounds.Size, ProbeSpacing = spacing };
-			AddChild(auto);
-			auto.GlobalPosition = bounds.GetCenter();
-			nodes.Add(auto);
-			GD.Print($"RC: no RCGIVolume in the scene; covering the level automatically ({bounds.Size.X:0.#} x " +
-				$"{bounds.Size.Y:0.#} x {bounds.Size.Z:0.#} m, spacing {spacing:0.##} m). Use the GI node's " +
-				"\"Generate GI volumes\" for one volume per room.");
-		}
 		foreach (RCGIVolume v in nodes)
 		{
 			Aabb box = Layout != null && Layout.TryGetValue(v, out Aabb b) ? b : new Aabb(v.Min, v.Max - v.Min);
