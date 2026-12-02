@@ -2024,7 +2024,7 @@ public partial class RCGI : Node
 			AttachEffect(_screenGi, c, _screenGiHosts);
 
 		// What the materials sample, handed to the effect when anything differs.
-		Rid Tex(StringName n) => _materialParams.TryGetValue(n, out Variant v) && v.Obj is Texture2Drd t ? t.TextureRdRid : new Rid();
+		Texture2Drd Tex(StringName n) => _materialParams.TryGetValue(n, out Variant v) ? v.Obj as Texture2Drd : null;
 		float F(StringName n, float d) => _materialParams.TryGetValue(n, out Variant v) ? (float)v.AsDouble() : d;
 		int I(StringName n, int d) => _materialParams.TryGetValue(n, out Variant v) ? v.AsInt32() : d;
 		bool B(StringName n, bool d) => _materialParams.TryGetValue(n, out Variant v) ? v.AsBool() : d;

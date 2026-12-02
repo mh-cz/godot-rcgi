@@ -16,7 +16,10 @@ public partial class RCGIScreenGi : CompositorEffect
 	/// The materials' GI inputs (RCGI, main thread): a new object each time something changes.
 	public sealed class Inputs
 	{
-		public Rid ProbeData, Irradiance, Visibility; // RD textures
+		// The materials' Texture2Drd objects, not their RIDs: RCGIManager replaces and frees the atlases on the
+		// render thread (atlas growth, Blur off), and a RID copied on the main thread was then bound after
+		// being freed ("Texture (binding: 5) is not a valid texture"). Read when the effect draws.
+		public Texture2Drd ProbeData, Irradiance, Visibility;
 		public float[] RegionTable = new float[64 * 4];
 		public int RegionCount, VisRes = 12, Tile = 8, Scale = 2;
 		public float VisRange = 2f, NormalBias = 0.25f, ViewBias = 0.25f;
@@ -69,12 +72,13 @@ public partial class RCGIScreenGi : CompositorEffect
 	{
 		if (effectCallbackType != (int)EffectCallbackTypeEnum.PreOpaque || _failed || _released || _in is not Inputs inp)
 			return;
-		if (!inp.ProbeData.IsValid || !inp.Irradiance.IsValid || !inp.Visibility.IsValid)
-			return;
 		if (renderData.GetRenderSceneBuffers() is not RenderSceneBuffersRD buffers || renderData.GetRenderSceneData() is not RenderSceneData data)
 			return;
 		_rd ??= RenderingServer.GetRenderingDevice();
 		FreeRetired();
+		Rid probeData = Live(inp.ProbeData), irradiance = Live(inp.Irradiance), visibility = Live(inp.Visibility);
+		if (!probeData.IsValid || !irradiance.IsValid || !visibility.IsValid)
+			return;
 		if (!_shader.IsValid && !Compile())
 			return;
 		Vector2I size = buffers.GetInternalSize();
@@ -126,7 +130,7 @@ public partial class RCGIScreenGi : CompositorEffect
 
 		// Uniform descriptions rebuilt only when a texture changes (see RCGIContactShadows).
 		Rid depth = buffers.GetDepthLayer(0);
-		Rid[] now = [depth, normal, _giTex, _nTex, inp.ProbeData, inp.Irradiance, inp.Visibility, _params];
+		Rid[] now = [depth, normal, _giTex, _nTex, probeData, irradiance, visibility, _params];
 		if (_uniforms == null || !now.AsSpan().SequenceEqual(_bound))
 		{
 			_bound = now;
@@ -146,7 +150,7 @@ public partial class RCGIScreenGi : CompositorEffect
 			var paramsU = new RDUniform { UniformType = RenderingDevice.UniformType.UniformBuffer, Binding = 7 };
 			paramsU.AddId(_params);
 			_uniforms = [Tex(0, _nearest, depth), Tex(1, _nearest, normal), Img(2, _giTex), Img(3, _nTex),
-				Tex(4, _nearest, inp.ProbeData), Tex(5, _linear, inp.Irradiance), Tex(6, _nearest, inp.Visibility), paramsU];
+				Tex(4, _nearest, probeData), Tex(5, _linear, irradiance), Tex(6, _nearest, visibility), paramsU];
 		}
 		Rid set = UniformSetCacheRD.GetCache(_shader, 0, _uniforms);
 
@@ -155,6 +159,13 @@ public partial class RCGIScreenGi : CompositorEffect
 		_rd.ComputeListBindUniformSet(list, set, 0);
 		_rd.ComputeListDispatch(list, (uint)((low.X + 7) / 8), (uint)((low.Y + 7) / 8), 1);
 		_rd.ComputeListEnd();
+	}
+
+	/// The texture's current RID if it is alive on the RenderingDevice (render thread), else an empty one.
+	private Rid Live(Texture2Drd t)
+	{
+		Rid r = t?.TextureRdRid ?? new Rid();
+		return r.IsValid && _rd.TextureIsValid(r) ? r : new Rid();
 	}
 
 	private Rid Create(Vector2I size, RenderingDevice.DataFormat format) => _rd.TextureCreate(new RDTextureFormat
