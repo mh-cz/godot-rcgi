@@ -609,7 +609,7 @@ public partial class RCGI : Node
 	/// are now: at load, after an origin shift, and when the GI re-places probes around something that
 	/// moved (RCGIManager.RePlace). New lists replace the old ones (a background layout may be reading
 	/// those). Skeleton meshes are left out (they don't move probes).
-	public void RefreshPlacementGeometry()
+	public void RefreshPlacementGeometry(bool buildSdf = true)
 	{
 		var boxes = new List<Obb>();
 		var emissive = new List<Obb>();
@@ -680,9 +680,14 @@ public partial class RCGI : Node
 			_sdfGrid = null;
 			_emissiveGrid = null;
 		}
-		RebuildMeshSdf(Vector3.Zero);
+		if (buildSdf)
+			RebuildMeshSdf(Vector3.Zero);
 		_staticSignature = null;
 	}
+
+	/// The mesh distance field from the lists RefreshPlacementGeometry(buildSdf: false) read: the costly
+	/// part, which needs no scene tree access (a GI re-place builds it on its background task).
+	public void BuildPlacementSdf() => RebuildMeshSdf(Vector3.Zero);
 
 	private bool _meshSdfReported;
 
@@ -1723,7 +1728,11 @@ public partial class RCGI : Node
 	/// drops nodes that were freed without leaving the tree first.
 	public override void _Process(double delta)
 	{
-		JoinGi(); // before anything changes the scene data the GI's worker reads
+		// A GI frame still running (a long one: scrolling, re-placing) isn't waited for: the GI skips a
+		// frame instead, and what changes the data it reads (registering meshes, material edits) waits too.
+		bool giBusy = GiBusy;
+		if (!giBusy)
+			JoinGi(); // before anything changes the scene data the GI's worker reads
 		if (Engine.IsEditorHint() && HasMeta(RCGISN.rcgi_preview_copy) && !_assemblyFresh)
 			return; // a preview copy from before a C# reload: its owner removes it (ManagePreview)
 		if (!_isPreview)
@@ -1737,18 +1746,21 @@ public partial class RCGI : Node
 		// editing a material): put the GI ones back now and then.
 		if (_isPreview && ++_reapplyFrame % 30 == 0)
 			ReapplyEditorMaterials();
-		if (_pendingAdd.Count > 0)
+		if (!giBusy)
 		{
-			var pending = new List<MeshInstance3D>(_pendingAdd);
-			_pendingAdd.Clear();
-			foreach (MeshInstance3D mi in pending)
-				if (IsInstanceValid(mi) && mi.IsInsideTree() && ShouldTrack(mi))
-					Register(mi);
+			if (_pendingAdd.Count > 0)
+			{
+				var pending = new List<MeshInstance3D>(_pendingAdd);
+				_pendingAdd.Clear();
+				foreach (MeshInstance3D mi in pending)
+					if (IsInstanceValid(mi) && mi.IsInsideTree() && ShouldTrack(mi))
+						Register(mi);
+			}
+			foreach (MeshInstance3D mi in new List<MeshInstance3D>(_tracked))
+				if (!IsInstanceValid(mi))
+					Unregister(mi);
+			PollMaterialEdits();
 		}
-		foreach (MeshInstance3D mi in new List<MeshInstance3D>(_tracked))
-			if (!IsInstanceValid(mi))
-				Unregister(mi);
-		PollMaterialEdits();
 		UpdateCapsules();
 		UpdateContactShadows();
 		UpdateBoneBoxes();
@@ -3152,10 +3164,16 @@ public partial class RCGI : Node
 	{
 		if (_captured)
 			return; // a second manager (streaming) this frame: same snapshot
-		RefreshGeometry();
+		// Only the scene tree reads here; packing and the top-level BVH (RefreshGeometry) run on the GI
+		// worker that first asks for them.
+		Snapshot();
 		RefreshMeshTransforms();
+		_captureCount++;
 		_captured = true;
 	}
+
+	/// A GI manager's frame is still running on its worker.
+	private bool GiBusy => (Rc?.Busy ?? false) || (_pendingRc != null && _pendingRc.Busy);
 
 	/// Waits for the GI managers' workers; the snapshot may change again. Before anything changes the
 	/// scene's tracked nodes, lists or packed data.
@@ -3250,12 +3268,22 @@ public partial class RCGI : Node
 	/// out of the top-level BVH.
 	private void RefreshGeometry()
 	{
-		if (_captured)
-			return;
-		ulong frame = Engine.GetProcessFrames();
-		if (frame == _geometryRefreshFrame)
-			return;
-		_geometryRefreshFrame = frame;
+		lock (_geometryLock)
+		{
+			// Captured (CaptureFrame): once per capture, on the first GI worker that asks. Else once per frame.
+			if (_captured ? _geometryCapture == _captureCount : Engine.GetProcessFrames() == _geometryRefreshFrame)
+				return;
+			_geometryCapture = _captureCount;
+			_geometryRefreshFrame = Engine.GetProcessFrames();
+			RefreshGeometryLocked();
+		}
+	}
+
+	private readonly object _geometryLock = new();
+	private long _captureCount, _geometryCapture = -1;
+
+	private void RefreshGeometryLocked()
+	{
 		_geometryClock++;
 		if (_blasDirty)
 		{

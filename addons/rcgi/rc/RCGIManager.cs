@@ -1659,11 +1659,11 @@ public partial class RCGIManager : Node
 	/// computed on a worker from the current geometry; ApplyRePlace takes the result a frame or two later.
 	private void StartRePlace(List<(Aabb Box, bool Geometry)> changed)
 	{
-		// The placement geometry (distance field, lookup grids) was rebuilt on the main thread only if static
-		// geometry changed (see DetectGeometryChanges): a scrolled region or a skeleton mesh zone re-places
-		// probes in an unchanged world.
-		_scene.SceneDistance(Vector3.Zero, 0f); // lookup grids built here, not on the worker
-		_scene.EmissiveDistance(Vector3.Zero, 0f);
+		// The placement geometry was read from the nodes (main thread) only if static geometry changed (see
+		// DetectGeometryChanges): a scrolled region or a skeleton mesh zone re-places probes in an unchanged
+		// world. Its distance field is then built on the task below, before placing.
+		bool buildSdf = _placementSdfStale;
+		_placementSdfStale = false;
 		var jobs = new List<RePlaceJob>();
 		foreach (RegionInfo region in _regions)
 		{
@@ -1689,6 +1689,10 @@ public partial class RCGIManager : Node
 		var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, System.Environment.ProcessorCount / 2) };
 		_replaceTask = System.Threading.Tasks.Task.Run(() =>
 		{
+			if (buildSdf)
+				_scene.BuildPlacementSdf();
+			_scene.SceneDistance(Vector3.Zero, 0f); // lookup grids built here, before the parallel loop
+			_scene.EmissiveDistance(Vector3.Zero, 0f);
 			foreach (RePlaceJob job in jobs)
 			{
 				Entry e0 = _entries[job.Entry];

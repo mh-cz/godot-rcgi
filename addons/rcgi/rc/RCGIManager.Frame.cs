@@ -32,7 +32,7 @@ public partial class RCGIManager
 	private byte[] _inLightData = [];
 	private int _inLightCount;
 	private readonly HashSet<Node> _skeletonMeshGone = [];
-	private bool _wantPlacementGeometry, _placementGeometryFresh;
+	private bool _wantPlacementGeometry, _placementGeometryFresh, _placementSdfStale;
 
 	/// Runs `action` on the main thread: now, or when the worker's frame is joined (in call order).
 	private void OnMain(Action action)
@@ -80,8 +80,15 @@ public partial class RCGIManager
 
 	private long _mainWaitTicks;
 
+	/// Its frame is still running on the worker.
+	public bool Busy => _frameTask != null && !_frameTask.IsCompleted;
+
 	public override void _Process(double delta)
 	{
+		// Not waited for: a frame that runs long (scrolling, re-placing) delays the GI by a frame or
+		// two instead of stalling the game. Its inputs stay as captured (RCGI keeps its snapshot).
+		if (Busy)
+			return;
 		long t0 = Stopwatch.GetTimestamp();
 		_mainWaitTicks = 0;
 		JoinFrame();
@@ -167,8 +174,9 @@ public partial class RCGIManager
 		if (_wantPlacementGeometry)
 		{
 			_wantPlacementGeometry = false;
-			_scene.RefreshPlacementGeometry();
+			_scene.RefreshPlacementGeometry(buildSdf: false); // node transforms; its distance field on the re-place task
 			_placementGeometryFresh = true;
+			_placementSdfStale = true;
 		}
 	}
 
