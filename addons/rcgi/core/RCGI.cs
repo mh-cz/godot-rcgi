@@ -1396,7 +1396,7 @@ public partial class RCGI : Node
 		BaseMaterial3D first = null;
 		for (int surface = 0; surface < mi.Mesh.GetSurfaceCount(); surface++)
 		{
-			BaseMaterial3D src = whole ?? SourceMaterial(mi.GetSurfaceOverrideMaterial(surface))
+			BaseMaterial3D src = whole ?? SourceMaterial(OwnSurfaceMaterial(mi, surface))
 				?? SourceMaterial(mi.Mesh.SurfaceGetMaterial(surface));
 			if (src == null)
 				continue;
@@ -1577,11 +1577,16 @@ public partial class RCGI : Node
 		set => Engine.GetMainLoop().SetMeta(RCGISN.rcgi_editor_preview, value);
 	}
 
+	/// The node's surface override material, or null. A MeshInstance3D whose override list was never sized to its
+	/// mesh (size 0 while the mesh has surfaces) makes GetSurfaceOverrideMaterial print an index error per call.
+	private static Material OwnSurfaceMaterial(MeshInstance3D mi, int surface)
+		=> surface < mi.GetSurfaceOverrideMaterialCount() ? mi.GetSurfaceOverrideMaterial(surface) : null;
+
 	/// A GI material on a surface: on the node at runtime; in the editor preview only on the renderer's
 	/// instance, so nothing reaches the saved scene.
 	private void UseGiMaterial(MeshInstance3D mi, int surface, ShaderMaterial sm)
 	{
-		if (!_isPreview)
+		if (!_isPreview && surface < mi.GetSurfaceOverrideMaterialCount())
 		{
 			mi.SetSurfaceOverrideMaterial(surface, sm);
 			return;
@@ -1617,7 +1622,7 @@ public partial class RCGI : Node
 		{
 			if (!IsInstanceValid(mi) || !mi.IsInsideTree())
 				continue;
-			Material own = mi.GetSurfaceOverrideMaterial(surface);
+			Material own = OwnSurfaceMaterial(mi, surface);
 			RenderingServer.InstanceSetSurfaceOverrideMaterial(mi.GetInstance(), surface, own?.GetRid() ?? new Rid());
 			RenderingServer.InstanceGeometrySetMaterialOverride(mi.GetInstance(), mi.MaterialOverride?.GetRid() ?? new Rid());
 		}
@@ -2346,7 +2351,7 @@ public partial class RCGI : Node
 		BaseMaterial3D whole = SourceMaterial(mi.MaterialOverride);
 		if (mi.Mesh is BoxMesh box)
 		{
-			BaseMaterial3D src = whole ?? SourceMaterial(mi.GetSurfaceOverrideMaterial(0)) ?? SourceMaterial(box.Material);
+			BaseMaterial3D src = whole ?? SourceMaterial(OwnSurfaceMaterial(mi, 0)) ?? SourceMaterial(box.Material);
 			if (src == null)
 				return;
 			ShaderMaterial sm = Convert(src);
@@ -2415,7 +2420,7 @@ public partial class RCGI : Node
 		// surface override or the mesh's own material) is converted and traced as its own instance(s).
 		for (int surface = 0; surface < mi.Mesh.GetSurfaceCount(); surface++)
 		{
-			BaseMaterial3D src = whole ?? SourceMaterial(mi.GetSurfaceOverrideMaterial(surface))
+			BaseMaterial3D src = whole ?? SourceMaterial(OwnSurfaceMaterial(mi, surface))
 				?? SourceMaterial(mi.Mesh.SurfaceGetMaterial(surface));
 			if (src == null)
 				continue;
