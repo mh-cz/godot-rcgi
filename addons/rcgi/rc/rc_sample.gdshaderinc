@@ -71,16 +71,42 @@ vec4 rc_probe(int gp) {
 	return texelFetch(rc_probe_data, ivec2(gp % RC_PROBE_DATA_WIDTH, gp / RC_PROBE_DATA_WIDTH), 0);
 }
 
-// The texel inside a probe's tile for direction S (same for all 8 probes of a lookup): oct-encoded,
-// clamped half a texel inside the tile, in atlas UV units (divided by the atlas size).
-vec2 rc_irradiance_offset(vec3 S) {
-	float s = float(rc_tile);
-	return clamp((rc_oct_encode(S) * 0.5 + 0.5) * s, vec2(0.5), vec2(s - 0.5)) / vec2(textureSize(rc_irradiance, 0));
+// The 2x2 texels around direction S in a probe's octahedral tile, and their bilinear weights - once per
+// lookup (the same for all 8 probes). Texels past the tile's edge are folded across the octahedral seam
+// onto the texel they continue into: a direction on a seam - straight down is all four corners - blends
+// the texels on both sides. (Hardware filtering clamped inside the tile took one side only, picked by the
+// sign of the normal's tiny x / z: on a ceiling, the screen normal's rounding then flipped the light
+// between corners - tilted ~10 degrees apart - as the camera turned.)
+ivec2 rc_oct_fold(ivec2 t, int s) {
+	if (t.x < 0) {
+		t = ivec2(-1 - t.x, s - 1 - t.y);
+	} else if (t.x >= s) {
+		t = ivec2(2 * s - 1 - t.x, s - 1 - t.y);
+	}
+	if (t.y < 0) {
+		t = ivec2(s - 1 - t.x, -1 - t.y);
+	} else if (t.y >= s) {
+		t = ivec2(s - 1 - t.x, 2 * s - 1 - t.y);
+	}
+	return t;
 }
 
-// tile_uv = atlas UV of one tile (rc_tile / atlas size); offset = rc_irradiance_offset(S).
-vec4 rc_probe_irradiance_at(int slot, vec2 tile_uv, vec2 offset) {
-	return texture(rc_irradiance, vec2(rc_slot_tile(slot)) * tile_uv + offset);
+void rc_irradiance_taps(vec3 S, out ivec2 t0, out ivec2 t1, out ivec2 t2, out ivec2 t3, out vec4 tw) {
+	int s = rc_tile;
+	vec2 tc = (rc_oct_encode(S) * 0.5 + 0.5) * float(s) - 0.5;
+	ivec2 b = ivec2(floor(tc));
+	vec2 f = tc - vec2(b);
+	t0 = rc_oct_fold(b, s);
+	t1 = rc_oct_fold(b + ivec2(1, 0), s);
+	t2 = rc_oct_fold(b + ivec2(0, 1), s);
+	t3 = rc_oct_fold(b + ivec2(1, 1), s);
+	tw = vec4((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+}
+
+vec4 rc_probe_irradiance_at(int slot, ivec2 t0, ivec2 t1, ivec2 t2, ivec2 t3, vec4 tw) {
+	ivec2 o = rc_slot_tile(slot) * rc_tile;
+	return texelFetch(rc_irradiance, o + t0, 0) * tw.x + texelFetch(rc_irradiance, o + t1, 0) * tw.y
+		+ texelFetch(rc_irradiance, o + t2, 0) * tw.z + texelFetch(rc_irradiance, o + t3, 0) * tw.w;
 }
 
 // How visible a point at distance `dist` along `dir` is from the probe (0..1). The 2x2 map texels
@@ -124,8 +150,9 @@ vec4 rc_sample_region(int r, vec3 P, vec3 N, vec3 S, vec3 V, out float fade) {
 	ivec3 base = clamp(ivec3(floor(rel)), ivec3(0), counts - ivec3(2));
 	vec3 alpha = clamp(rel - vec3(base), vec3(0.0), vec3(1.0));
 
-	vec2 irr_offset = rc_irradiance_offset(S); // once per lookup, not per probe
-	vec2 tile_uv = vec2(float(rc_tile)) / vec2(textureSize(rc_irradiance, 0));
+	ivec2 it0, it1, it2, it3;
+	vec4 itw;
+	rc_irradiance_taps(S, it0, it1, it2, it3, itw); // once per lookup, not per probe
 	vec2 vis_inv_size = 1.0 / vec2(textureSize(rc_visibility, 0));
 
 	vec3 sum = vec3(0.0);
@@ -166,7 +193,7 @@ vec4 rc_sample_region(int r, vec3 P, vec3 N, vec3 S, vec3 V, out float fade) {
 			w *= w * w / 0.04;
 		}
 
-		vec4 irr = rc_probe_irradiance_at(slot, tile_uv, irr_offset);
+		vec4 irr = rc_probe_irradiance_at(slot, it0, it1, it2, it3, itw);
 		w *= tri.x * tri.y * tri.z * irr.a;
 		wfull += w;
 		w *= rc_probe_fade(pd.w);
