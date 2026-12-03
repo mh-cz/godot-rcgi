@@ -215,6 +215,16 @@ public partial class RCGI : Node
 	[Export(PropertyHint.Range, "0,1,0.05")] public float ReflectionMaxRoughness = 0.4f;
 	/// How far (m) reflection rays look; past it they see the sky.
 	[Export(PropertyHint.Range, "1,500,1,or_greater,suffix:m")] public float ReflectionDistance = 100f;
+	/// Reflection rays traced once per N x N pixels (1 = every pixel, 2 = half resolution...), upsampled by
+	/// the materials from samples on their own surface. Their cost is per ray: 2 is about a quarter of 1,
+	/// a bit softer.
+	[Export(PropertyHint.Range, "1,4,1")] public int ReflectionResolution = 2;
+	/// Lamps whose shadows show in reflections, per reflected point: the strongest there. Weaker lamps light
+	/// reflected surfaces unshadowed. Each is one more ray per reflection ray - most of the reflections' cost.
+	[Export(PropertyHint.Range, "0,4,1")] public int ReflectionShadowedLights = 4;
+	/// How much a surface's roughness blurs its reflection (0 = always sharp). The blur grows with the
+	/// reflected thing's distance from the surface, like a glossy reflection's.
+	[Export(PropertyHint.Range, "0,4,0.05")] public float ReflectionBlur = 1f;
 	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
 	/// Keep them below half the thinnest wall's thickness.
 	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.13f;
@@ -2107,6 +2117,7 @@ public partial class RCGI : Node
 	private bool _screenGiOn;
 	private RCGIScreenGi.Inputs _screenGiInputs;
 	private float _reflectRoughness = -1f; // what the materials were given (rcgi_reflect_roughness)
+	private int _reflectScale = 1; // likewise (rcgi_reflect_scale; the shader's default)
 
 	/// RCGIScreenGi attached to the camera(s) while the materials use the GI (at any GiResolution: the opaque
 	/// materials' GI comes only from it), fed the materials' GI inputs (textures, region table, biases) whenever they change.
@@ -2149,6 +2160,9 @@ public partial class RCGI : Node
 			ReflectRoughness = Mathf.Clamp(ReflectionMaxRoughness, 0f, 1f),
 			ReflectDistance = Mathf.Max(ReflectionDistance, 0.1f),
 			Energy = F(RCGISN.rc_energy, 1f),
+			ReflectScale = Math.Clamp(ReflectionResolution, 1, 4),
+			ReflectShadowed = Math.Clamp(ReflectionShadowedLights, 0, 4),
+			ReflectBlur = Mathf.Max(ReflectionBlur, 0f),
 		};
 		if (_materialParams.TryGetValue(RCGISN.rc_region_table, out Variant table))
 		{
@@ -2175,6 +2189,12 @@ public partial class RCGI : Node
 			_reflectRoughness = maxRough;
 			SetMaterialParam(RCGISN.rcgi_reflect_roughness, maxRough);
 		}
+		int reflectScale = Math.Clamp(ReflectionResolution, 1, 4);
+		if (reflectScale != _reflectScale)
+		{
+			_reflectScale = reflectScale;
+			SetMaterialParam(RCGISN.rcgi_reflect_scale, reflectScale);
+		}
 	}
 
 	private static bool SameInputs(RCGIScreenGi.Inputs a, RCGIScreenGi.Inputs b) =>
@@ -2183,7 +2203,8 @@ public partial class RCGI : Node
 		&& a.VisRange == b.VisRange && a.NormalBias == b.NormalBias && a.ViewBias == b.ViewBias
 		&& a.UseVisibility == b.UseVisibility && a.SmoothVisibility == b.SmoothVisibility
 		&& a.Rc == b.Rc && a.Reflections == b.Reflections && a.ReflectRoughness == b.ReflectRoughness
-		&& a.ReflectDistance == b.ReflectDistance && a.Energy == b.Energy
+		&& a.ReflectDistance == b.ReflectDistance && a.Energy == b.Energy && a.ReflectScale == b.ReflectScale
+		&& a.ReflectShadowed == b.ReflectShadowed && a.ReflectBlur == b.ReflectBlur
 		&& a.RegionTable.AsSpan().SequenceEqual(b.RegionTable);
 
 	private void DetachScreenGi()

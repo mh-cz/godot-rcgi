@@ -75,6 +75,7 @@ uniform sampler2D rcgi_screen_gi : filter_nearest, repeat_disable;
 // (< 0: off). Opaque materials only.
 uniform float rcgi_reflect_roughness = -1.0;
 uniform sampler2D rcgi_reflection : filter_nearest, repeat_disable;
+uniform int rcgi_reflect_scale = 1; // full-res pixels per reflection texel (RCGI.ReflectionResolution)
 
 varying vec3 v_world_pos;
 varying vec3 v_world_normal;
@@ -178,13 +179,36 @@ void fragment() {
 	// up bright sky reflections.
 	RADIANCE = gi;
 #ifndef GI_ALPHA_BLEND
-	// Smooth ones: the traced reflection where it was made for this pixel (its depth, as the screen GI),
-	// fading into the stand-in towards the roughest reflecting surface.
-	if (rcgi_mode != 0 && roughness <= rcgi_reflect_roughness && all(lessThan(ivec2(FRAGCOORD.xy), textureSize(rcgi_reflection, 0)))) {
-		vec4 r = texelFetch(rcgi_reflection, ivec2(FRAGCOORD.xy), 0);
-		if (r.a > 0.0 && abs(r.a - z) <= z_tol) {
+	// Smooth ones: the traced reflection where it was made for this pixel's surface (its depth, as the
+	// screen GI; at reduced resolution the 4 samples around it, bilinear, from this surface only), fading
+	// into the stand-in towards the roughest reflecting surface.
+	if (rcgi_mode != 0 && roughness <= rcgi_reflect_roughness) {
+		int rs = max(rcgi_reflect_scale, 1);
+		ivec2 rts = min(textureSize(rcgi_reflection, 0), (ivec2(VIEWPORT_SIZE) + rs - 1) / rs);
+		vec3 sum = vec3(0.0);
+		float wsum = 0.0;
+		if (rs == 1) {
+			if (all(lessThan(ivec2(FRAGCOORD.xy), rts))) {
+				vec4 r = texelFetch(rcgi_reflection, ivec2(FRAGCOORD.xy), 0);
+				wsum = r.a > 0.0 && abs(r.a - z) <= z_tol ? 1.0 : 0.0;
+				sum = r.rgb * wsum;
+			}
+		} else {
+			vec2 lp = FRAGCOORD.xy / float(rs) - 0.5;
+			ivec2 b = ivec2(floor(lp));
+			vec2 f = lp - vec2(b);
+			for (int i = 0; i < 4; i++) {
+				ivec2 o = ivec2(i & 1, i >> 1);
+				vec4 r = texelFetch(rcgi_reflection, clamp(b + o, ivec2(0), rts - 1), 0);
+				float dz = abs(r.a - z) / max(z, 1e-3);
+				float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y) * (r.a > 0.0 ? clamp(1.0 - dz / 0.03, 0.0, 1.0) : 0.0);
+				sum += r.rgb * w;
+				wsum += w;
+			}
+		}
+		if (wsum > 1e-3) {
 			float rough = smoothstep(0.5 * rcgi_reflect_roughness, rcgi_reflect_roughness, roughness);
-			RADIANCE = vec4(mix(r.rgb, gi.rgb, rough), 1.0);
+			RADIANCE = vec4(mix(sum / wsum, gi.rgb, rough), 1.0);
 		}
 	}
 #endif

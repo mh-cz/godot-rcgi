@@ -1,6 +1,6 @@
 // Traced reflections (RCGI.Reflections): per full-res pixel of a smooth enough surface, one ray along the
 // mirror direction through the GI's scene (rcgi_geometry: boxes, meshes, terrain), its hit shaded as the
-// RC trace pass shades ray hits (rc_scene direct_light: emission, sun and lamps with shadow rays) plus the
+// RC trace pass shades ray hits (emission, sun and lamps, see reflect_direct) plus the
 // probes' irradiance there; a miss sees the GI's sky. The level materials use it as their RADIANCE
 // (rcgi_surface). What it can't show: textures (one colour per object), smooth shading (face normals),
 // specular highlights, and anything the GI doesn't trace (particles, small meshes).
@@ -8,6 +8,13 @@
 // manager's scene (RCGIManager.ReflectBindings); set 1 the view's, from RCGIScreenGi. Runs right after the
 // screen GI passes and, like them, writes its view into the top-left corner of a texture shared by
 // every camera: a = the pixel's view depth (negative: no reflection here, the material keeps the GI).
+// At RCGI.ReflectionResolution N one ray per N x N pixels (the block's centre pixel), into a reduced-size
+// texture the materials upsample from samples of their own depth.
+// Glossy surfaces (roughness > 0) get a blurred reflection: the blur radius a glossy lobe would spread over
+// (roughness^2 x distance to what is reflected, in texels at the surface's depth) goes to rv_radius, and
+// rcgi_reflect_blur.comp blurs by it.
+// Shadow rays at the hit are most of the cost (one per lamp in range): only the strongest few lamps there
+// (misc4.x, RCGI.ReflectionShadowedLights) are shadowed, the rest added unshadowed; glass doesn't tint.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 #ifdef MSAA
@@ -19,6 +26,8 @@ layout(set = 1, binding = 0) uniform sampler2D rv_depth;
 layout(set = 1, binding = 1) uniform sampler2D rv_normal; // Godot's normal_roughness buffer
 #endif
 layout(set = 1, binding = 2, rgba16f) uniform restrict writeonly image2D rv_out;
+// Blur radius of each texel (texels; 0 = sharp), for rcgi_reflect_blur.comp: glossy surfaces.
+layout(set = 1, binding = 4, r16f) uniform restrict writeonly image2D rv_radius;
 
 // The screen GI's params buffer of this view (layout in rcgi_screen_gi.comp) and one vec4 more.
 layout(set = 1, binding = 3, std140) uniform ViewParams {
@@ -28,7 +37,9 @@ layout(set = 1, binding = 3, std140) uniform ViewParams {
 	ivec4 info;
 	vec4 misc;
 	vec4 misc2; // y/z full-res size
-	vec4 misc3; // x roughest surface reflecting, y GI energy (the materials' rc_energy), z max ray length (m)
+	vec4 misc3; // x roughest surface reflecting, y GI energy (the materials' rc_energy), z max ray length (m),
+	            // w full-res pixels per reflection texel (RCGI.ReflectionResolution)
+	vec4 misc4; // x lamps shadowed per hit (0-4)
 }
 rv;
 
@@ -51,20 +62,99 @@ float rv_roughness(float a) {
 	return (a > 0.5 ? 1.0 - a : a) / (127.0 / 255.0);
 }
 
+#define RV_MAX_SHADOWED 4
+
+// Light leaving reflection hit `hit` (point p, normal n) towards the viewer: emission, the sun (shadowed) and
+// every lamp in range, of which only the `shadowed` strongest get a shadow ray. Otherwise as rc_scene
+// direct_light (same attenuation and cone).
+vec3 reflect_direct(uint hit, vec3 p, vec3 n, int shadowed) {
+	vec3 albedo = hit_albedo(hit);
+	vec3 radiance = hit_emission(hit);
+	vec3 surface = p + n * 0.01;
+	if (params.sun_dir.w > 0.5) {
+		float ndl = dot(n, params.sun_dir.xyz);
+		if (ndl > 0.0 && !occluded(surface, params.sun_dir.xyz, FAR_DIST)) {
+			radiance += albedo * params.sun_color.rgb * ndl;
+		}
+	}
+	// The strongest lamps so far (unshadowed light, direction and distance), strongest first.
+	vec3 top_light[RV_MAX_SHADOWED];
+	vec4 top_dir[RV_MAX_SHADOWED];
+	float top_score[RV_MAX_SHADOWED];
+	for (int k = 0; k < RV_MAX_SHADOWED; k++) {
+		top_light[k] = vec3(0.0);
+		top_dir[k] = vec4(0.0);
+		top_score[k] = 0.0;
+	}
+	int light_n = light_count();
+	for (int l = 0; l < light_n; l++) {
+		vec3 to_light = lights[l].position_range.xyz - p;
+		float dist = length(to_light);
+		float range = lights[l].position_range.w;
+		if (dist >= range || dist < 1e-4) {
+			continue;
+		}
+		vec3 ldir = to_light / dist;
+		float ndl = dot(n, ldir);
+		if (ndl <= 0.0) {
+			continue;
+		}
+		float att = light_attenuation(dist, range, lights[l].color_decay.a);
+		float cone = lights[l].direction_cone.w;
+		if (cone > -1.5) {
+			float scos = max(dot(-ldir, lights[l].direction_cone.xyz), cone);
+			float rim = max(1e-4, (1.0 - scos) / (1.0 - cone));
+			att *= 1.0 - pow(rim, lights[l].spot.x);
+		}
+		if (att <= 1e-5) {
+			continue;
+		}
+		vec3 c = albedo * lights[l].color_decay.rgb * ndl * att;
+		float score = max(dot(c, vec3(0.3, 0.6, 0.1)), 1e-8);
+		vec4 d = vec4(ldir, dist);
+		// Into the top list; whatever drops out of it (or never gets in) is added unshadowed.
+		for (int k = 0; k < RV_MAX_SHADOWED; k++) {
+			if (k < shadowed && score > top_score[k]) {
+				vec3 tc = top_light[k];
+				vec4 td = top_dir[k];
+				float ts = top_score[k];
+				top_light[k] = c;
+				top_dir[k] = d;
+				top_score[k] = score;
+				c = tc;
+				d = td;
+				score = ts;
+			}
+		}
+		radiance += c; // zero if nothing dropped out
+	}
+	for (int k = 0; k < RV_MAX_SHADOWED; k++) {
+		if (top_score[k] > 0.0 && !occluded(surface, top_dir[k].xyz, top_dir[k].w - 0.02)) {
+			radiance += top_light[k];
+		}
+	}
+	return radiance;
+}
+
 void main() {
-	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(px, ivec2(rv.misc2.yz)))) {
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = ivec2(rv.misc2.yz);
+	int scale = max(int(rv.misc3.w + 0.5), 1);
+	if (any(greaterThanEqual(q, (size + scale - 1) / scale))) {
 		return;
 	}
+	ivec2 px = min(q * scale + scale / 2, size - 1); // the block's centre pixel
 	float d = texelFetch(rv_depth, px, 0).r;
 	if (d <= 0.0) {
-		imageStore(rv_out, px, vec4(0.0)); // sky
+		imageStore(rv_out, q, vec4(0.0)); // sky
 		return;
 	}
 	vec3 Pv = rv_view_pos(vec2(px) + 0.5, d);
 	vec4 nr = texelFetch(rv_normal, px, 0);
-	if (rv_roughness(nr.a) > rv.misc3.x) {
-		imageStore(rv_out, px, vec4(0.0, 0.0, 0.0, Pv.z)); // too rough: the material's GI stands in
+	float rough = rv_roughness(nr.a);
+	imageStore(rv_radius, q, vec4(0.0));
+	if (rough > rv.misc3.x) {
+		imageStore(rv_out, q, vec4(0.0, 0.0, 0.0, Pv.z)); // too rough: the material's GI stands in
 		return;
 	}
 	vec3 Nv = normalize(nr.xyz * 2.0 - 1.0);
@@ -82,12 +172,17 @@ void main() {
 		L = sky(R);
 	} else if (inside) {
 		// Started inside something (the traced shape differs from the drawn one here): the GI stands in.
-		imageStore(rv_out, px, vec4(0.0, 0.0, 0.0, Pv.z));
+		imageStore(rv_out, q, vec4(0.0, 0.0, 0.0, Pv.z));
 		return;
 	} else {
 		vec3 h = o + R * t;
 		vec3 hn = hit_normal_facing(id, h, R);
-		L = direct_light(id, h, hn) + hit_albedo(id) * sample_rc(h, hn, -R) * rv.misc3.y;
+		L = reflect_direct(id, h, hn, clamp(int(rv.misc4.x + 0.5), 0, RV_MAX_SHADOWED)) + hit_albedo(id) * sample_rc(h, hn, -R) * rv.misc3.y;
 	}
-	imageStore(rv_out, px, vec4(L, dist));
+	imageStore(rv_out, q, vec4(L, dist));
+	// Glossy blur: world-space spread at the reflected point -> texels at this pixel's depth.
+	float spread = rough * rough * (id == GEO_NONE ? rv.misc3.z : t) * rv.misc4.y;
+	// (|proj[1][1]|: the renderer's projection has y pointing down the screen.)
+	float texel_world = (rv.proj[3][3] == 0.0 ? dist : 1.0) * 2.0 / (abs(rv.proj[1][1]) * rv.misc2.z) * float(scale);
+	imageStore(rv_radius, q, vec4(min(spread / max(texel_world, 1e-6), 32.0)));
 }

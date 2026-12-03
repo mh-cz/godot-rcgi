@@ -61,6 +61,7 @@ public static class RCGISN
 	public static StringName rcgi_screen_gi = "rcgi_screen_gi";
 	public static StringName rcgi_reflection = "rcgi_reflection";
 	public static StringName rcgi_reflect_roughness = "rcgi_reflect_roughness";
+	public static StringName rcgi_reflect_scale = "rcgi_reflect_scale";
 
 	// ---------------------------------------------------------------- level material (rc_sample)
 

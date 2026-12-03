@@ -44,12 +44,18 @@ public partial class RCGIScreenGi : CompositorEffect
 		public RCGIManager Rc;
 		public bool Reflections;
 		public float ReflectRoughness = 0.4f, ReflectDistance = 100f, Energy = 1f;
+		public int ReflectScale = 2; // full-res pixels per reflection texel
+		public int ReflectShadowed = 4; // lamps shadowed per reflection hit
+		public float ReflectBlur = 1f; // glossy blur strength (0 = none)
 	}
 
 	private volatile Inputs _in;
 
 	private RenderingDevice _rd;
 	private Rid _giTex, _nTex, _fullTex, _reflTex, _nearest, _linear;
+	// Glossy reflections: each texel's blur radius, and the horizontal pass's output (rcgi_reflect_blur.comp).
+	private Rid _reflRadius, _reflTmp;
+	private Rid _blurShaderH, _blurPipelineH, _blurShaderV, _blurPipelineV;
 	private Vector2I _lowSize, _fullSize; // the textures' sizes: at least every view's
 	private bool _failed, _released;
 
@@ -60,7 +66,7 @@ public partial class RCGIScreenGi : CompositorEffect
 	private sealed class View
 	{
 		public Rid Params;
-		public Godot.Collections.Array<RDUniform> Uniforms, ResolveUniforms, ReflectUniforms;
+		public Godot.Collections.Array<RDUniform> Uniforms, ResolveUniforms, ReflectUniforms, BlurUniformsH, BlurUniformsV;
 		public Rid[] Bound = [];
 		public long LastTick;
 	}
@@ -92,11 +98,13 @@ public partial class RCGIScreenGi : CompositorEffect
 		{
 			if (_released || _rd == null || (wantLow == _lowSize && wantFull == _fullSize && _fullTex.IsValid))
 				return;
-			Rid oldGi = _giTex, oldN = _nTex, oldFull = _fullTex, oldRefl = _reflTex;
+			Rid oldGi = _giTex, oldN = _nTex, oldFull = _fullTex, oldRefl = _reflTex, oldRadius = _reflRadius, oldTmp = _reflTmp;
 			_giTex = Create(wantLow, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
 			_nTex = Create(wantLow, RenderingDevice.DataFormat.R8G8B8A8Unorm);
 			_fullTex = Create(wantFull, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
 			_reflTex = Create(wantFull, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
+			_reflRadius = Create(wantFull, RenderingDevice.DataFormat.R16Sfloat);
+			_reflTmp = Create(wantFull, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
 			_lowSize = wantLow;
 			_fullSize = wantFull;
 			Gi.TextureRdRid = _fullTex;
@@ -105,6 +113,8 @@ public partial class RCGIScreenGi : CompositorEffect
 			RetireLater(oldN);
 			RetireLater(oldFull);
 			RetireLater(oldRefl);
+			RetireLater(oldRadius);
+			RetireLater(oldTmp);
 		}));
 	}
 
@@ -153,7 +163,7 @@ public partial class RCGIScreenGi : CompositorEffect
 		view.LastTick = _tick;
 
 		// Params UBO (layout in rcgi_screen_gi.comp), one per view.
-		var f = new float[16 + 16 + 256 + 4 + 4 + 4 + 4];
+		var f = new float[16 + 16 + 256 + 4 + 4 + 4 + 4 + 4];
 		Projection proj = data.GetViewProjection(0);
 		for (int c = 0; c < 4; c++)
 		{
@@ -176,7 +186,8 @@ public partial class RCGIScreenGi : CompositorEffect
 		BitConverter.TryWriteBytes(bytes.AsSpan(o + 8), inp.Tile);
 		BitConverter.TryWriteBytes(bytes.AsSpan(o + 12), scale);
 		float[] tail = [inp.VisRange, inp.NormalBias, inp.ViewBias, inp.UseVisibility ? 1f : 0f, inp.SmoothVisibility ? 1f : 0f, size.X, size.Y, 0f,
-			inp.ReflectRoughness, inp.Energy, inp.ReflectDistance, 0f]; // misc3: rcgi_reflect.comp
+			inp.ReflectRoughness, inp.Energy, inp.ReflectDistance, Math.Max(inp.ReflectScale, 1), // misc3, misc4: rcgi_reflect.comp
+			inp.ReflectShadowed, inp.ReflectBlur, 0f, 0f];
 		Buffer.BlockCopy(tail, 0, bytes, o + 16, tail.Length * 4);
 		if (!view.Params.IsValid)
 			view.Params = _rd.UniformBufferCreate((uint)bytes.Length, bytes);
@@ -185,7 +196,7 @@ public partial class RCGIScreenGi : CompositorEffect
 
 		// Uniform descriptions rebuilt only when a texture changes (see RCGIContactShadows), per view.
 		Rid depth = buffers.GetDepthLayer(0, msaa);
-		Rid[] now = [depth, normal, _giTex, _nTex, _fullTex, _reflTex, probeData, irradiance, visibility, view.Params];
+		Rid[] now = [depth, normal, _giTex, _nTex, _fullTex, _reflTex, _reflRadius, _reflTmp, probeData, irradiance, visibility, view.Params];
 		if (view.Uniforms == null || !now.AsSpan().SequenceEqual(view.Bound))
 		{
 			view.Bound = now;
@@ -209,7 +220,9 @@ public partial class RCGIScreenGi : CompositorEffect
 			view.ResolveUniforms = [.. view.Uniforms, Img(8, _fullTex)];
 			var reflParams = new RDUniform { UniformType = RenderingDevice.UniformType.UniformBuffer, Binding = 3 };
 			reflParams.AddId(view.Params);
-			view.ReflectUniforms = [Tex(0, _nearest, depth), Tex(1, _nearest, normal), Img(2, _reflTex), reflParams];
+			view.ReflectUniforms = [Tex(0, _nearest, depth), Tex(1, _nearest, normal), Img(2, _reflTex), reflParams, Img(4, _reflRadius)];
+			view.BlurUniformsH = [Img(0, _reflTex), Img(1, _reflRadius), Img(2, _reflTmp), reflParams];
+			view.BlurUniformsV = [Img(0, _reflTmp), Img(1, _reflRadius), Img(2, _reflTex), reflParams];
 		}
 
 		long list = _rd.ComputeListBegin();
@@ -230,7 +243,21 @@ public partial class RCGIScreenGi : CompositorEffect
 			_rd.ComputeListBindComputePipeline(list, reflPipeline);
 			_rd.ComputeListBindUniformSet(list, reflSet0, 0);
 			_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(reflShader, 1, view.ReflectUniforms), 1);
-			_rd.ComputeListDispatch(list, (uint)((size.X + 7) / 8), (uint)((size.Y + 7) / 8), 1);
+			int rs = Math.Max(inp.ReflectScale, 1);
+			int rw = (size.X + rs - 1) / rs, rh = (size.Y + rs - 1) / rs;
+			_rd.ComputeListDispatch(list, (uint)((rw + 7) / 8), (uint)((rh + 7) / 8), 1);
+			// Glossy blur, x then y (back into the reflection texture).
+			if (inp.ReflectBlur > 0f && (_blurShaderH.IsValid || CompileBlur()))
+			{
+				_rd.ComputeListAddBarrier(list);
+				_rd.ComputeListBindComputePipeline(list, _blurPipelineH);
+				_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_blurShaderH, 0, view.BlurUniformsH), 0);
+				_rd.ComputeListDispatch(list, (uint)((rw + 7) / 8), (uint)((rh + 7) / 8), 1);
+				_rd.ComputeListAddBarrier(list);
+				_rd.ComputeListBindComputePipeline(list, _blurPipelineV);
+				_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_blurShaderV, 0, view.BlurUniformsV), 0);
+				_rd.ComputeListDispatch(list, (uint)((rw + 7) / 8), (uint)((rh + 7) / 8), 1);
+			}
 		}
 		_rd.ComputeListEnd();
 	}
@@ -288,6 +315,39 @@ public partial class RCGIScreenGi : CompositorEffect
 			}
 	}
 
+	private bool CompileBlur()
+	{
+		if (_blurFailed)
+			return false;
+		string src = RCGIPaths.ReadShader(RCGIPaths.Core + "/rcgi_reflect_blur.comp");
+		Rid Build(string defines, string name)
+		{
+			RDShaderSpirV spirv = _rd.ShaderCompileSpirVFromSource(new RDShaderSource
+			{
+				Language = RenderingDevice.ShaderLanguage.Glsl,
+				SourceCompute = "#version 450\n" + defines + src,
+			});
+			if (!string.IsNullOrEmpty(spirv.CompileErrorCompute))
+			{
+				GD.PushError($"GI: reflection blur shader ({name}) failed to compile:\n{spirv.CompileErrorCompute}");
+				return new Rid();
+			}
+			return _rd.ShaderCreateFromSpirV(spirv, name);
+		}
+		_blurShaderH = Build("", "rcgi_reflect_blur_x");
+		_blurShaderV = Build("#define VERTICAL\n", "rcgi_reflect_blur_y");
+		if (!_blurShaderH.IsValid || !_blurShaderV.IsValid)
+		{
+			_blurFailed = true;
+			return false;
+		}
+		_blurPipelineH = _rd.ComputePipelineCreate(_blurShaderH);
+		_blurPipelineV = _rd.ComputePipelineCreate(_blurShaderV);
+		return true;
+	}
+
+	private bool _blurFailed;
+
 	private bool Compile(bool msaa)
 	{
 		string src = RCGIPaths.ReadShader(RCGIPaths.Core + "/rcgi_screen_gi.comp");
@@ -342,7 +402,8 @@ public partial class RCGIScreenGi : CompositorEffect
 		Gi.TextureRdRid = new Rid();
 		Reflection.TextureRdRid = new Rid();
 		RenderingDevice rd = _rd;
-		var rids = new List<Rid> { _giTex, _nTex, _fullTex, _reflTex, _nearest, _linear };
+		var rids = new List<Rid> { _giTex, _nTex, _fullTex, _reflTex, _reflRadius, _reflTmp, _nearest, _linear,
+			_blurPipelineH, _blurPipelineV, _blurShaderH, _blurShaderV };
 		rids.AddRange(_resolvePipeline);
 		rids.AddRange(_pipeline);
 		rids.AddRange(_resolveShader);
@@ -352,7 +413,8 @@ public partial class RCGIScreenGi : CompositorEffect
 		rids.AddRange(_retired.ConvertAll(r => r.Tex));
 		_retired.Clear();
 		_views.Clear();
-		_giTex = _nTex = _fullTex = _reflTex = _nearest = _linear = new Rid();
+		_giTex = _nTex = _fullTex = _reflTex = _reflRadius = _reflTmp = _nearest = _linear = new Rid();
+		_blurPipelineH = _blurPipelineV = _blurShaderH = _blurShaderV = new Rid();
 		Array.Clear(_shader);
 		Array.Clear(_pipeline);
 		Array.Clear(_resolveShader);

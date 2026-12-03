@@ -1,0 +1,86 @@
+// Glossy reflections (RCGIScreenGi, after rcgi_reflect.comp): blurs each reflection texel over the radius the
+// reflection pass gave it (rv_radius, in texels; 0 = sharp), along x (first pass) or y (VERTICAL), from texels
+// of the same surface only (stored view depth within 3%; texels without a reflection don't count).
+// Separable Gaussian with up to RB_TAPS taps per side, spread out for big radii.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform restrict readonly image2D rb_src;
+layout(set = 0, binding = 1, r16f) uniform restrict readonly image2D rb_radius;
+layout(set = 0, binding = 2, rgba16f) uniform restrict writeonly image2D rb_dst;
+
+// This view's params buffer (layout in rcgi_reflect.comp; only the size and scale are read).
+layout(set = 0, binding = 3, std140) uniform ViewParams {
+	mat4 proj;
+	mat4 view_to_world;
+	vec4 rc_region_table[64];
+	ivec4 info;
+	vec4 misc;
+	vec4 misc2; // y/z full-res size
+	vec4 misc3; // w full-res pixels per reflection texel
+	vec4 misc4;
+}
+rv;
+
+#define RB_TAPS 12
+
+// The texel at fractional position x along the axis from q: the two nearest, interpolated, each only if
+// on the same surface as the centre (view depth `a`). w gets the weight that counted.
+vec3 tap(ivec2 q, ivec2 axis, float x, float a, ivec2 size, inout float w) {
+	float f = floor(x);
+	float t = x - f;
+	vec3 sum = vec3(0.0);
+	float ws = 0.0;
+	for (int k = 0; k < 2; k++) {
+		ivec2 p = q + axis * (int(f) + k);
+		if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size))) {
+			continue;
+		}
+		vec4 s = imageLoad(rb_src, p);
+		if (s.a <= 0.0 || abs(s.a - a) > 0.03 * a) {
+			continue; // another surface, or no reflection there
+		}
+		float kw = k == 0 ? 1.0 - t : t;
+		sum += s.rgb * kw;
+		ws += kw;
+	}
+	w = ws;
+	return sum;
+}
+
+void main() {
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+	int scale = max(int(rv.misc3.w + 0.5), 1);
+	ivec2 size = (ivec2(rv.misc2.yz) + scale - 1) / scale;
+	if (any(greaterThanEqual(q, size))) {
+		return;
+	}
+	vec4 c = imageLoad(rb_src, q);
+	float r = imageLoad(rb_radius, q).r;
+	if (r < 0.5 || c.a <= 0.0) {
+		imageStore(rb_dst, q, c);
+		return;
+	}
+#ifdef VERTICAL
+	ivec2 axis = ivec2(0, 1);
+#else
+	ivec2 axis = ivec2(1, 0);
+#endif
+	float step_len = max(r / float(RB_TAPS), 0.75);
+	float sigma = r * 0.5;
+	vec3 sum = c.rgb;
+	float wsum = 1.0;
+	for (int i = 1; i <= RB_TAPS; i++) {
+		float off = float(i) * step_len;
+		if (off > r) {
+			break;
+		}
+		float g = exp(-0.5 * off * off / (sigma * sigma));
+		for (int side = -1; side <= 1; side += 2) {
+			float w;
+			vec3 s = tap(q, axis, off * float(side), c.a, size, w);
+			sum += s * g;
+			wsum += w * g;
+		}
+	}
+	imageStore(rb_dst, q, vec4(sum / wsum, c.a));
+}
