@@ -4,8 +4,11 @@
 //   Output: gi.rgb = irradiance (before rc_energy; r < 0: no region covers the point), gi.a = view depth
 //   (0 = sky); nrm.xyz = view-space normal * 0.5 + 0.5.
 // - resolve pass (RESOLVE): per full-res pixel, the low-res samples on its own surface upsampled, else
-//   (edges, thin things; or every pixel at scale 1) its own lookup. Output: rgb = irradiance, a = 1 where
-//   GI covers the pixel (0: the material keeps the engine's ambient). The level materials only read it.
+//   (edges, thin things; or every pixel at scale 1) its own lookup. Output: rgb = irradiance, a = the
+//   pixel's view depth, negative where no GI covers it (the material keeps the engine's ambient), 0 = sky.
+//   The level materials only read it, and only where a's depth is their own: every camera's view is drawn
+//   into the same textures (sized for the biggest view, each view in its top-left corner, RCGIScreenGi),
+//   so a texel may hold another camera's view.
 //   (The lookup used to be in the materials themselves: rarely run, yet its code alone made every level
 //   pixel ~40% slower to shade - registers. In compute it costs only where it runs.)
 // The lookup is rc_sample() from rc/rc_sample.gdshaderinc, in GLSL - keep the two in sync.
@@ -215,12 +218,18 @@ vec4 rc_sample(vec3 P, vec3 N, vec3 S, vec3 V) {
 
 // ----------------------------------------------------------------
 
+// Low-res size of this view (the textures may be bigger: shared by every camera's view).
+ivec2 low_size() {
+	int scale = max(p.info.w, 1);
+	return (ivec2(p.misc2.yz) + scale - 1) / scale;
+}
+
 #ifdef RESOLVE
 // The 4 low-res samples around full-res pixel `frag`, weighted bilinearly and by how well they match its
 // view depth z and view normal nv. a = 1: used (rgb = irradiance, or none if the samples say no region
 // covers it: rgb < 0); a = 0: no sample on this surface.
 vec4 upsample(vec2 frag, float z, vec3 nv, int scale) {
-	ivec2 ts = imageSize(low_gi);
+	ivec2 ts = low_size();
 	vec2 lp = frag / float(scale) - 0.5;
 	ivec2 b = ivec2(floor(lp));
 	vec2 f = lp - vec2(b);
@@ -257,7 +266,7 @@ vec4 upsample(vec2 frag, float z, vec3 nv, int scale) {
 
 void main() {
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 full = imageSize(out_full);
+	ivec2 full = ivec2(p.misc2.yz);
 	if (any(greaterThanEqual(px, full))) {
 		return;
 	}
@@ -272,19 +281,20 @@ void main() {
 	if (scale > 1) {
 		vec4 up = upsample(vec2(px) + 0.5, -Pv.z, Nv, scale);
 		if (up.a > 0.0) {
-			imageStore(out_full, px, up.r < 0.0 ? vec4(0.0) : up);
+			imageStore(out_full, px, up.r < 0.0 ? vec4(0.0, 0.0, 0.0, Pv.z) : vec4(up.rgb, -Pv.z));
 			return;
 		}
 	}
 	vec3 P = (p.view_to_world * vec4(Pv, 1.0)).xyz;
 	vec3 N = normalize(mat3(p.view_to_world) * Nv);
 	vec3 V = normalize(mat3(p.view_to_world) * -Pv);
-	imageStore(out_full, px, rc_sample(P, N, N, V));
+	vec4 rc = rc_sample(P, N, N, V);
+	imageStore(out_full, px, rc.a > 0.0 ? vec4(rc.rgb, -Pv.z) : vec4(0.0, 0.0, 0.0, Pv.z));
 }
 #else
 void main() {
 	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 low = imageSize(out_gi);
+	ivec2 low = low_size();
 	if (any(greaterThanEqual(q, low))) {
 		return;
 	}

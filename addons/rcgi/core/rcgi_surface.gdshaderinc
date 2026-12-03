@@ -16,6 +16,7 @@ uniform vec3 uv1_scale = vec3(1.0);
 uniform vec3 uv1_offset = vec3(0.0);
 uniform float alpha_scissor_threshold : hint_range(0.0, 1.0) = 0.5;
 uniform float roughness : hint_range(0.0, 1.0) = 0.9;
+uniform float metallic : hint_range(0.0, 1.0) = 0.0;
 uniform vec4 emission_color : source_color = vec4(0.0, 0.0, 0.0, 1.0);
 uniform float emission_energy = 0.0;
 #ifdef GI_NORMAL_MAP
@@ -69,6 +70,11 @@ float rcgi_capsule_occlusion(vec3 P, vec3 N) {
 // aren't in the depth prepass, so they still look it up themselves.
 uniform bool rcgi_screen_gi_on = false;
 uniform sampler2D rcgi_screen_gi : filter_nearest, repeat_disable;
+// Traced reflections (RCGI.Reflections, rcgi_reflect.comp, drawn with the screen GI): radiance along the
+// mirror direction, a = view depth like rcgi_screen_gi; for surfaces up to rcgi_reflect_roughness
+// (< 0: off). Opaque materials only.
+uniform float rcgi_reflect_roughness = -1.0;
+uniform sampler2D rcgi_reflection : filter_nearest, repeat_disable;
 
 varying vec3 v_world_pos;
 varying vec3 v_world_normal;
@@ -81,40 +87,48 @@ void vertex() {
 }
 
 void fragment() {
+	// This pixel's view depth, and how far a screen texture's stored depth may be from it and still be
+	// this pixel's (derivatives taken here: not valid inside the branches below).
+	float z = -VERTEX.z;
+	float z_tol = 0.01 * z + 2.0 * fwidth(z);
 	v_contact = vec4(1.0);
 	if (rcgi_contact_on) {
-		ivec2 ts = textureSize(rcgi_contact_mask, 0);
 		int cs = max(rcgi_contact_scale, 1);
-		// From another viewport's size: unused.
-		if (abs(ts.x * cs - int(VIEWPORT_SIZE.x)) < cs && abs(ts.y * cs - int(VIEWPORT_SIZE.y)) < cs) {
-			if (cs == 1) {
-				v_contact = texelFetch(rcgi_contact_mask, ivec2(FRAGCOORD.xy), 0);
-			} else {
-				// The 4 mask samples around this pixel, bilinear, from this pixel's own surface only (depth
-				// within a few percent); none on it = no contact shadow here.
-				vec2 lp = FRAGCOORD.xy / float(cs) - 0.5;
-				ivec2 b = ivec2(floor(lp));
-				vec2 f = lp - vec2(b);
-				float z = -VERTEX.z;
-				vec4 sum = vec4(0.0);
-				float wsum = 0.0;
-				for (int i = 0; i < 4; i++) {
-					ivec2 o = ivec2(i & 1, i >> 1);
-					ivec2 q = clamp(b + o, ivec2(0), ts - 1);
-					float dz = abs(texelFetch(rcgi_contact_mask_depth, q, 0).r - z) / max(z, 1e-3);
-					float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y) * clamp(1.0 - dz / 0.03, 0.0, 1.0);
-					sum += texelFetch(rcgi_contact_mask, q, 0) * w;
-					wsum += w;
+		// Every camera's view is drawn into the mask (RCGIContactShadows), each in its top-left corner: this
+		// view's part, and of it only samples of this pixel's own depth (another camera's, or none yet: unused).
+		ivec2 ts = min(textureSize(rcgi_contact_mask, 0), (ivec2(VIEWPORT_SIZE) + cs - 1) / cs);
+		if (cs == 1) {
+			if (all(lessThan(ivec2(FRAGCOORD.xy), ts))) {
+				ivec2 q = ivec2(FRAGCOORD.xy);
+				if (abs(texelFetch(rcgi_contact_mask_depth, q, 0).r - z) <= z_tol) {
+					v_contact = texelFetch(rcgi_contact_mask, q, 0);
 				}
-				if (wsum > 1e-3) {
-					v_contact = sum / wsum;
-				}
+			}
+		} else {
+			// The 4 mask samples around this pixel, bilinear, from this pixel's own surface only (depth
+			// within a few percent); none on it = no contact shadow here.
+			vec2 lp = FRAGCOORD.xy / float(cs) - 0.5;
+			ivec2 b = ivec2(floor(lp));
+			vec2 f = lp - vec2(b);
+			vec4 sum = vec4(0.0);
+			float wsum = 0.0;
+			for (int i = 0; i < 4; i++) {
+				ivec2 o = ivec2(i & 1, i >> 1);
+				ivec2 q = clamp(b + o, ivec2(0), ts - 1);
+				float dz = abs(texelFetch(rcgi_contact_mask_depth, q, 0).r - z) / max(z, 1e-3);
+				float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y) * clamp(1.0 - dz / 0.03, 0.0, 1.0);
+				sum += texelFetch(rcgi_contact_mask, q, 0) * w;
+				wsum += w;
+			}
+			if (wsum > 1e-3) {
+				v_contact = sum / wsum;
 			}
 		}
 	}
 	vec4 tex = texture(albedo_texture, UV);
 	ALBEDO = albedo.rgb * tex.rgb;
 	ROUGHNESS = roughness;
+	METALLIC = metallic;
 	EMISSION = emission_color.rgb * emission_energy;
 #ifdef GI_NORMAL_MAP
 	vec3 nm = texture(normal_texture, UV).rgb;
@@ -148,9 +162,13 @@ void fragment() {
 #ifdef GI_ALPHA_BLEND
 		rc = rc_sample(v_world_pos, n, s, normalize(CAMERA_POSITION_WORLD - v_world_pos));
 #else
-		// Made for this viewport's size only (another viewport, or a resize not caught up yet: none).
-		if (rcgi_screen_gi_on && textureSize(rcgi_screen_gi, 0) == ivec2(VIEWPORT_SIZE)) {
-			rc = texelFetch(rcgi_screen_gi, ivec2(FRAGCOORD.xy), 0);
+		// Every camera's view is drawn into this texture (RCGIScreenGi): a texel is this view's only if it
+		// holds this pixel's view depth (a < 0: no GI covers it). Another camera's, or none yet: no GI.
+		if (rcgi_screen_gi_on && all(lessThan(ivec2(FRAGCOORD.xy), textureSize(rcgi_screen_gi, 0)))) {
+			vec4 t = texelFetch(rcgi_screen_gi, ivec2(FRAGCOORD.xy), 0);
+			if (t.a > 0.0 && abs(t.a - z) <= z_tol) {
+				rc = vec4(t.rgb, 1.0);
+			}
 		}
 #endif
 		gi = vec4(rc.rgb * rc_energy * rcgi_capsule_occlusion(v_world_pos, n), rc.a);
@@ -159,6 +177,17 @@ void fragment() {
 	// Rough materials: use the diffuse GI as a stand-in for reflections, otherwise interiors pick
 	// up bright sky reflections.
 	RADIANCE = gi;
+#ifndef GI_ALPHA_BLEND
+	// Smooth ones: the traced reflection where it was made for this pixel (its depth, as the screen GI),
+	// fading into the stand-in towards the roughest reflecting surface.
+	if (rcgi_mode != 0 && roughness <= rcgi_reflect_roughness && all(lessThan(ivec2(FRAGCOORD.xy), textureSize(rcgi_reflection, 0)))) {
+		vec4 r = texelFetch(rcgi_reflection, ivec2(FRAGCOORD.xy), 0);
+		if (r.a > 0.0 && abs(r.a - z) <= z_tol) {
+			float rough = smoothstep(0.5 * rcgi_reflect_roughness, rcgi_reflect_roughness, roughness);
+			RADIANCE = vec4(mix(r.rgb, gi.rgb, rough), 1.0);
+		}
+	}
+#endif
 	if (rcgi_debug == 1) {
 		// GI-only view: no direct light or reflections, irradiance shown as emission.
 		ALBEDO = vec3(0.0);
@@ -180,8 +209,8 @@ void fragment() {
 // ---------------------------------------------------------------- direct light
 
 // Godot's own direct lighting (scene_forward_lights.glsl as this engine runs it: Lambert diffuse,
-// Schlick-GGX specular, the material's specular 0.5, metallic 0), so a light() function changes
-// nothing but the contact shadows.
+// Schlick-GGX specular, the material's specular 0.5), so a light() function changes nothing but the
+// contact shadows. (Metallic: the engine scales DIFFUSE_LIGHT by 1 - metallic afterwards.)
 float rcgi_schlick(float u) {
 	float m = 1.0 - u;
 	float m2 = m * m;
@@ -213,14 +242,14 @@ void light() {
 		float cLdotH = clamp(dot(LIGHT, H), 0.0, 1.0);
 		// Lambert diffuse (the albedo is applied by the engine afterwards).
 		DIFFUSE_LIGHT += LIGHT_COLOR * (cNdotL / PI) * atten;
-		// Schlick-GGX specular, dielectric f0 = 0.16 * 0.5^2.
+		// Schlick-GGX specular: f0 = 0.16 * 0.5^2 for dielectrics, the albedo for metals.
 		float alpha = ROUGHNESS * ROUGHNESS;
 		float a = cNdotH * alpha;
 		float k = alpha / (1.0 - cNdotH * cNdotH + a * a);
 		float D = k * k * (1.0 / PI);
 		float G = 0.5 / mix(2.0 * cNdotL * cNdotV, cNdotL + cNdotV, alpha);
-		vec3 f0 = vec3(0.04);
-		float f90 = clamp(dot(f0, vec3(50.0 * 0.33)), 0.0, 1.0);
+		vec3 f0 = mix(vec3(0.04), ALBEDO, METALLIC);
+		float f90 = clamp(dot(f0, vec3(50.0 * 0.33)), METALLIC, 1.0);
 		vec3 F = f0 + (f90 - f0) * rcgi_schlick(cLdotH);
 		SPECULAR_LIGHT += cNdotL * D * F * G * LIGHT_COLOR * atten * SPECULAR_AMOUNT;
 	}

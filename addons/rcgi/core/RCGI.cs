@@ -205,6 +205,16 @@ public partial class RCGI : Node
 	[Export(PropertyHint.Range, "1,4,1")] public int ContactShadowResolution = 2;
 	/// Steps marched towards each light per pixel. Fewer = cheaper; too few can step over thin occluders.
 	[Export(PropertyHint.Range, "2,32,1")] public int ContactShadowSteps = 8;
+	/// Traced reflections on smooth surfaces (roughness up to ReflectionMaxRoughness): per pixel one ray
+	/// along the mirror direction through the GI's traced scene, its hit lit by the same lights and GI.
+	/// Sharp and stable, but a simplified scene: one colour per object (no textures), flat-shaded
+	/// faces, no highlights, nothing the GI doesn't trace. Rougher surfaces reflect the GI's diffuse
+	/// light, as with this off. Costs only where surfaces are smooth enough.
+	[Export] public bool Reflections = true;
+	/// The roughest surface that gets traced reflections; towards it they fade into the diffuse stand-in.
+	[Export(PropertyHint.Range, "0,1,0.05")] public float ReflectionMaxRoughness = 0.4f;
+	/// How far (m) reflection rays look; past it they see the sky.
+	[Export(PropertyHint.Range, "1,500,1,or_greater,suffix:m")] public float ReflectionDistance = 100f;
 	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
 	/// Keep them below half the thinnest wall's thickness.
 	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.13f;
@@ -548,6 +558,9 @@ public partial class RCGI : Node
 		/// skinned meshes (clothing has openings, the per-bone split cuts every mesh open) and for nodes
 		/// with the metadata rcgi_two_sided = true.
 		public bool TwoSided;
+		/// Seen only by reflection rays (rcgi_geometry MESH_REFLECT_ONLY): hair cards and eyelashes on skeleton
+		/// meshes, which the GI's rays skip.
+		public bool ReflectOnly;
 		public Color Albedo; // linear
 		public Color Emission; // linear, without energy
 		public float EmissionEnergy;
@@ -928,9 +941,11 @@ public partial class RCGI : Node
 		foreach (Node n in (SearchRoot ?? GetTree().Root).FindChildren("*", "", true, false))
 			if (n is OmniLight3D or SpotLight3D)
 				_localLights.Add((Light3D)n);
+		foreach (Node n in GetTree().Root.FindChildren("*", "Viewport", true, false))
+			_subViewports.Add((Viewport)n);
 		SetMaterialParam(RCGISN.rcgi_mode, EffectiveMode);
 		RCGILog.Info($"GI scene: {_boxes.Count} boxes, {_meshes.Count} mesh pieces ({_triangleList.Count / RCGIMeshBlas.TriangleStride} of {TriangleCapacity} triangles), " +
-			$"{_untracedTransparent} transparent surfaces lit but not traced, " +
+			$"{_untracedTransparent} transparent skinned surfaces traced for reflections only, " +
 			$"{_localLights.Count} omni/spot lights, {_levelMaterials.Count} materials");
 		if (_skinnedBones > 0)
 			RCGILog.Info($"GI: skinned meshes: {_skinnedBones} bone pieces before merging -> {_skinnedPieces} traced " +
@@ -1776,6 +1791,8 @@ public partial class RCGI : Node
 			_pendingAdd.Add(mi);
 		else if (node is OmniLight3D or SpotLight3D)
 			_pendingLights.Add((Light3D)node);
+		else if (node is Viewport vp && vp != GetTree().Root)
+			_subViewports.Add(vp);
 	}
 
 	private void OnNodeRemoved(Node node)
@@ -1786,6 +1803,8 @@ public partial class RCGI : Node
 			_pendingAdd.Remove(mi);
 			Unregister(mi);
 		}
+		else if (node is Viewport vp)
+			_subViewports.Remove(vp);
 		else if (node is Light3D light)
 		{
 			_pendingLights.Remove(light);
@@ -1898,6 +1917,43 @@ public partial class RCGI : Node
 	private bool _contactOn;
 	private int _contactScale;
 
+	// Viewports in the tree besides the root (SubViewports, windows): those showing this world through a
+	// camera of their own (mirrors, security monitors, split screen) get the screen effects too.
+	private readonly HashSet<Viewport> _subViewports = [];
+
+	/// The cameras the screen effects (contact shadows, screen GI) are attached to: the editor's 3D views
+	/// for the editor preview; in the game the main viewport's camera first (the contact shadows pick
+	/// lights around it), then every other viewport's camera that renders this world.
+	private void ViewCameras(List<Camera3D> cameras)
+	{
+		cameras.Clear();
+#if TOOLS
+		if (_isPreview)
+		{
+			for (int i = 0; i < 4; i++)
+				if (EditorInterface.Singleton.GetEditorViewport3D(i)?.GetCamera3D() is Camera3D ec)
+					cameras.Add(ec);
+			return;
+		}
+#endif
+		Viewport main = GetViewport();
+		if (main?.GetCamera3D() is Camera3D cam)
+			cameras.Add(cam);
+		World3D world = main?.FindWorld3D();
+		if (world == null)
+			return;
+		_subViewports.RemoveWhere(v => !IsInstanceValid(v));
+		foreach (Viewport vp in _subViewports)
+		{
+			if (vp == main || vp.Disable3D || !vp.IsInsideTree() || (vp is SubViewport sv && sv.RenderTargetUpdateMode == SubViewport.UpdateMode.Disabled))
+				continue;
+			if (vp.GetCamera3D() is Camera3D c && !cameras.Contains(c) && vp.FindWorld3D() == world)
+				cameras.Add(c);
+		}
+	}
+
+	private readonly List<Camera3D> _effectCameras = [];
+
 	/// Contact shadows (RCGIContactShadows): attached to the camera(s) while ContactShadows > 0, fed the
 	/// 4 strongest shadow-casting lights at the camera every frame.
 	private void UpdateContactShadows()
@@ -1908,15 +1964,8 @@ public partial class RCGI : Node
 			return;
 		}
 		_contact ??= new RCGIContactShadows();
-		var cameras = new List<Camera3D>();
-#if TOOLS
-		if (_isPreview)
-			for (int i = 0; i < 4; i++)
-				if (EditorInterface.Singleton.GetEditorViewport3D(i)?.GetCamera3D() is Camera3D ec)
-					cameras.Add(ec);
-#endif
-		if (!_isPreview && GetViewport()?.GetCamera3D() is Camera3D cam)
-			cameras.Add(cam);
+		List<Camera3D> cameras = _effectCameras;
+		ViewCameras(cameras);
 		_contactHosts.RemoveAll(h => !IsInstanceValid(h.Owner));
 		foreach (Camera3D c in cameras)
 			AttachContactShadows(c);
@@ -2057,6 +2106,7 @@ public partial class RCGI : Node
 	private readonly List<(Node Owner, Compositor Comp, bool Created)> _screenGiHosts = [];
 	private bool _screenGiOn;
 	private RCGIScreenGi.Inputs _screenGiInputs;
+	private float _reflectRoughness = -1f; // what the materials were given (rcgi_reflect_roughness)
 
 	/// RCGIScreenGi attached to the camera(s) while the materials use the GI (at any GiResolution: the opaque
 	/// materials' GI comes only from it), fed the materials' GI inputs (textures, region table, biases) whenever they change.
@@ -2069,15 +2119,8 @@ public partial class RCGI : Node
 			return;
 		}
 		_screenGi ??= new RCGIScreenGi();
-		var cameras = new List<Camera3D>();
-#if TOOLS
-		if (_isPreview)
-			for (int i = 0; i < 4; i++)
-				if (EditorInterface.Singleton.GetEditorViewport3D(i)?.GetCamera3D() is Camera3D ec)
-					cameras.Add(ec);
-#endif
-		if (!_isPreview && GetViewport()?.GetCamera3D() is Camera3D cam)
-			cameras.Add(cam);
+		List<Camera3D> cameras = _effectCameras;
+		ViewCameras(cameras);
 		_screenGiHosts.RemoveAll(h => !IsInstanceValid(h.Owner));
 		foreach (Camera3D c in cameras)
 			AttachEffect(_screenGi, c, _screenGiHosts);
@@ -2101,6 +2144,11 @@ public partial class RCGI : Node
 			ViewBias = F(RCGISN.rc_view_bias, 0.25f),
 			UseVisibility = B(RCGISN.rc_use_visibility, true),
 			SmoothVisibility = B(RCGISN.rc_smooth_visibility, true),
+			Rc = Rc,
+			Reflections = Reflections,
+			ReflectRoughness = Mathf.Clamp(ReflectionMaxRoughness, 0f, 1f),
+			ReflectDistance = Mathf.Max(ReflectionDistance, 0.1f),
+			Energy = F(RCGISN.rc_energy, 1f),
 		};
 		if (_materialParams.TryGetValue(RCGISN.rc_region_table, out Variant table))
 		{
@@ -2117,7 +2165,15 @@ public partial class RCGI : Node
 		{
 			_screenGiOn = true;
 			SetMaterialParam(RCGISN.rcgi_screen_gi, _screenGi.Gi);
+			SetMaterialParam(RCGISN.rcgi_reflection, _screenGi.Reflection);
 			SetMaterialParam(RCGISN.rcgi_screen_gi_on, true);
+		}
+		bool reflect = _screenGiOn && Reflections && Rc != null;
+		float maxRough = reflect ? Mathf.Clamp(ReflectionMaxRoughness, 0f, 1f) : -1f; // < 0: off
+		if (maxRough != _reflectRoughness)
+		{
+			_reflectRoughness = maxRough;
+			SetMaterialParam(RCGISN.rcgi_reflect_roughness, maxRough);
 		}
 	}
 
@@ -2126,6 +2182,8 @@ public partial class RCGI : Node
 		&& a.RegionCount == b.RegionCount && a.VisRes == b.VisRes && a.Tile == b.Tile && a.Scale == b.Scale
 		&& a.VisRange == b.VisRange && a.NormalBias == b.NormalBias && a.ViewBias == b.ViewBias
 		&& a.UseVisibility == b.UseVisibility && a.SmoothVisibility == b.SmoothVisibility
+		&& a.Rc == b.Rc && a.Reflections == b.Reflections && a.ReflectRoughness == b.ReflectRoughness
+		&& a.ReflectDistance == b.ReflectDistance && a.Energy == b.Energy
 		&& a.RegionTable.AsSpan().SequenceEqual(b.RegionTable);
 
 	private void DetachScreenGi()
@@ -2137,6 +2195,9 @@ public partial class RCGI : Node
 			// Not left pointing at textures that are freed below: a material with an empty texture
 			// can't be drawn at all ("uniforms were never supplied").
 			SetMaterialParam(RCGISN.rcgi_screen_gi, new Variant());
+			SetMaterialParam(RCGISN.rcgi_reflection, new Variant());
+			_reflectRoughness = -1f;
+			SetMaterialParam(RCGISN.rcgi_reflect_roughness, -1f);
 		}
 		if (_screenGi != null)
 		{
@@ -2289,6 +2350,7 @@ public partial class RCGI : Node
 		sm.SetShaderParameter(RCGISN.uv1_offset, src.Uv1Offset);
 		sm.SetShaderParameter(RCGISN.alpha_scissor_threshold, src.AlphaScissorThreshold);
 		sm.SetShaderParameter(RCGISN.roughness, src.Roughness);
+		sm.SetShaderParameter(RCGISN.metallic, src.Metallic);
 		sm.SetShaderParameter(RCGISN.emission_color, src.Emission);
 		sm.SetShaderParameter(RCGISN.emission_energy, (src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f) * _emissionScale);
 	}
@@ -2301,7 +2363,7 @@ public partial class RCGI : Node
 	/// Everything of a source material that its GI material or its traced colours depend on.
 	private static string MaterialSignature(BaseMaterial3D m) =>
 		$"{m.AlbedoColor}|{m.AlbedoTexture?.GetInstanceId()}|{m.Transparency}|{m.CullMode}|{m.EmissionEnabled}|{m.Emission}|" +
-		$"{m.EmissionEnergyMultiplier}|{m.Roughness}|{m.NormalEnabled}|{m.NormalTexture?.GetInstanceId()}|{m.NormalScale}|" +
+		$"{m.EmissionEnergyMultiplier}|{m.Roughness}|{m.Metallic}|{m.NormalEnabled}|{m.NormalTexture?.GetInstanceId()}|{m.NormalScale}|" +
 		$"{m.Uv1Scale}|{m.Uv1Offset}|{m.AlphaScissorThreshold}";
 
 	/// Every 15 frames: source materials edited since they were converted (inspector, scripts) update
@@ -2439,16 +2501,13 @@ public partial class RCGI : Node
 			if (IsSkinned(mi.Mesh, surface))
 				sm.SetShaderParameter(RCGISN.rcgi_capsule_receive, false); // skeleton meshes: no capsule self-occlusion (SSAO's job)
 			bool transparent = src.Transparency != BaseMaterial3D.TransparencyEnum.Disabled;
-			if (transparent && IsSkinned(mi.Mesh, surface))
-			{
-				// Hair cards, eyelashes on skeleton meshes: lit, not traced.
-				if (_initialCollect)
-					_untracedTransparent++;
-				continue;
-			}
 			if (IsSkinned(mi.Mesh, surface))
 			{
-				AddSkinnedSurface(mi, surface, src, sm);
+				// Hair cards, eyelashes on skeleton meshes: not in the GI (their alpha-cut shapes would be solid
+				// shells shadowing the face), only in reflections, as solid surfaces of their average colour.
+				if (transparent && _initialCollect)
+					_untracedTransparent++;
+				AddSkinnedSurface(mi, surface, src, sm, reflectOnly: transparent);
 				continue;
 			}
 			var key = (mi.Mesh, surface);
@@ -2727,7 +2786,7 @@ public partial class RCGI : Node
 
 	/// A skinned surface: one traced piece per skin bind (rigid approximation, see RCGIMeshBlas.BuildSkinned),
 	/// each following its bone. Without a skeleton it is lit but not traced.
-	private void AddSkinnedSurface(MeshInstance3D mi, int surface, BaseMaterial3D src, ShaderMaterial sm)
+	private void AddSkinnedSurface(MeshInstance3D mi, int surface, BaseMaterial3D src, ShaderMaterial sm, bool reflectOnly)
 	{
 		var skeleton = mi.GetNodeOrNull<Skeleton3D>(mi.Skeleton);
 		if (skeleton == null)
@@ -2777,6 +2836,7 @@ public partial class RCGI : Node
 					Skeleton = skeleton,
 					Bone = bone,
 					TwoSided = true,
+					ReflectOnly = reflectOnly,
 					Albedo = TracedAlbedo(src),
 					Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
 					EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
@@ -3721,8 +3781,8 @@ public partial class RCGI : Node
 				WriteRowsAndColors(inst, _primXf[i].AffineInverse(), _primAlbedo[i], _primEmission[i]);
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(64), _meshes[m].Blas.NodeBase);
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(68), _meshes[m].Blas.TriBase);
-				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(72), // MESH_TWO_SIDED | MESH_DYNAMIC
-					(_meshes[m].TwoSided ? 1 : 0) | (_meshes[m].Skeleton != null ? 2 : 0));
+				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(72), // MESH_TWO_SIDED | MESH_DYNAMIC | MESH_REFLECT_ONLY
+					(_meshes[m].TwoSided ? 1 : 0) | (_meshes[m].Skeleton != null ? 2 : 0) | (_meshes[m].ReflectOnly ? 8 : 0));
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(76), _meshes[m].HitBase);
 			}
 			_boxData = boxBytes;

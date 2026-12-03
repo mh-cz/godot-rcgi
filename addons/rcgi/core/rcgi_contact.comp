@@ -59,11 +59,13 @@ float depth_at(ivec2 px) {
 
 void main() {
 	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(q, imageSize(mask)))) {
-		return;
-	}
 	ivec2 size = ivec2(p.misc.zw);
 	int scale = max(p.info.x, 1);
+	// This view's part of the mask (top-left; the mask is shared by every camera's view and sized for the
+	// biggest, RCGIContactShadows).
+	if (any(greaterThanEqual(q, (size + scale - 1) / scale))) {
+		return;
+	}
 	int steps = max(p.info.y, 1);
 	ivec2 px = min(q * scale + scale / 2, size - 1); // the block's centre pixel
 	float d = depth_at(px);

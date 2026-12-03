@@ -1,5 +1,6 @@
 using Godot;
 using System;
+using System.Collections.Generic;
 
 /// Contact shadows (RCGI.ContactShadows): a compositor effect that runs after Godot's depth prepass,
 /// before the opaque pass, and ray-marches each pixel a short way towards up to 4 lights through the
@@ -8,7 +9,9 @@ using System;
 ///
 /// Done here and not in the materials: a material that reads the depth texture is moved out of the
 /// opaque pass by the engine, and then the depth buffer it reads doesn't contain the level.
-/// RCGI attaches it to the camera(s) and feeds it the lights each frame.
+/// RCGI attaches it to the camera(s) and feeds it the lights each frame. Several cameras: like the screen
+/// GI (RCGIScreenGi), one mask sized for the biggest view, each view in its top-left corner, the materials
+/// using only samples of their own depth (MaskDepth); per view its own params buffer and uniforms.
 [Tool]
 public partial class RCGIContactShadows : CompositorEffect
 {
@@ -28,11 +31,24 @@ public partial class RCGIContactShadows : CompositorEffect
 	private volatile int _scale = 1, _steps = 8;
 
 	private RenderingDevice _rd;
-	private Rid _shader, _pipeline, _maskTex, _depthTex, _params, _sampler;
+	private Rid _maskTex, _depthTex, _sampler;
 	private Vector2I _maskSize;
 	private bool _failed, _released;
-	private Godot.Collections.Array<RDUniform> _uniforms;
-	private Rid _boundDepth, _boundMask, _boundMaskDepth;
+	// Per MSAA mode (viewports may differ): [0] without, [1] with.
+	private readonly Rid[] _shader = new Rid[2], _pipeline = new Rid[2];
+
+	/// One camera's view (keyed by its viewport's render buffers).
+	private sealed class View
+	{
+		public Rid Params;
+		public Godot.Collections.Array<RDUniform> Uniforms;
+		public Rid[] Bound = [];
+		public long LastTick;
+	}
+
+	private readonly Dictionary<ulong, View> _views = [];
+	private readonly RCGIViewSizes _sizes = new();
+	private long _tick; // frames (UpdateTextures calls, main thread)
 
 	public RCGIContactShadows()
 	{
@@ -40,13 +56,14 @@ public partial class RCGIContactShadows : CompositorEffect
 		AccessResolvedDepth = true;
 	}
 
-	private Vector2I _wantedSize;
-
-	/// Main thread, once per frame: a mask of the size the last frame needed, made before the next one draws.
+	/// Main thread, once per frame: a mask big enough for every view, made before the next frame draws
+	/// (sizes: RCGIViewSizes).
 	public void UpdateTextures()
 	{
-		Vector2I want = _wantedSize;
-		if (_released || want == Vector2I.Zero || (want == _maskSize && _maskTex.IsValid))
+		if (_released)
+			return;
+		_tick++;
+		if (_sizes.Take(_maskSize, Vector2I.Zero, _maskTex.IsValid) is not var (want, _))
 			return;
 		RenderingServer.CallOnRenderThread(Callable.From(() =>
 		{
@@ -98,24 +115,26 @@ public partial class RCGIContactShadows : CompositorEffect
 		_rd ??= RenderingServer.GetRenderingDevice();
 		FreeRetired();
 		bool msaa = buffers.GetMsaa3D() != RenderingServer.ViewportMsaa.Disabled;
-		if (_shader.IsValid && msaa != _compiledMsaa)
-		{
-			_rd.FreeRid(_pipeline);
-			_rd.FreeRid(_shader);
-			_pipeline = _shader = new Rid();
-		}
-		if (!_shader.IsValid && !Compile(msaa))
+		int m = msaa ? 1 : 0;
+		if (!_shader[m].IsValid && !Compile(msaa))
 			return;
 		Vector2I size = buffers.GetInternalSize();
 		if (size.X <= 0 || size.Y <= 0)
 			return;
 		int scale = _scale;
 		var low = new Vector2I((size.X + scale - 1) / scale, (size.Y + scale - 1) / scale);
-		if (low != _maskSize || !_maskTex.IsValid)
+		bool fits = _maskTex.IsValid && low.X <= _maskSize.X && low.Y <= _maskSize.Y;
+		_sizes.Need(low, Vector2I.Zero, fits);
+		if (!fits)
+			return; // made before the next frame (UpdateTextures; see RCGIScreenGi)
+
+		ulong key = buffers.GetInstanceId();
+		if (!_views.TryGetValue(key, out View view))
 		{
-			_wantedSize = low; // made before the next frame (UpdateTextures; see RCGIScreenGi)
-			return;
+			PruneViews();
+			_views[key] = view = new View();
 		}
+		view.LastTick = _tick;
 
 		// Lights to view space.
 		Transform3D toView = data.GetCamTransform().AffineInverse();
@@ -131,8 +150,8 @@ public partial class RCGIContactShadows : CompositorEffect
 		{
 			float w = world[k * 4 + 3];
 			var v = new Vector3(world[k * 4], world[k * 4 + 1], world[k * 4 + 2]);
-			Vector3 view = w == 1f ? toView * v : w == 2f ? (toView.Basis * v).Normalized() : Vector3.Zero;
-			f[16 + k * 4] = view.X; f[16 + k * 4 + 1] = view.Y; f[16 + k * 4 + 2] = view.Z; f[16 + k * 4 + 3] = w;
+			Vector3 vl = w == 1f ? toView * v : w == 2f ? (toView.Basis * v).Normalized() : Vector3.Zero;
+			f[16 + k * 4] = vl.X; f[16 + k * 4 + 1] = vl.Y; f[16 + k * 4 + 2] = vl.Z; f[16 + k * 4 + 3] = w;
 			f[32 + k] = ranges[k];
 			f[36 + k] = reach[k];
 		}
@@ -144,67 +163,74 @@ public partial class RCGIContactShadows : CompositorEffect
 		Buffer.BlockCopy(f, 0, bytes, 0, bytes.Length);
 		BitConverter.TryWriteBytes(bytes.AsSpan(44 * 4), scale); // ivec4 info
 		BitConverter.TryWriteBytes(bytes.AsSpan(45 * 4), _steps);
-		if (!_params.IsValid)
-			_params = _rd.UniformBufferCreate((uint)bytes.Length, bytes);
+		if (!view.Params.IsValid)
+			view.Params = _rd.UniformBufferCreate((uint)bytes.Length, bytes);
 		else
-			_rd.BufferUpdate(_params, 0, (uint)bytes.Length, bytes);
+			_rd.BufferUpdate(view.Params, 0, (uint)bytes.Length, bytes);
 
-		// The uniform descriptions are built once and only re-pointed when a texture changes: new RDUniform
-		// objects every frame piled up as C# wrappers until a GC (thousands reported leaked at exit).
+		// The uniform descriptions are built once per view and only re-pointed when a texture changes: new
+		// RDUniform objects every frame piled up as C# wrappers until a GC (thousands reported leaked at exit).
 		Rid depth = buffers.GetDepthLayer(0, msaa);
-		if (_uniforms == null || depth != _boundDepth || _maskTex != _boundMask || _depthTex != _boundMaskDepth)
+		Rid[] now = [depth, _maskTex, _depthTex, view.Params];
+		if (view.Uniforms == null || !now.AsSpan().SequenceEqual(view.Bound))
 		{
-			_boundDepth = depth;
-			_boundMask = _maskTex;
-			_boundMaskDepth = _depthTex;
+			view.Bound = now;
 			var depthU = new RDUniform { UniformType = RenderingDevice.UniformType.SamplerWithTexture, Binding = 0 };
 			depthU.AddId(_sampler);
 			depthU.AddId(depth);
 			var maskU = new RDUniform { UniformType = RenderingDevice.UniformType.Image, Binding = 1 };
 			maskU.AddId(_maskTex);
 			var paramsU = new RDUniform { UniformType = RenderingDevice.UniformType.UniformBuffer, Binding = 2 };
-			paramsU.AddId(_params);
+			paramsU.AddId(view.Params);
 			var maskDepthU = new RDUniform { UniformType = RenderingDevice.UniformType.Image, Binding = 3 };
 			maskDepthU.AddId(_depthTex);
-			_uniforms = [depthU, maskU, paramsU, maskDepthU];
+			view.Uniforms = [depthU, maskU, paramsU, maskDepthU];
 		}
-		Rid set = UniformSetCacheRD.GetCache(_shader, 0, _uniforms);
+		Rid set = UniformSetCacheRD.GetCache(_shader[m], 0, view.Uniforms);
 
 		long list = _rd.ComputeListBegin();
-		_rd.ComputeListBindComputePipeline(list, _pipeline);
+		_rd.ComputeListBindComputePipeline(list, _pipeline[m]);
 		_rd.ComputeListBindUniformSet(list, set, 0);
 		_rd.ComputeListDispatch(list, (uint)((low.X + 7) / 8), (uint)((low.Y + 7) / 8), 1);
 		_rd.ComputeListEnd();
 	}
 
+	/// Views not drawn for a while (their viewport went away) lose their params buffers (render thread;
+	/// checked when a new view appears).
+	private void PruneViews()
+	{
+		var stale = new List<ulong>();
+		foreach (var (key, view) in _views)
+			if (_tick - view.LastTick > 300)
+				stale.Add(key);
+		foreach (ulong key in stale)
+		{
+			RetireLater(_views[key].Params);
+			_views.Remove(key);
+		}
+	}
+
 	// Textures replaced (new size) are freed a few frames later, not at once: the materials' bindings for
 	// the frame being drawn still use them, and freeing a texture kills every binding that uses it -
-	// materials then failed to draw ("uniforms were never supplied for set 3") until rebound.
-	private readonly System.Collections.Generic.List<(Rid Tex, int Frames)> _retired = [];
+	// materials then failed to draw ("uniforms were never supplied for set 3") until rebound. Counted in
+	// frames (_tick), not render callbacks: with several cameras there are several callbacks per frame.
+	private readonly List<(Rid Tex, long FreeAt)> _retired = [];
 
 	private void RetireLater(Rid tex)
 	{
 		if (tex.IsValid)
-			_retired.Add((tex, 3));
+			_retired.Add((tex, _tick + 4));
 	}
 
 	private void FreeRetired()
 	{
 		for (int i = _retired.Count - 1; i >= 0; i--)
-		{
-			var (tex, frames) = _retired[i];
-			if (frames > 0)
+			if (_tick >= _retired[i].FreeAt)
 			{
-				_retired[i] = (tex, frames - 1);
-				continue;
+				_rd.FreeRid(_retired[i].Tex);
+				_retired.RemoveAt(i);
 			}
-			if (tex.IsValid)
-				_rd.FreeRid(tex);
-			_retired.RemoveAt(i);
-		}
 	}
-
-	private bool _compiledMsaa;
 
 	private bool Compile(bool msaa)
 	{
@@ -220,11 +246,11 @@ public partial class RCGIContactShadows : CompositorEffect
 			_failed = true;
 			return false;
 		}
-		_shader = _rd.ShaderCreateFromSpirV(spirv, "rcgi_contact");
-		_pipeline = _rd.ComputePipelineCreate(_shader);
-		_compiledMsaa = msaa;
+		int m = msaa ? 1 : 0;
+		_shader[m] = _rd.ShaderCreateFromSpirV(spirv, "rcgi_contact");
+		_pipeline[m] = _rd.ComputePipelineCreate(_shader[m]);
 		if (_sampler.IsValid)
-			return true; // a rebuild (MSAA switched): the sampler stays
+			return true; // the other MSAA mode's shader made it
 		_sampler = _rd.SamplerCreate(new RDSamplerState
 		{
 			MagFilter = RenderingDevice.SamplerFilter.Nearest,
@@ -244,10 +270,17 @@ public partial class RCGIContactShadows : CompositorEffect
 		Mask.TextureRdRid = new Rid();
 		MaskDepth.TextureRdRid = new Rid();
 		RenderingDevice rd = _rd;
-		Rid[] rids = [_maskTex, _depthTex, _params, _pipeline, _shader, _sampler, .. _retired.ConvertAll(r => r.Tex)];
+		var rids = new List<Rid> { _maskTex, _depthTex, _sampler };
+		rids.AddRange(_pipeline);
+		rids.AddRange(_shader);
+		foreach (View view in _views.Values)
+			rids.Add(view.Params);
+		rids.AddRange(_retired.ConvertAll(r => r.Tex));
 		_retired.Clear();
-		_maskTex = _depthTex = _params = _pipeline = _shader = _sampler = new Rid();
-		_uniforms = null;
+		_views.Clear();
+		_maskTex = _depthTex = _sampler = new Rid();
+		Array.Clear(_shader);
+		Array.Clear(_pipeline);
 		if (rd == null)
 			return;
 		RenderingServer.CallOnRenderThread(Callable.From(() =>

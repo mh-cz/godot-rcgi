@@ -32,6 +32,7 @@
 #define MESH_TWO_SIDED 1
 #define MESH_DYNAMIC 2 // skinned (skeleton meshes): skipped by passes that define GEO_STATIC_ONLY
 #define MESH_TRANSPARENT 4 // in the transparent BVH only; colours hold its transmittance
+#define MESH_REFLECT_ONLY 8 // hair cards etc. on skeleton meshes: hit only by passes that define GEO_REFLECTIONS
 
 // Transparent primitives (glass, foliage cards: RCGIScene, transparent materials) are not in the main
 // BVH - rays and shadow rays pass through them - but in a second, separate one: transmittance() walks it
@@ -74,7 +75,7 @@ layout(set = 0, binding = 16, std430) restrict readonly buffer BvhPrims {
 
 // 80 bytes. rows = world_to_local (mesh space), colours packed as for boxes,
 // blas.x = first node of its surface's BVH in blas_nodes, blas.y = first triangle in tris,
-// blas.z = flags (MESH_TWO_SIDED, MESH_DYNAMIC).
+// blas.z = flags (MESH_TWO_SIDED, MESH_DYNAMIC, MESH_REFLECT_ONLY).
 struct MeshInstance {
 	vec4 rows[3];
 	uvec4 colors;
@@ -348,6 +349,11 @@ void consider_tri(inout Query q, int inst, int local_tri, int t, vec3 o, vec3 d,
 
 void consider_mesh(inout Query q, int inst, vec3 o, vec3 d) {
 	MeshInstance m = instances[inst];
+#ifndef GEO_REFLECTIONS
+	if ((m.blas.z & MESH_REFLECT_ONLY) != 0) {
+		return;
+	}
+#endif
 #ifdef GEO_STATIC_ONLY
 	// Merge masks and visibility maps guard against light leaking through walls; moving skeleton meshes
 	// shouldn't block them (and a cached mask would keep whatever pose they had).

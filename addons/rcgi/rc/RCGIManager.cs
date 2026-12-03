@@ -3323,7 +3323,10 @@ public partial class RCGIManager : Node
 		if (name is "rc_trace" or "rc_merge" or "rc_irradiance" or "rc_parallax")
 			src.Append("#define RC_BRICK_RAYS\n");
 		foreach (string part in parts)
-			src.Append(RCGIPaths.ReadShader(part.Contains('/') ? $"{RCGIPaths.Root}/{part}.comp" : $"{RCGIPaths.Rc}/{part}.comp")).Append('\n');
+			if (part.Length == 0 || part.StartsWith('#'))
+				src.Append(part).Append('\n'); // a preprocessor line ("#define MSAA"), or none
+			else
+				src.Append(RCGIPaths.ReadShader(part.Contains('/') ? $"{RCGIPaths.Root}/{part}.comp" : $"{RCGIPaths.Rc}/{part}.comp")).Append('\n');
 
 		// GLSL -> SPIR-V is most of the start-up cost here: streaming starts a manager whenever the loaded
 		// volumes change, so compiled code is kept for the session (keyed by the full source).
@@ -3863,6 +3866,7 @@ public partial class RCGIManager : Node
 
 	private Rid[] AllRids() =>
 	[
+		.. ReflectRids(),
 		_traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet, _blurSetX, _blurSetY, _blurSetZ,
 		_tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline, _blurPipeline,
 		_traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader, _blurShader,

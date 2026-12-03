@@ -1,5 +1,6 @@
 using Godot;
 using System;
+using System.Collections.Generic;
 
 /// Screen GI (RCGI.GiResolution): a compositor effect that runs after Godot's depth prepass, before the
 /// opaque pass (rcgi_screen_gi.comp). A low-res pass does the GI lookup once per low-res pixel; a full-res
@@ -7,13 +8,25 @@ using System;
 /// itself only where none matches (edges, thin things) - or for every pixel at GiResolution 1. The opaque
 /// level materials just read the result (rcgi_surface): the lookup's code in the material made every
 /// level pixel slower to shade, even though it rarely ran.
-/// RCGI attaches it to the camera(s) like the contact shadows and hands it the materials' GI inputs.
+///
+/// Several cameras (the main view, SubViewport cameras such as mirrors): the materials are shared, so
+/// they all read the same texture. Each camera's pass writes its view into the top-left corner of it just
+/// before that viewport's opaque pass reads it, the textures are sized for the biggest view, and every
+/// texel carries the view depth it was made for, so a material only uses texels of its own view
+/// (rcgi_surface). Per view: its own params buffer and uniform sets.
+/// RCGI attaches it to the cameras like the contact shadows and hands it the materials' GI inputs.
+///
+/// Also the traced reflections (RCGI.Reflections, rcgi_reflect.comp): a third pass per view, compiled and
+/// bound by the RC manager (it traces the manager's scene), into a full-res texture shared the same way.
 [Tool]
 public partial class RCGIScreenGi : CompositorEffect
 {
-	/// What the materials read: full-res irradiance, a = 1 where GI covers the pixel (RID set on the render
-	/// thread).
+	/// What the materials read: full-res irradiance, a = view depth (negative: no GI there; RID set on the
+	/// render thread).
 	public readonly Texture2Drd Gi = new();
+	/// The reflections the materials read: rgb = radiance along the mirror direction, a = view depth
+	/// (negative: none here).
+	public readonly Texture2Drd Reflection = new();
 	public bool Ready => _fullTex.IsValid;
 
 	/// The materials' GI inputs (RCGI, main thread): a new object each time something changes.
@@ -27,16 +40,32 @@ public partial class RCGIScreenGi : CompositorEffect
 		public int RegionCount, VisRes = 12, Tile = 8, Scale = 2;
 		public float VisRange = 2f, NormalBias = 0.25f, ViewBias = 0.25f;
 		public bool UseVisibility = true, SmoothVisibility = true;
+		// Reflections: traced by this manager (null or Reflections off: none).
+		public RCGIManager Rc;
+		public bool Reflections;
+		public float ReflectRoughness = 0.4f, ReflectDistance = 100f, Energy = 1f;
 	}
 
 	private volatile Inputs _in;
 
 	private RenderingDevice _rd;
-	private Rid _shader, _pipeline, _resolveShader, _resolvePipeline, _giTex, _nTex, _fullTex, _params, _nearest, _linear;
-	private Vector2I _lowSize, _fullSize;
+	private Rid _giTex, _nTex, _fullTex, _reflTex, _nearest, _linear;
+	private Vector2I _lowSize, _fullSize; // the textures' sizes: at least every view's
 	private bool _failed, _released;
-	private Godot.Collections.Array<RDUniform> _uniforms, _resolveUniforms;
-	private Rid[] _bound = [];
+
+	// Compute shaders and pipelines per MSAA mode (viewports may differ): [0] without, [1] with.
+	private readonly Rid[] _shader = new Rid[2], _pipeline = new Rid[2], _resolveShader = new Rid[2], _resolvePipeline = new Rid[2];
+
+	/// One camera's view (keyed by its viewport's render buffers).
+	private sealed class View
+	{
+		public Rid Params;
+		public Godot.Collections.Array<RDUniform> Uniforms, ResolveUniforms, ReflectUniforms;
+		public Rid[] Bound = [];
+		public long LastTick;
+	}
+
+	private readonly Dictionary<ulong, View> _views = [];
 
 	public RCGIScreenGi()
 	{
@@ -47,33 +76,35 @@ public partial class RCGIScreenGi : CompositorEffect
 
 	public void SetInputs(Inputs inputs) => _in = inputs;
 
-	// What the last frame needed (render thread; low-res and full-res size), made by UpdateTextures.
-	private (Vector2I Low, Vector2I Full) _wanted;
+	private readonly RCGIViewSizes _sizes = new();
+	private long _tick; // frames (UpdateTextures calls, main thread)
 
-	private bool HasTextures((Vector2I Low, Vector2I Full) want) =>
-		want.Low == _lowSize && want.Full == _fullSize && _fullTex.IsValid;
-
-	/// Main thread, once per frame: if a frame needed textures of another size, they are made now - on the
-	/// render thread before the next frame draws - and the materials are pointed at them.
+	/// Main thread, once per frame: textures big enough for every view are made now - on the render
+	/// thread before the next frame draws - and the materials pointed at them (sizes: RCGIViewSizes).
 	public void UpdateTextures()
 	{
-		var want = _wanted;
-		if (_released || want.Full == Vector2I.Zero || HasTextures(want))
+		if (_released)
+			return;
+		_tick++;
+		if (_sizes.Take(_lowSize, _fullSize, _fullTex.IsValid) is not var (wantLow, wantFull))
 			return;
 		RenderingServer.CallOnRenderThread(Callable.From(() =>
 		{
-			if (_released || _rd == null || HasTextures(want))
+			if (_released || _rd == null || (wantLow == _lowSize && wantFull == _fullSize && _fullTex.IsValid))
 				return;
-			Rid oldGi = _giTex, oldN = _nTex, oldFull = _fullTex;
-			_giTex = Create(want.Low, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
-			_nTex = Create(want.Low, RenderingDevice.DataFormat.R8G8B8A8Unorm);
-			_fullTex = Create(want.Full, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
-			_lowSize = want.Low;
-			_fullSize = want.Full;
+			Rid oldGi = _giTex, oldN = _nTex, oldFull = _fullTex, oldRefl = _reflTex;
+			_giTex = Create(wantLow, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
+			_nTex = Create(wantLow, RenderingDevice.DataFormat.R8G8B8A8Unorm);
+			_fullTex = Create(wantFull, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
+			_reflTex = Create(wantFull, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
+			_lowSize = wantLow;
+			_fullSize = wantFull;
 			Gi.TextureRdRid = _fullTex;
+			Reflection.TextureRdRid = _reflTex;
 			RetireLater(oldGi);
 			RetireLater(oldN);
 			RetireLater(oldFull);
+			RetireLater(oldRefl);
 		}));
 	}
 
@@ -88,12 +119,11 @@ public partial class RCGIScreenGi : CompositorEffect
 		Rid probeData = Live(inp.ProbeData), irradiance = Live(inp.Irradiance), visibility = Live(inp.Visibility);
 		if (!probeData.IsValid || !irradiance.IsValid || !visibility.IsValid)
 			return;
-		// MSAA: the shaders read the multisampled depth / normals (see rcgi_screen_gi.comp), so they are
-		// rebuilt when the viewport's MSAA is switched on or off.
+		// MSAA: the shaders read the multisampled depth / normals (see rcgi_screen_gi.comp); both variants
+		// are kept, as viewports may differ.
 		bool msaa = buffers.GetMsaa3D() != RenderingServer.ViewportMsaa.Disabled;
-		if (_shader.IsValid && msaa != _compiledMsaa)
-			FreeShaders();
-		if (!_shader.IsValid && !Compile(msaa))
+		int m = msaa ? 1 : 0;
+		if (!_shader[m].IsValid && !Compile(msaa))
 			return;
 		Vector2I size = buffers.GetInternalSize();
 		if (size.X <= 0 || size.Y <= 0)
@@ -101,21 +131,29 @@ public partial class RCGIScreenGi : CompositorEffect
 		int scale = Math.Max(inp.Scale, 1);
 		// At scale 1 there is no low-res pass: 1x1 placeholders keep the bindings valid.
 		var low = scale > 1 ? new Vector2I((size.X + scale - 1) / scale, (size.Y + scale - 1) / scale) : Vector2I.One;
-		if (!HasTextures((low, size)))
-		{
-			// Made at the start of the next frame (UpdateTextures), not here in the middle of drawing one:
-			// replaced while a frame draws, the materials' bindings to them broke for good (editor).
-			_wanted = (low, size);
+		bool fits = _fullTex.IsValid && size.X <= _fullSize.X && size.Y <= _fullSize.Y && low.X <= _lowSize.X && low.Y <= _lowSize.Y;
+		_sizes.Need(low, size, fits);
+		// Made at the start of the next frame (UpdateTextures), not here in the middle of drawing one:
+		// replaced while a frame draws, the materials' bindings to them broke for good (editor). Until then
+		// this view has no GI (its materials see no texel of their own depth).
+		if (!fits)
 			return;
-		}
 		StringName normalName = msaa ? RCGISN.normal_roughness_msaa : RCGISN.normal_roughness;
 		Rid normal = buffers.HasTexture(RCGISN.forward_clustered, normalName)
 			? buffers.GetTexture(RCGISN.forward_clustered, normalName) : new Rid();
 		if (!normal.IsValid)
 			return;
 
-		// Params UBO (layout in rcgi_screen_gi.comp).
-		var f = new float[16 + 16 + 256 + 4 + 4 + 4];
+		ulong key = buffers.GetInstanceId();
+		if (!_views.TryGetValue(key, out View view))
+		{
+			PruneViews();
+			_views[key] = view = new View();
+		}
+		view.LastTick = _tick;
+
+		// Params UBO (layout in rcgi_screen_gi.comp), one per view.
+		var f = new float[16 + 16 + 256 + 4 + 4 + 4 + 4];
 		Projection proj = data.GetViewProjection(0);
 		for (int c = 0; c < 4; c++)
 		{
@@ -137,19 +175,20 @@ public partial class RCGIScreenGi : CompositorEffect
 		BitConverter.TryWriteBytes(bytes.AsSpan(o + 4), inp.VisRes);
 		BitConverter.TryWriteBytes(bytes.AsSpan(o + 8), inp.Tile);
 		BitConverter.TryWriteBytes(bytes.AsSpan(o + 12), scale);
-		float[] tail = [inp.VisRange, inp.NormalBias, inp.ViewBias, inp.UseVisibility ? 1f : 0f, inp.SmoothVisibility ? 1f : 0f, size.X, size.Y, 0f];
+		float[] tail = [inp.VisRange, inp.NormalBias, inp.ViewBias, inp.UseVisibility ? 1f : 0f, inp.SmoothVisibility ? 1f : 0f, size.X, size.Y, 0f,
+			inp.ReflectRoughness, inp.Energy, inp.ReflectDistance, 0f]; // misc3: rcgi_reflect.comp
 		Buffer.BlockCopy(tail, 0, bytes, o + 16, tail.Length * 4);
-		if (!_params.IsValid)
-			_params = _rd.UniformBufferCreate((uint)bytes.Length, bytes);
+		if (!view.Params.IsValid)
+			view.Params = _rd.UniformBufferCreate((uint)bytes.Length, bytes);
 		else
-			_rd.BufferUpdate(_params, 0, (uint)bytes.Length, bytes);
+			_rd.BufferUpdate(view.Params, 0, (uint)bytes.Length, bytes);
 
-		// Uniform descriptions rebuilt only when a texture changes (see RCGIContactShadows).
+		// Uniform descriptions rebuilt only when a texture changes (see RCGIContactShadows), per view.
 		Rid depth = buffers.GetDepthLayer(0, msaa);
-		Rid[] now = [depth, normal, _giTex, _nTex, _fullTex, probeData, irradiance, visibility, _params];
-		if (_uniforms == null || !now.AsSpan().SequenceEqual(_bound))
+		Rid[] now = [depth, normal, _giTex, _nTex, _fullTex, _reflTex, probeData, irradiance, visibility, view.Params];
+		if (view.Uniforms == null || !now.AsSpan().SequenceEqual(view.Bound))
 		{
-			_bound = now;
+			view.Bound = now;
 			RDUniform Tex(int binding, Rid sampler, Rid tex)
 			{
 				var u = new RDUniform { UniformType = RenderingDevice.UniformType.SamplerWithTexture, Binding = binding };
@@ -164,24 +203,51 @@ public partial class RCGIScreenGi : CompositorEffect
 				return u;
 			}
 			var paramsU = new RDUniform { UniformType = RenderingDevice.UniformType.UniformBuffer, Binding = 7 };
-			paramsU.AddId(_params);
-			_uniforms = [Tex(0, _nearest, depth), Tex(1, _nearest, normal), Img(2, _giTex), Img(3, _nTex),
+			paramsU.AddId(view.Params);
+			view.Uniforms = [Tex(0, _nearest, depth), Tex(1, _nearest, normal), Img(2, _giTex), Img(3, _nTex),
 				Tex(4, _nearest, probeData), Tex(5, _linear, irradiance), Tex(6, _nearest, visibility), paramsU];
-			_resolveUniforms = [.. _uniforms, Img(8, _fullTex)];
+			view.ResolveUniforms = [.. view.Uniforms, Img(8, _fullTex)];
+			var reflParams = new RDUniform { UniformType = RenderingDevice.UniformType.UniformBuffer, Binding = 3 };
+			reflParams.AddId(view.Params);
+			view.ReflectUniforms = [Tex(0, _nearest, depth), Tex(1, _nearest, normal), Img(2, _reflTex), reflParams];
 		}
 
 		long list = _rd.ComputeListBegin();
 		if (scale > 1)
 		{
-			_rd.ComputeListBindComputePipeline(list, _pipeline);
-			_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_shader, 0, _uniforms), 0);
+			_rd.ComputeListBindComputePipeline(list, _pipeline[m]);
+			_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_shader[m], 0, view.Uniforms), 0);
 			_rd.ComputeListDispatch(list, (uint)((low.X + 7) / 8), (uint)((low.Y + 7) / 8), 1);
 			_rd.ComputeListAddBarrier(list);
 		}
-		_rd.ComputeListBindComputePipeline(list, _resolvePipeline);
-		_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_resolveShader, 0, _resolveUniforms), 0);
+		_rd.ComputeListBindComputePipeline(list, _resolvePipeline[m]);
+		_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_resolveShader[m], 0, view.ResolveUniforms), 0);
 		_rd.ComputeListDispatch(list, (uint)((size.X + 7) / 8), (uint)((size.Y + 7) / 8), 1);
+		// Reflections: independent of the passes above (no barrier).
+		if (inp.Reflections && inp.Rc is RCGIManager rc && IsInstanceValid(rc)
+			&& rc.ReflectBindings(msaa, out Rid reflShader, out Rid reflPipeline, out Rid reflSet0))
+		{
+			_rd.ComputeListBindComputePipeline(list, reflPipeline);
+			_rd.ComputeListBindUniformSet(list, reflSet0, 0);
+			_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(reflShader, 1, view.ReflectUniforms), 1);
+			_rd.ComputeListDispatch(list, (uint)((size.X + 7) / 8), (uint)((size.Y + 7) / 8), 1);
+		}
 		_rd.ComputeListEnd();
+	}
+
+	/// Views not drawn for a while (their viewport went away) lose their params buffers (render thread;
+	/// checked when a new view appears).
+	private void PruneViews()
+	{
+		var stale = new List<ulong>();
+		foreach (var (key, view) in _views)
+			if (_tick - view.LastTick > 300)
+				stale.Add(key);
+		foreach (ulong key in stale)
+		{
+			RetireLater(_views[key].Params);
+			_views.Remove(key);
+		}
 	}
 
 	/// The texture's current RID if it is alive on the RenderingDevice (render thread), else an empty one.
@@ -202,39 +268,24 @@ public partial class RCGIScreenGi : CompositorEffect
 
 	// Textures replaced (new size) are freed a few frames later, not at once: the materials' bindings for
 	// the frame being drawn still use them, and freeing a texture kills every binding that uses it -
-	// materials then failed to draw ("uniforms were never supplied for set 3") until rebound.
-	private readonly System.Collections.Generic.List<(Rid Tex, int Frames)> _retired = [];
+	// materials then failed to draw ("uniforms were never supplied for set 3") until rebound. Counted in
+	// frames (_tick), not render callbacks: with several cameras there are several callbacks per frame.
+	private readonly List<(Rid Tex, long FreeAt)> _retired = [];
 
 	private void RetireLater(Rid tex)
 	{
 		if (tex.IsValid)
-			_retired.Add((tex, 3));
+			_retired.Add((tex, _tick + 4));
 	}
 
 	private void FreeRetired()
 	{
 		for (int i = _retired.Count - 1; i >= 0; i--)
-		{
-			var (tex, frames) = _retired[i];
-			if (frames > 0)
+			if (_tick >= _retired[i].FreeAt)
 			{
-				_retired[i] = (tex, frames - 1);
-				continue;
+				_rd.FreeRid(_retired[i].Tex);
+				_retired.RemoveAt(i);
 			}
-			if (tex.IsValid)
-				_rd.FreeRid(tex);
-			_retired.RemoveAt(i);
-		}
-	}
-
-	private bool _compiledMsaa;
-
-	private void FreeShaders()
-	{
-		foreach (Rid r in new[] { _resolvePipeline, _pipeline, _resolveShader, _shader })
-			if (r.IsValid)
-				_rd.FreeRid(r);
-		_resolvePipeline = _pipeline = _resolveShader = _shader = new Rid();
 	}
 
 	private bool Compile(bool msaa)
@@ -254,19 +305,19 @@ public partial class RCGIScreenGi : CompositorEffect
 			}
 			return _rd.ShaderCreateFromSpirV(spirv, name);
 		}
+		int m = msaa ? 1 : 0;
 		string ms = msaa ? "#define MSAA\n" : "";
-		_shader = Build(ms, "rcgi_screen_gi");
-		_resolveShader = Build(ms + "#define RESOLVE\n", "rcgi_screen_gi_resolve");
-		_compiledMsaa = msaa;
-		if (!_shader.IsValid || !_resolveShader.IsValid)
+		_shader[m] = Build(ms, "rcgi_screen_gi");
+		_resolveShader[m] = Build(ms + "#define RESOLVE\n", "rcgi_screen_gi_resolve");
+		if (!_shader[m].IsValid || !_resolveShader[m].IsValid)
 		{
 			_failed = true;
 			return false;
 		}
-		_pipeline = _rd.ComputePipelineCreate(_shader);
-		_resolvePipeline = _rd.ComputePipelineCreate(_resolveShader);
+		_pipeline[m] = _rd.ComputePipelineCreate(_shader[m]);
+		_resolvePipeline[m] = _rd.ComputePipelineCreate(_resolveShader[m]);
 		if (_nearest.IsValid)
-			return true; // a rebuild (MSAA switched): the samplers stay
+			return true; // the other MSAA mode's shaders made the samplers
 		_nearest = _rd.SamplerCreate(new RDSamplerState
 		{
 			MagFilter = RenderingDevice.SamplerFilter.Nearest,
@@ -289,12 +340,23 @@ public partial class RCGIScreenGi : CompositorEffect
 			return;
 		_released = true;
 		Gi.TextureRdRid = new Rid();
+		Reflection.TextureRdRid = new Rid();
 		RenderingDevice rd = _rd;
-		Rid[] rids = [_giTex, _nTex, _fullTex, _params, _resolvePipeline, _pipeline, _resolveShader, _shader, _nearest, _linear,
-			.. _retired.ConvertAll(r => r.Tex)];
+		var rids = new List<Rid> { _giTex, _nTex, _fullTex, _reflTex, _nearest, _linear };
+		rids.AddRange(_resolvePipeline);
+		rids.AddRange(_pipeline);
+		rids.AddRange(_resolveShader);
+		rids.AddRange(_shader);
+		foreach (View view in _views.Values)
+			rids.Add(view.Params);
+		rids.AddRange(_retired.ConvertAll(r => r.Tex));
 		_retired.Clear();
-		_giTex = _nTex = _fullTex = _params = _pipeline = _shader = _resolvePipeline = _resolveShader = _nearest = _linear = new Rid();
-		_uniforms = _resolveUniforms = null;
+		_views.Clear();
+		_giTex = _nTex = _fullTex = _reflTex = _nearest = _linear = new Rid();
+		Array.Clear(_shader);
+		Array.Clear(_pipeline);
+		Array.Clear(_resolveShader);
+		Array.Clear(_resolvePipeline);
 		if (rd == null)
 			return;
 		RenderingServer.CallOnRenderThread(Callable.From(() =>

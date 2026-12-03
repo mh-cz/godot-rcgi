@@ -42,6 +42,7 @@ public static class RCGISN
 	public static StringName uv1_offset = "uv1_offset";
 	public static StringName alpha_scissor_threshold = "alpha_scissor_threshold";
 	public static StringName roughness = "roughness";
+	public static StringName metallic = "metallic";
 	public static StringName emission_color = "emission_color";
 	public static StringName emission_energy = "emission_energy";
 	public static StringName rcgi_mode = "rcgi_mode";
@@ -58,6 +59,8 @@ public static class RCGISN
 	public static StringName rcgi_contact_scale = "rcgi_contact_scale";
 	public static StringName rcgi_screen_gi_on = "rcgi_screen_gi_on";
 	public static StringName rcgi_screen_gi = "rcgi_screen_gi";
+	public static StringName rcgi_reflection = "rcgi_reflection";
+	public static StringName rcgi_reflect_roughness = "rcgi_reflect_roughness";
 
 	// ---------------------------------------------------------------- level material (rc_sample)
 
