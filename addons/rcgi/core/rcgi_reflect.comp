@@ -13,6 +13,8 @@
 // Glossy surfaces (roughness > 0) get a blurred reflection: the blur radius a glossy lobe would spread over
 // (roughness^2 x distance to what is reflected, in texels at the surface's depth) goes to rv_radius, and
 // rcgi_reflect_blur.comp blurs by it.
+// Temporal (RCGI.ReflectionTemporal, misc5.y): each frame only one texel of every 2 x 2 (rotating) is
+// traced, rcgi_reflect_temporal.comp fills the rest from earlier frames (blur radius included).
 // Shadow rays at the hit are most of the cost (one per lamp in range): only the strongest few lamps there
 // (misc4.x, RCGI.ReflectionShadowedLights) are shadowed, the rest added unshadowed; glass doesn't tint.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
@@ -39,7 +41,9 @@ layout(set = 1, binding = 3, std140) uniform ViewParams {
 	vec4 misc2; // y/z full-res size
 	vec4 misc3; // x roughest surface reflecting, y GI energy (the materials' rc_energy), z max ray length (m),
 	            // w full-res pixels per reflection texel (RCGI.ReflectionResolution)
-	vec4 misc4; // x lamps shadowed per hit (0-4)
+	vec4 misc4; // x lamps shadowed per hit (0-4), y glossy blur strength
+	mat4 prev_world_to_clip; // last frame's camera (rcgi_reflect_temporal.comp)
+	vec4 misc5; // x frame index, y temporal on, z last frame's history valid
 }
 rv;
 
@@ -63,6 +67,12 @@ float rv_roughness(float a) {
 }
 
 #define RV_MAX_SHADOWED 4
+
+// This frame's texel of every 2 x 2 block (temporal): all four in 4 frames, in a Bayer order.
+bool rv_traced_now(ivec2 q, int frame) {
+	const ivec2 order[4] = ivec2[4](ivec2(0, 0), ivec2(1, 1), ivec2(1, 0), ivec2(0, 1));
+	return all(equal(q & 1, order[frame & 3]));
+}
 
 // Light leaving reflection hit `hit` (point p, normal n) towards the viewer: emission, the sun (shadowed) and
 // every lamp in range, of which only the `shadowed` strongest get a shadow ray. Otherwise as rc_scene
@@ -142,6 +152,11 @@ void main() {
 	int scale = max(int(rv.misc3.w + 0.5), 1);
 	if (any(greaterThanEqual(q, (size + scale - 1) / scale))) {
 		return;
+	}
+	bool temporal = rv.misc5.y > 0.5;
+	int frame = int(rv.misc5.x + 0.5);
+	if (temporal && !rv_traced_now(q, frame)) {
+		return; // filled from earlier frames (rcgi_reflect_temporal.comp)
 	}
 	ivec2 px = min(q * scale + scale / 2, size - 1); // the block's centre pixel
 	float d = texelFetch(rv_depth, px, 0).r;

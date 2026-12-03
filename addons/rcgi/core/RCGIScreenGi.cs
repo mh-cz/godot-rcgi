@@ -44,9 +44,10 @@ public partial class RCGIScreenGi : CompositorEffect
 		public RCGIManager Rc;
 		public bool Reflections;
 		public float ReflectRoughness = 0.4f, ReflectDistance = 100f, Energy = 1f;
-		public int ReflectScale = 2; // full-res pixels per reflection texel
+		public int ReflectScale = 1; // full-res pixels per reflection texel
 		public int ReflectShadowed = 4; // lamps shadowed per reflection hit
 		public float ReflectBlur = 1f; // glossy blur strength (0 = none)
+		public bool ReflectTemporal = true; // a quarter of the rays per frame, the rest from earlier frames
 	}
 
 	private volatile Inputs _in;
@@ -61,6 +62,9 @@ public partial class RCGIScreenGi : CompositorEffect
 
 	// Compute shaders and pipelines per MSAA mode (viewports may differ): [0] without, [1] with.
 	private readonly Rid[] _shader = new Rid[2], _pipeline = new Rid[2], _resolveShader = new Rid[2], _resolvePipeline = new Rid[2];
+	// Temporal reflections (rcgi_reflect_temporal.comp), likewise per MSAA mode.
+	private readonly Rid[] _temporalShader = new Rid[2], _temporalPipeline = new Rid[2];
+	private bool _temporalFailed;
 
 	/// One camera's view (keyed by its viewport's render buffers).
 	private sealed class View
@@ -69,6 +73,17 @@ public partial class RCGIScreenGi : CompositorEffect
 		public Godot.Collections.Array<RDUniform> Uniforms, ResolveUniforms, ReflectUniforms, BlurUniformsH, BlurUniformsV;
 		public Rid[] Bound = [];
 		public long LastTick;
+		// Temporal reflections: this view's own history (ping-pong, reflection-texel size), last frame's
+		// camera, and the frame count that picks which texels are traced.
+		public readonly Rid[] Hist = new Rid[2], HistRadius = new Rid[2];
+		public Vector2I HistSize;
+		public Projection PrevWorldToClip;
+		public Vector3 PrevCamPos;
+		public bool HasPrev;
+		public int Frame;
+		public Godot.Collections.Array<RDUniform> ReflectUniformsTemporal;
+		public readonly Godot.Collections.Array<RDUniform>[] TemporalUniforms = new Godot.Collections.Array<RDUniform>[2],
+			BlurUniformsTH = new Godot.Collections.Array<RDUniform>[2], BlurUniformsTV = new Godot.Collections.Array<RDUniform>[2];
 	}
 
 	private readonly Dictionary<ulong, View> _views = [];
@@ -162,15 +177,35 @@ public partial class RCGIScreenGi : CompositorEffect
 		}
 		view.LastTick = _tick;
 
-		// Params UBO (layout in rcgi_screen_gi.comp), one per view.
-		var f = new float[16 + 16 + 256 + 4 + 4 + 4 + 4 + 4];
+		// Temporal reflections: this view's history at its reflection-texel size.
+		int rs = Math.Max(inp.ReflectScale, 1);
+		var rsize = new Vector2I((size.X + rs - 1) / rs, (size.Y + rs - 1) / rs);
+		bool temporal = inp.Reflections && inp.ReflectTemporal;
+		if (temporal && (view.HistSize != rsize || !view.Hist[0].IsValid))
+		{
+			for (int k = 0; k < 2; k++)
+			{
+				RetireLater(view.Hist[k]);
+				RetireLater(view.HistRadius[k]);
+				view.Hist[k] = Create(rsize, RenderingDevice.DataFormat.R16G16B16A16Sfloat);
+				view.HistRadius[k] = Create(rsize, RenderingDevice.DataFormat.R16Sfloat);
+			}
+			view.HistSize = rsize;
+			view.HasPrev = false;
+		}
+		if (!temporal)
+			view.HasPrev = false;
+		Transform3D cam = data.GetCamTransform();
 		Projection proj = data.GetViewProjection(0);
+		Projection worldToClip = proj * new Projection(cam.AffineInverse());
+
+		// Params UBO (layout in rcgi_screen_gi.comp and rcgi_reflect.comp), one per view.
+		var f = new float[16 + 16 + 256 + 4 + 4 + 4 + 4 + 4 + 16 + 4 + 4];
 		for (int c = 0; c < 4; c++)
 		{
 			Vector4 col = c switch { 0 => proj.X, 1 => proj.Y, 2 => proj.Z, _ => proj.W };
 			f[c * 4] = col.X; f[c * 4 + 1] = col.Y; f[c * 4 + 2] = col.Z; f[c * 4 + 3] = col.W;
 		}
-		Transform3D cam = data.GetCamTransform();
 		Vector3[] cols = [cam.Basis.Column0, cam.Basis.Column1, cam.Basis.Column2, cam.Origin];
 		for (int c = 0; c < 4; c++)
 		{
@@ -189,6 +224,21 @@ public partial class RCGIScreenGi : CompositorEffect
 			inp.ReflectRoughness, inp.Energy, inp.ReflectDistance, Math.Max(inp.ReflectScale, 1), // misc3, misc4: rcgi_reflect.comp
 			inp.ReflectShadowed, inp.ReflectBlur, 0f, 0f];
 		Buffer.BlockCopy(tail, 0, bytes, o + 16, tail.Length * 4);
+		// prev_world_to_clip, misc5 (rcgi_reflect.comp, rcgi_reflect_temporal.comp).
+		int pm = o + 16 + tail.Length * 4;
+		Projection prev = view.HasPrev ? view.PrevWorldToClip : worldToClip;
+		float[] prevF = new float[24];
+		for (int c = 0; c < 4; c++)
+		{
+			Vector4 col = c switch { 0 => prev.X, 1 => prev.Y, 2 => prev.Z, _ => prev.W };
+			prevF[c * 4] = col.X; prevF[c * 4 + 1] = col.Y; prevF[c * 4 + 2] = col.Z; prevF[c * 4 + 3] = col.W;
+		}
+		prevF[16] = view.Frame & 0xFFFF;
+		prevF[17] = temporal ? 1f : 0f;
+		prevF[18] = view.HasPrev ? 1f : 0f;
+		Vector3 prevPos = view.HasPrev ? view.PrevCamPos : cam.Origin; // misc6
+		prevF[20] = prevPos.X; prevF[21] = prevPos.Y; prevF[22] = prevPos.Z;
+		Buffer.BlockCopy(prevF, 0, bytes, pm, prevF.Length * 4);
 		if (!view.Params.IsValid)
 			view.Params = _rd.UniformBufferCreate((uint)bytes.Length, bytes);
 		else
@@ -196,7 +246,8 @@ public partial class RCGIScreenGi : CompositorEffect
 
 		// Uniform descriptions rebuilt only when a texture changes (see RCGIContactShadows), per view.
 		Rid depth = buffers.GetDepthLayer(0, msaa);
-		Rid[] now = [depth, normal, _giTex, _nTex, _fullTex, _reflTex, _reflRadius, _reflTmp, probeData, irradiance, visibility, view.Params];
+		Rid[] now = [depth, normal, _giTex, _nTex, _fullTex, _reflTex, _reflRadius, _reflTmp, probeData, irradiance, visibility, view.Params,
+			view.Hist[0], view.Hist[1], view.HistRadius[0], view.HistRadius[1]];
 		if (view.Uniforms == null || !now.AsSpan().SequenceEqual(view.Bound))
 		{
 			view.Bound = now;
@@ -223,6 +274,21 @@ public partial class RCGIScreenGi : CompositorEffect
 			view.ReflectUniforms = [Tex(0, _nearest, depth), Tex(1, _nearest, normal), Img(2, _reflTex), reflParams, Img(4, _reflRadius)];
 			view.BlurUniformsH = [Img(0, _reflTex), Img(1, _reflRadius), Img(2, _reflTmp), reflParams];
 			view.BlurUniformsV = [Img(0, _reflTmp), Img(1, _reflRadius), Img(2, _reflTex), reflParams];
+			if (view.Hist[0].IsValid)
+			{
+				// Temporal: the reflection pass writes this frame's traced texels to _reflTmp; the temporal
+				// pass turns them and the history into the materials' texture.
+				view.ReflectUniformsTemporal = [Tex(0, _nearest, depth), Tex(1, _nearest, normal), Img(2, _reflTmp), reflParams, Img(4, _reflRadius)];
+				for (int k = 0; k < 2; k++)
+				{
+					view.TemporalUniforms[k] = [Tex(0, _nearest, depth), Tex(1, _nearest, normal), Img(2, _reflTmp), reflParams,
+						Img(4, view.Hist[1 - k]), Img(5, view.Hist[k]), Img(6, _reflTex),
+						Img(7, _reflRadius), Img(8, view.HistRadius[1 - k]), Img(9, view.HistRadius[k])];
+					// The blur after it: every texel's radius is in this frame's radius history.
+					view.BlurUniformsTH[k] = [Img(0, _reflTex), Img(1, view.HistRadius[k]), Img(2, _reflTmp), reflParams];
+					view.BlurUniformsTV[k] = [Img(0, _reflTmp), Img(1, view.HistRadius[k]), Img(2, _reflTex), reflParams];
+				}
+			}
 		}
 
 		long list = _rd.ComputeListBegin();
@@ -237,29 +303,46 @@ public partial class RCGIScreenGi : CompositorEffect
 		_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_resolveShader[m], 0, view.ResolveUniforms), 0);
 		_rd.ComputeListDispatch(list, (uint)((size.X + 7) / 8), (uint)((size.Y + 7) / 8), 1);
 		// Reflections: independent of the passes above (no barrier).
+		bool reflected = false;
 		if (inp.Reflections && inp.Rc is RCGIManager rc && IsInstanceValid(rc)
 			&& rc.ReflectBindings(msaa, out Rid reflShader, out Rid reflPipeline, out Rid reflSet0))
 		{
+			bool useTemporal = temporal && view.TemporalUniforms[0] != null && (_temporalShader[m].IsValid || CompileTemporal(msaa));
 			_rd.ComputeListBindComputePipeline(list, reflPipeline);
 			_rd.ComputeListBindUniformSet(list, reflSet0, 0);
-			_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(reflShader, 1, view.ReflectUniforms), 1);
-			int rs = Math.Max(inp.ReflectScale, 1);
-			int rw = (size.X + rs - 1) / rs, rh = (size.Y + rs - 1) / rs;
+			_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(reflShader, 1,
+				useTemporal ? view.ReflectUniformsTemporal : view.ReflectUniforms), 1);
+			int rw = rsize.X, rh = rsize.Y;
 			_rd.ComputeListDispatch(list, (uint)((rw + 7) / 8), (uint)((rh + 7) / 8), 1);
-			// Glossy blur, x then y (back into the reflection texture).
+			reflected = true;
+			if (useTemporal)
+			{
+				// This frame's traced texels + this view's history -> history and the materials' texture.
+				_rd.ComputeListAddBarrier(list);
+				_rd.ComputeListBindComputePipeline(list, _temporalPipeline[m]);
+				_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_temporalShader[m], 0, view.TemporalUniforms[view.Frame & 1]), 0);
+				_rd.ComputeListDispatch(list, (uint)((rw + 7) / 8), (uint)((rh + 7) / 8), 1);
+			}
+			// Glossy blur, x then y (back into the reflection texture; temporal: not into the history).
 			if (inp.ReflectBlur > 0f && (_blurShaderH.IsValid || CompileBlur()))
 			{
+				var blurH = useTemporal ? view.BlurUniformsTH[view.Frame & 1] : view.BlurUniformsH;
+				var blurV = useTemporal ? view.BlurUniformsTV[view.Frame & 1] : view.BlurUniformsV;
 				_rd.ComputeListAddBarrier(list);
 				_rd.ComputeListBindComputePipeline(list, _blurPipelineH);
-				_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_blurShaderH, 0, view.BlurUniformsH), 0);
+				_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_blurShaderH, 0, blurH), 0);
 				_rd.ComputeListDispatch(list, (uint)((rw + 7) / 8), (uint)((rh + 7) / 8), 1);
 				_rd.ComputeListAddBarrier(list);
 				_rd.ComputeListBindComputePipeline(list, _blurPipelineV);
-				_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_blurShaderV, 0, view.BlurUniformsV), 0);
+				_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(_blurShaderV, 0, blurV), 0);
 				_rd.ComputeListDispatch(list, (uint)((rw + 7) / 8), (uint)((rh + 7) / 8), 1);
 			}
 		}
 		_rd.ComputeListEnd();
+		view.HasPrev = reflected && temporal;
+		view.PrevWorldToClip = worldToClip;
+		view.PrevCamPos = cam.Origin;
+		view.Frame++;
 	}
 
 	/// Views not drawn for a while (their viewport went away) lose their params buffers (render thread;
@@ -273,6 +356,8 @@ public partial class RCGIScreenGi : CompositorEffect
 		foreach (ulong key in stale)
 		{
 			RetireLater(_views[key].Params);
+			foreach (Rid r in (Rid[])[.. _views[key].Hist, .. _views[key].HistRadius])
+				RetireLater(r);
 			_views.Remove(key);
 		}
 	}
@@ -348,6 +433,27 @@ public partial class RCGIScreenGi : CompositorEffect
 
 	private bool _blurFailed;
 
+	private bool CompileTemporal(bool msaa)
+	{
+		if (_temporalFailed)
+			return false;
+		RDShaderSpirV spirv = _rd.ShaderCompileSpirVFromSource(new RDShaderSource
+		{
+			Language = RenderingDevice.ShaderLanguage.Glsl,
+			SourceCompute = "#version 450\n" + (msaa ? "#define MSAA\n" : "") + RCGIPaths.ReadShader(RCGIPaths.Core + "/rcgi_reflect_temporal.comp"),
+		});
+		if (!string.IsNullOrEmpty(spirv.CompileErrorCompute))
+		{
+			GD.PushError($"GI: temporal reflection shader failed to compile:\n{spirv.CompileErrorCompute}");
+			_temporalFailed = true;
+			return false;
+		}
+		int m = msaa ? 1 : 0;
+		_temporalShader[m] = _rd.ShaderCreateFromSpirV(spirv, "rcgi_reflect_temporal");
+		_temporalPipeline[m] = _rd.ComputePipelineCreate(_temporalShader[m]);
+		return true;
+	}
+
 	private bool Compile(bool msaa)
 	{
 		string src = RCGIPaths.ReadShader(RCGIPaths.Core + "/rcgi_screen_gi.comp");
@@ -409,7 +515,9 @@ public partial class RCGIScreenGi : CompositorEffect
 		rids.AddRange(_resolveShader);
 		rids.AddRange(_shader);
 		foreach (View view in _views.Values)
-			rids.Add(view.Params);
+			rids.AddRange([view.Params, .. view.Hist, .. view.HistRadius]);
+		rids.AddRange(_temporalPipeline);
+		rids.AddRange(_temporalShader);
 		rids.AddRange(_retired.ConvertAll(r => r.Tex));
 		_retired.Clear();
 		_views.Clear();
@@ -419,6 +527,8 @@ public partial class RCGIScreenGi : CompositorEffect
 		Array.Clear(_pipeline);
 		Array.Clear(_resolveShader);
 		Array.Clear(_resolvePipeline);
+		Array.Clear(_temporalShader);
+		Array.Clear(_temporalPipeline);
 		if (rd == null)
 			return;
 		RenderingServer.CallOnRenderThread(Callable.From(() =>

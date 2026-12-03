@@ -217,14 +217,19 @@ public partial class RCGI : Node
 	[Export(PropertyHint.Range, "1,500,1,or_greater,suffix:m")] public float ReflectionDistance = 100f;
 	/// Reflection rays traced once per N x N pixels (1 = every pixel, 2 = half resolution...), upsampled by
 	/// the materials from samples on their own surface. Their cost is per ray: 2 is about a quarter of 1,
-	/// a bit softer.
-	[Export(PropertyHint.Range, "1,4,1")] public int ReflectionResolution = 2;
+	/// a bit softer. (With ReflectionTemporal each frame traces only a quarter of them anyway.)
+	[Export(PropertyHint.Range, "1,4,1")] public int ReflectionResolution = 1;
 	/// Lamps whose shadows show in reflections, per reflected point: the strongest there. Weaker lamps light
 	/// reflected surfaces unshadowed. Each is one more ray per reflection ray - most of the reflections' cost.
 	[Export(PropertyHint.Range, "0,4,1")] public int ReflectionShadowedLights = 4;
 	/// How much a surface's roughness blurs its reflection (0 = always sharp). The blur grows with the
 	/// reflected thing's distance from the surface, like a glossy reflection's.
 	[Export(PropertyHint.Range, "0,4,0.05")] public float ReflectionBlur = 1f;
+	/// Reflections built up over frames: each frame traces a quarter of the reflection texels (one of every
+	/// 2 x 2, in turn), the rest come from earlier frames, matched to the same surface point as the camera
+	/// moves. A quarter of the cost; reflections of moving things lag a few frames, and quick camera
+	/// moves can smear them briefly.
+	[Export] public bool ReflectionTemporal = true;
 	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
 	/// Keep them below half the thinnest wall's thickness.
 	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.13f;
@@ -2163,6 +2168,7 @@ public partial class RCGI : Node
 			ReflectScale = Math.Clamp(ReflectionResolution, 1, 4),
 			ReflectShadowed = Math.Clamp(ReflectionShadowedLights, 0, 4),
 			ReflectBlur = Mathf.Max(ReflectionBlur, 0f),
+			ReflectTemporal = ReflectionTemporal,
 		};
 		if (_materialParams.TryGetValue(RCGISN.rc_region_table, out Variant table))
 		{
@@ -2205,6 +2211,7 @@ public partial class RCGI : Node
 		&& a.Rc == b.Rc && a.Reflections == b.Reflections && a.ReflectRoughness == b.ReflectRoughness
 		&& a.ReflectDistance == b.ReflectDistance && a.Energy == b.Energy && a.ReflectScale == b.ReflectScale
 		&& a.ReflectShadowed == b.ReflectShadowed && a.ReflectBlur == b.ReflectBlur
+		&& a.ReflectTemporal == b.ReflectTemporal
 		&& a.RegionTable.AsSpan().SequenceEqual(b.RegionTable);
 
 	private void DetachScreenGi()
