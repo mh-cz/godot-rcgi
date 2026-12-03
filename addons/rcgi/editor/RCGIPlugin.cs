@@ -123,7 +123,7 @@ public partial class RCGIPlugin : EditorPlugin
 			Engine.GetMainLoop().RemoveMeta(RCGISN.rcgi_low_processor);
 		}
 		if (on != was)
-			GD.Print($"Radiance Cascades GI: editor preview {(on ? "on" : "off")}.");
+			RCGILog.Info($"Radiance Cascades GI: editor preview {(on ? "on" : "off")}.");
 	}
 
 	// ---------------------------------------------------------------- scripted test (RCGI_EDITOR_TEST=dir)
@@ -143,7 +143,7 @@ public partial class RCGIPlugin : EditorPlugin
 		{
 			Image img = EditorInterface.Singleton.GetEditorViewport3D(0).GetTexture().GetImage();
 			img.SavePng($"{_testDir}/{name}.png");
-			GD.Print($"RCGI test: saved {name}");
+			RCGILog.Info($"RCGI test: saved {name}");
 		}
 		if (_testStep == 0 && _testTime > 15)
 		{
@@ -155,7 +155,7 @@ public partial class RCGIPlugin : EditorPlugin
 				if (n is RCGIVolume v)
 				{
 					v.Size += new Vector3(0.5f, 0, 0);
-					GD.Print($"RCGI test: resized {v.Name}");
+					RCGILog.Info($"RCGI test: resized {v.Name}");
 					break;
 				}
 		}
@@ -173,7 +173,7 @@ public partial class RCGIPlugin : EditorPlugin
 		else if (_testStep == 3 && _testTime > 36)
 		{
 			_testStep++;
-			GD.Print("RCGI test: quitting");
+			RCGILog.Info("RCGI test: quitting");
 			GetTree().Quit();
 		}
 	}
@@ -204,7 +204,7 @@ public partial class RCGIPlugin : EditorPlugin
 			}
 		}
 		if (!quiet)
-			GD.Print($"Radiance Cascades GI: volume gizmos active, {count} RCGIVolume(s) in the open scene.");
+			RCGILog.Info($"Radiance Cascades GI: volume gizmos active, {count} RCGIVolume(s) in the open scene.");
 	}
 }
 #endif

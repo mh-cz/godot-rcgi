@@ -503,6 +503,15 @@ public partial class RCGI : Node
 	/// camera - as a translucent box with solid edges, one colour per level: finest cyan, then yellow,
 	/// magenta, green... In the game and the editor preview.
 	[Export] public bool ShowCameraVolumes;
+	/// Prints info to the console: scene and probe counts, memory use, streaming, editor preview on/off.
+	/// Off: the GI prints nothing (warnings and errors still show).
+	[Export]
+	public bool PrintInfo
+	{
+		get => _printInfo;
+		set => RCGILog.Enabled = _printInfo = value;
+	}
+	private bool _printInfo;
 
 	public enum QualityLevel { Low, Medium, High, Ultra, Custom }
 
@@ -749,7 +758,7 @@ public partial class RCGI : Node
 		if (_meshSdf.Count > 0 && !_meshSdfReported)
 		{
 			_meshSdfReported = true;
-			GD.Print($"GI: probe placement sees {_meshSdf.Count} mesh pieces");
+			RCGILog.Info($"GI: probe placement sees {_meshSdf.Count} mesh pieces");
 		}
 	}
 	private List<Aabb> _sdfEmissiveBounds = [];
@@ -875,6 +884,7 @@ public partial class RCGI : Node
 
 	public override void _Ready()
 	{
+		RCGILog.Enabled = _printInfo; // the setter doesn't run when the scene keeps the default
 		if (Engine.IsEditorHint() && !_isPreview)
 			return; // in the editor the GI runs in a hidden preview copy (see ManagePreview)
 		// Empty paths: the level is this node's parent, the sun and environment the first ones found.
@@ -919,13 +929,13 @@ public partial class RCGI : Node
 			if (n is OmniLight3D or SpotLight3D)
 				_localLights.Add((Light3D)n);
 		SetMaterialParam(RCGISN.rcgi_mode, EffectiveMode);
-		GD.Print($"GI scene: {_boxes.Count} boxes, {_meshes.Count} mesh pieces ({_triangleList.Count / RCGIMeshBlas.TriangleStride} of {TriangleCapacity} triangles), " +
+		RCGILog.Info($"GI scene: {_boxes.Count} boxes, {_meshes.Count} mesh pieces ({_triangleList.Count / RCGIMeshBlas.TriangleStride} of {TriangleCapacity} triangles), " +
 			$"{_untracedTransparent} transparent surfaces lit but not traced, " +
 			$"{_localLights.Count} omni/spot lights, {_levelMaterials.Count} materials");
 		if (_skinnedBones > 0)
-			GD.Print($"GI: skinned meshes: {_skinnedBones} bone pieces before merging -> {_skinnedPieces} traced " +
+			RCGILog.Info($"GI: skinned meshes: {_skinnedBones} bone pieces before merging -> {_skinnedPieces} traced " +
 				$"(MinBonePieceSize {MinBonePieceSize} m, MergeLeafBones {MergeLeafBones})");
-		GD.Print($"GI: scene collected in {collectMs:0} ms (mesh BVHs {_blasMs:0} ms, texture averages {_textureMs:0} ms)");
+		RCGILog.Info($"GI: scene collected in {collectMs:0} ms (mesh BVHs {_blasMs:0} ms, texture averages {_textureMs:0} ms)");
 		AddLargeWorldVolumes();
 		AttachRc();
 	}
@@ -1158,7 +1168,7 @@ public partial class RCGI : Node
 		Rc.Enabled = old.Enabled;
 		Rc.Activate();
 		old.QueueFree();
-		GD.Print($"RC: streaming: {Rc.BuiltVolumes.Count} volumes loaded " +
+		RCGILog.Info($"RC: streaming: {Rc.BuiltVolumes.Count} volumes loaded " +
 			$"({string.Join(", ", Rc.BuiltVolumes.Select(v => v.FollowCamera && Rc.Layout != null && Rc.Layout.TryGetValue(v, out Aabb b) ? $"{v.Name} at {b.GetCenter()}" : v.Name.ToString()))})");
 	}
 
@@ -1210,7 +1220,7 @@ public partial class RCGI : Node
 			ur.AddUndoMethod(this, Node.MethodName.RemoveChild, v);
 		}
 		ur.CommitAction();
-		GD.Print($"GI: {bySize.Count} volumes under {Name}, probe spacing {spacing:0.##} m " +
+		RCGILog.Info($"GI: {bySize.Count} volumes under {Name}, probe spacing {spacing:0.##} m " +
 			$"(~{total / (spacing * spacing * spacing):0} level-0 probes for AutoProbeBudget {AutoProbeBudget}).");
 #endif
 	}
@@ -1421,7 +1431,7 @@ public partial class RCGI : Node
 			GD.PushWarning($"GI: more than 256 terrains; {mi.Name} is lit but not traced.");
 			return;
 		}
-		GD.Print($"GI: terrain {mi.Name}: {terrain.Nx} x {terrain.Nz} heights at {terrain.Cell:0.###} m ({ms:0} ms)");
+		RCGILog.Info($"GI: terrain {mi.Name}: {terrain.Nx} x {terrain.Nz} heights at {terrain.Cell:0.###} m ({ms:0} ms)");
 		_terrains.Add(new TerrainSource
 		{
 			Node = mi,
@@ -2610,7 +2620,7 @@ public partial class RCGI : Node
 		_structureChanged = true;
 		_snapFrame = ulong.MaxValue;
 		PublishBlas();
-		GD.Print($"GI: reclaimed {freedTris} triangles of unused mesh BVHs; {_triangleList.Count / RCGIMeshBlas.TriangleStride} of {TriangleCapacity} in use.");
+		RCGILog.Info($"GI: reclaimed {freedTris} triangles of unused mesh BVHs; {_triangleList.Count / RCGIMeshBlas.TriangleStride} of {TriangleCapacity} in use.");
 		return true;
 	}
 

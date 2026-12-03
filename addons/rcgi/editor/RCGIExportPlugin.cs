@@ -14,7 +14,7 @@ public partial class RCGIExportPlugin : EditorExportPlugin
 	{
 		int count = 0;
 		AddShaders(RCGIPaths.Root, ref count);
-		GD.Print($"Radiance Cascades GI: {count} compute shader sources added to the export.");
+		RCGILog.Info($"Radiance Cascades GI: {count} compute shader sources added to the export.");
 	}
 
 	private void AddShaders(string dir, ref int count)

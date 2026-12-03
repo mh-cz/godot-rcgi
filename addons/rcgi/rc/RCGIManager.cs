@@ -523,7 +523,7 @@ public partial class RCGIManager : Node
 
 		ulong t0 = Time.GetTicksMsec();
 		PlaceProbes();
-		GD.Print($"RC: level 0 {ActiveProbes0}/{ProbeCount0} probes active, {MovedProbes0} moved out of geometry " +
+		RCGILog.Info($"RC: level 0 {ActiveProbes0}/{ProbeCount0} probes active, {MovedProbes0} moved out of geometry " +
 			$"(placement {Time.GetTicksMsec() - t0} ms)");
 		ComputeAtlasLayout();
 
@@ -702,7 +702,7 @@ public partial class RCGIManager : Node
 		}
 		TotalRays = Math.Max(rays, 1);
 
-		GD.Print($"RC: {_regions.Count} regions, {Cascades} levels each, {TotalRays} rays ({TotalRays * 17 / (1024 * 1024)} MB; " +
+		RCGILog.Info($"RC: {_regions.Count} regions, {Cascades} levels each, {TotalRays} rays ({TotalRays * 17 / (1024 * 1024)} MB; " +
 			$"{dense} if every grid probe had rays)");
 		foreach (RegionInfo region in _regions)
 		{
@@ -712,7 +712,7 @@ public partial class RCGIManager : Node
 			for (int l = 0; l < Cascades; l++)
 				foreach (Brick b in _bricksByEntry[region.FirstEntry + l])
 					regionRays += (long)BrickProbeSlots(_entries[region.FirstEntry + l], b.Coord) * _entries[region.FirstEntry + l].Dirs;
-			GD.Print($"  {region.Name}: level 0 {e0.Counts.X}x{e0.Counts.Y}x{e0.Counts.Z} @ {e0.Spacing:0.##} m, " +
+			RCGILog.Info($"  {region.Name}: level 0 {e0.Counts.X}x{e0.Counts.Y}x{e0.Counts.Z} @ {e0.Spacing:0.##} m, " +
 				$"levels reach {belowTop.TEnd:0} m (top level: unlimited), {regionRays} rays, priority {region.Priority}");
 		}
 		foreach (Entry e in _entries)
@@ -942,7 +942,7 @@ public partial class RCGIManager : Node
 		for (int slot = _tilesPerRow * _rows - 1; slot >= ActiveProbes0; slot--)
 			_freeSlots.Push(slot);
 		long visMb = (long)_tilesPerRow * VisibilityResolution * _rows * VisibilityResolution * 2 / (1024 * 1024);
-		GD.Print($"RC: atlas {_tilesPerRow}x{_rows} tiles, visibility map {visMb} MB");
+		RCGILog.Info($"RC: atlas {_tilesPerRow}x{_rows} tiles, visibility map {visMb} MB");
 	}
 
 	private void BuildBricks()
@@ -1015,7 +1015,7 @@ public partial class RCGIManager : Node
 		Brick[] level0 = _bricks.Where(b => _entries[b.Entry].Level == 0).ToArray();
 		Parallel.ForEach(level0, LayoutParallelism, b => b.Wakes = BuildWakeList(b, wakeReach));
 		_wakeListDistance = wakeReach;
-		GD.Print($"RC: bounce wake lists for {level0.Length} bricks in {Time.GetTicksMsec() - tw} ms");
+		RCGILog.Info($"RC: bounce wake lists for {level0.Length} bricks in {Time.GetTicksMsec() - tw} ms");
 		if (_regions.Count > 0)
 		{
 			var all = new Aabb(_regions[0].Min, _regions[0].Max - _regions[0].Min);
@@ -1023,7 +1023,7 @@ public partial class RCGIManager : Node
 				all = all.Merge(new Aabb(r.Min, r.Max - r.Min));
 			_levelExtent = all.Size.Length();
 		}
-		GD.Print($"RC: {_bricks.Count} update bricks, ray budget {RayBudget}/frame");
+		RCGILog.Info($"RC: {_bricks.Count} update bricks, ray budget {RayBudget}/frame");
 	}
 
 	/// Probe -> brick maps, each brick's lower-level dependents, and the spatial hash for bounce wake-ups.
@@ -1196,7 +1196,7 @@ public partial class RCGIManager : Node
 			_rd.BufferUpdate(_brickRayBuffer, 0, (uint)table.Length, table);
 			_rd.BufferUpdate(_brickOfProbeBuffer, 0, (uint)brickOf.Length, brickOf);
 		});
-		GD.Print($"RC: {created.Count} bricks added ({TotalRays} of {_rayCapacity} rays in use)");
+		RCGILog.Info($"RC: {created.Count} bricks added ({TotalRays} of {_rayCapacity} rays in use)");
 	}
 
 	/// Render thread: the per-ray buffers replaced by bigger ones, contents kept, new rays cleared
@@ -1219,7 +1219,7 @@ public partial class RCGIManager : Node
 		Grow4(ref _rayTransBuffer, oldCap * 4, newCap * 4, 0);
 		Grow4(ref _parallaxBuffer, (oldCap + 3) / 4 * 4, (newCap + 3) / 4 * 4, 0xFF);
 		CreateUniformSets();
-		GD.Print($"RC: ray storage grown to {newCap} rays");
+		RCGILog.Info($"RC: ray storage grown to {newCap} rays");
 	}
 
 	/// No free atlas slot left: the atlases double (2D Morton layout: a slot's tile doesn't depend on the
@@ -1267,7 +1267,7 @@ public partial class RCGIManager : Node
 			foreach (Rid t in old)
 				if (t.IsValid)
 					_rd.FreeRid(t);
-			GD.Print($"RC: atlas grown to {newX}x{newY} tiles");
+			RCGILog.Info($"RC: atlas grown to {newX}x{newY} tiles");
 		});
 		return true;
 	}
@@ -1896,13 +1896,13 @@ public partial class RCGIManager : Node
 				if (geometry)
 					MarkChanged(area, ModeFull);
 			if (_rpMoved + _rpOn + _rpOff > 0)
-				GD.Print($"RC: probes re-placed around a change: {_rpMoved} moved, {_rpOn} on, {_rpOff} off" +
+				RCGILog.Info($"RC: probes re-placed around a change: {_rpMoved} moved, {_rpOn} on, {_rpOff} off" +
 					(_rpBricks > 0 ? $", {_rpBricks} bricks added" : "") + (_replaceCancel ? " (cancelled: the camera left)" : ""));
 			_rpMoved = _rpOn = _rpOff = _rpBricks = 0;
 		}
 		if (rebuild)
 		{
-			GD.Print("RC: probes must come on past the GI's limits (atlas or ray storage): rebuilding the GI");
+			RCGILog.Info("RC: probes must come on past the GI's limits (atlas or ray storage): rebuilding the GI");
 			OnMain(_scene.RequestRebuild);
 		}
 	}
@@ -3597,7 +3597,7 @@ public partial class RCGIManager : Node
 			_irradianceBlurTexture.TextureRdRid = _irrBlurTex;
 			CreateUniformSets();
 			BlurAtlasReady = true;
-			GD.Print($"RC: blur on ({3L * w * h * 8 / (1024 * 1024)} MB of atlases)");
+			RCGILog.Info($"RC: blur on ({3L * w * h * 8 / (1024 * 1024)} MB of atlases)");
 		}
 		else
 		{
@@ -3610,7 +3610,7 @@ public partial class RCGIManager : Node
 				if (tex.IsValid)
 					_rd.FreeRid(tex);
 			_irrBlurTex = _blurTmpA = _blurTmpB = _blurSetX = _blurSetY = _blurSetZ = new Rid();
-			GD.Print("RC: blur off (atlases freed)");
+			RCGILog.Info("RC: blur off (atlases freed)");
 		}
 	}
 

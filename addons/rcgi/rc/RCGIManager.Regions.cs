@@ -154,7 +154,7 @@ public partial class RCGIManager
 		if (removed + added == 0)
 			return;
 		UploadLayout();
-		GD.Print($"RC: streaming: {added} volumes added, {removed} removed in place ({_regions.Count} loaded: " +
+		RCGILog.Info($"RC: streaming: {added} volumes added, {removed} removed in place ({_regions.Count} loaded: " +
 			$"{string.Join(", ", _regions.ConvertAll(r => r.Name))})");
 	}
 
