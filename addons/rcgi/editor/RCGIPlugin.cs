@@ -44,7 +44,7 @@ public partial class RCGIPlugin : EditorPlugin
 		// nothing of the old assembly may stay referenced. Static method, so no plugin instance is held.
 		System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(typeof(RCGI).Assembly)!.Unloading += OnAssemblyUnloading;
 		_testDir = OS.GetEnvironment("RCGI_EDITOR_TEST");
-		SetProcess(!string.IsNullOrEmpty(_testDir));
+		SetProcess(true); // pauses the continuous redraw while the game runs (UpdateRedraw)
 		if (OS.GetEnvironment("RCGI_EDITOR_PREVIEW") == "1") // tests: start with the preview on
 			_previewToggle.ButtonPressed = true;
 		else if (RCGI.EditorPreviewEnabled)
@@ -112,6 +112,16 @@ public partial class RCGIPlugin : EditorPlugin
 	{
 		bool was = RCGI.EditorPreviewEnabled;
 		RCGI.EditorPreviewEnabled = on;
+		UpdateRedraw();
+		if (on != was)
+			RCGILog.Info($"Radiance Cascades GI: editor preview {(on ? "on" : "off")}.");
+	}
+
+	/// Continuous redraw while the preview runs; not while the game runs (RCGI.GameRunning: the preview
+	/// pauses then, and resumes when the game ends).
+	private static void UpdateRedraw()
+	{
+		bool on = RCGI.EditorPreviewEnabled && !RCGI.GameRunning;
 		if (on && !Engine.GetMainLoop().HasMeta(RCGISN.rcgi_low_processor))
 		{
 			Engine.GetMainLoop().SetMeta(RCGISN.rcgi_low_processor, OS.LowProcessorUsageMode);
@@ -122,20 +132,28 @@ public partial class RCGIPlugin : EditorPlugin
 			OS.LowProcessorUsageMode = Engine.GetMainLoop().GetMeta(RCGISN.rcgi_low_processor).AsBool();
 			Engine.GetMainLoop().RemoveMeta(RCGISN.rcgi_low_processor);
 		}
-		if (on != was)
-			RCGILog.Info($"Radiance Cascades GI: editor preview {(on ? "on" : "off")}.");
 	}
 
 	// ---------------------------------------------------------------- scripted test (RCGI_EDITOR_TEST=dir)
 
+	private bool _pausedForGame;
 	private string _testDir;
 	private double _testTime;
 	private int _testStep;
 
-	/// Only with RCGI_EDITOR_TEST set: resizes a volume (preview restart), saves the 3D viewport with the
+	/// Pauses the preview's redraw while the game runs. Only with RCGI_EDITOR_TEST set: resizes a volume (preview restart), saves the 3D viewport with the
 	/// preview on, switches it off, saves again (materials restored), quits.
 	public override void _Process(double delta)
 	{
+		bool paused = RCGI.EditorPreviewEnabled && RCGI.GameRunning;
+		if (paused != _pausedForGame)
+		{
+			_pausedForGame = paused;
+			if (_previewToggle != null)
+				_previewToggle.Text = paused ? "RCGI preview (paused: game running)" : "RCGI preview";
+			RCGILog.Info($"Radiance Cascades GI: editor preview {(paused ? "paused while the game runs" : "resumed")}.");
+		}
+		UpdateRedraw();
 		if (string.IsNullOrEmpty(_testDir))
 			return;
 		_testTime += delta;

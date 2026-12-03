@@ -218,7 +218,7 @@ public partial class RCGI : Node
 	/// Reflection rays traced once per N x N pixels (1 = every pixel, 2 = half resolution...), upsampled by
 	/// the materials from samples on their own surface. Their cost is per ray: 2 is about a quarter of 1,
 	/// a bit softer. (With ReflectionTemporal each frame traces only a quarter of them anyway.)
-	[Export(PropertyHint.Range, "1,4,1")] public int ReflectionResolution = 1;
+	[Export(PropertyHint.Range, "1,8,1")] public int ReflectionResolution = 1;
 	/// Lamps whose shadows show in reflections, per reflected point: the strongest there. Weaker lamps light
 	/// reflected surfaces unshadowed. Each is one more ray per reflection ray - most of the reflections' cost.
 	[Export(PropertyHint.Range, "0,4,1")] public int ReflectionShadowedLights = 4;
@@ -925,6 +925,8 @@ public partial class RCGI : Node
 		if (_level == null)
 			GD.PushWarning($"GI: level node '{LevelPath}' not found; only nodes in the \"{RCGISN.rcgi}\" group are traced.");
 		RCGIDiskCache.Init(UseDiskCache);
+		if (!_isPreview)
+			MarkGameRunning();
 		// The editor preview copy resolves paths from the node it copies (its parent).
 		Node pathBase = _isPreview && GetParent() != null ? GetParent() : this;
 		foreach (NodePath path in TerrainMeshes)
@@ -1580,6 +1582,8 @@ public partial class RCGI : Node
 			StopPreview(); // the scene closes, or this node is deleted
 			return;
 		}
+		if (!_isPreview)
+			UnmarkGameRunning();
 		Callable added = new(this, MethodName.OnNodeAdded), removed = new(this, MethodName.OnNodeRemoved);
 		if (GetTree().IsConnected(SceneTree.SignalName.NodeAdded, added))
 			GetTree().Disconnect(SceneTree.SignalName.NodeAdded, added);
@@ -1669,6 +1673,89 @@ public partial class RCGI : Node
 		_rsOverrides.Clear();
 	}
 
+	// The game running from this project (from the editor's Play, or the editor binary started on its own)
+	// pauses the editor preview: both would draw the GI on the same GPU, the game at a fraction of its frame
+	// rate. A game run with RCGI leaves a file named after its process id in this folder; the editor checks
+	// those ids (a game that crashed leaves a stale file, removed here once its process is gone).
+	private const string RunningDir = "res://.godot/rcgi_running";
+	private static bool _markedRunning;
+	private static ulong _runningCheckedAt;
+	private static bool _runningCached;
+
+	/// Game, run by the editor binary (not an export): marks this process as running, once.
+	private static void MarkGameRunning()
+	{
+		if (_markedRunning || Engine.IsEditorHint() || !OS.HasFeature("editor"))
+			return;
+		_markedRunning = true;
+		try
+		{
+			string dir = ProjectSettings.GlobalizePath(RunningDir);
+			System.IO.Directory.CreateDirectory(dir);
+			System.IO.File.WriteAllText(System.IO.Path.Combine(dir, OS.GetProcessId().ToString()), "");
+		}
+		catch (Exception) { } // read-only project folder: the editor just won't know
+	}
+
+	// (Not OS.IsProcessRunning: on Linux it only knows the editor's own child processes.)
+	private static bool ProcessAlive(int pid)
+	{
+		try
+		{
+			using var p = System.Diagnostics.Process.GetProcessById(pid);
+			return !p.HasExited;
+		}
+		catch (Exception)
+		{
+			return false;
+		}
+	}
+
+	/// Game: this RCGI leaves (the game quits, or changes scene: the next RCGI marks it again).
+	private static void UnmarkGameRunning()
+	{
+		if (!_markedRunning)
+			return;
+		_markedRunning = false;
+		try
+		{
+			System.IO.File.Delete(System.IO.Path.Combine(ProjectSettings.GlobalizePath(RunningDir), OS.GetProcessId().ToString()));
+		}
+		catch (Exception) { }
+	}
+
+	/// Editor: whether the game of this project is running (checked about once a second).
+	public static bool GameRunning
+	{
+		get
+		{
+#if TOOLS
+			if (EditorInterface.Singleton.IsPlayingScene())
+				return true;
+#endif
+			ulong now = Time.GetTicksMsec();
+			if (_runningCheckedAt != 0 && now - _runningCheckedAt < 1000)
+				return _runningCached;
+			_runningCheckedAt = now;
+			_runningCached = false;
+			try
+			{
+				string dir = ProjectSettings.GlobalizePath(RunningDir);
+				if (!System.IO.Directory.Exists(dir))
+					return false;
+				foreach (string f in System.IO.Directory.GetFiles(dir))
+				{
+					if (int.TryParse(System.IO.Path.GetFileName(f), out int pid) && pid != OS.GetProcessId() && ProcessAlive(pid))
+						_runningCached = true;
+					else
+						System.IO.File.Delete(f); // that game ended (or crashed)
+				}
+			}
+			catch (Exception) { }
+			return _runningCached;
+		}
+	}
+
 	/// Editor, on the RCGI in the edited scene: runs, restarts and stops the hidden preview copy.
 	private void ManagePreview()
 	{
@@ -1688,7 +1775,7 @@ public partial class RCGI : Node
 				}
 		}
 		Node root = EditorInterface.Singleton.GetEditedSceneRoot();
-		bool want = EditorPreviewEnabled && root != null && (root == this || root.IsAncestorOf(this));
+		bool want = EditorPreviewEnabled && !GameRunning && root != null && (root == this || root.IsAncestorOf(this));
 		if (!want)
 		{
 			StopPreview();
@@ -2165,7 +2252,7 @@ public partial class RCGI : Node
 			ReflectRoughness = Mathf.Clamp(ReflectionMaxRoughness, 0f, 1f),
 			ReflectDistance = Mathf.Max(ReflectionDistance, 0.1f),
 			Energy = F(RCGISN.rc_energy, 1f),
-			ReflectScale = Math.Clamp(ReflectionResolution, 1, 4),
+			ReflectScale = Math.Clamp(ReflectionResolution, 1, 8),
 			ReflectShadowed = Math.Clamp(ReflectionShadowedLights, 0, 4),
 			ReflectBlur = Mathf.Max(ReflectionBlur, 0f),
 			ReflectTemporal = ReflectionTemporal,
@@ -2195,7 +2282,7 @@ public partial class RCGI : Node
 			_reflectRoughness = maxRough;
 			SetMaterialParam(RCGISN.rcgi_reflect_roughness, maxRough);
 		}
-		int reflectScale = Math.Clamp(ReflectionResolution, 1, 4);
+		int reflectScale = Math.Clamp(ReflectionResolution, 1, 8);
 		if (reflectScale != _reflectScale)
 		{
 			_reflectScale = reflectScale;
