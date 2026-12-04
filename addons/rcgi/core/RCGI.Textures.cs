@@ -1,0 +1,196 @@
+using Godot;
+using System;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+
+/// TracedTextures: the albedo textures traced rays see on meshes (rcgi_geometry hit_albedo). Each texture
+/// used by a traced mesh gets a layer of one texture array (TracedTextureSize, mipmapped), and each mesh
+/// instance records its layer, UV scale / offset and untextured albedo colour (PackTexture).
+public partial class RCGI
+{
+	public enum TracedTextureMode { Average, PerTriangle, Full }
+
+	/// Layers the texture array can hold (Vulkan guarantees 256; desktop GPUs 2048). Textures past it are
+	/// traced with their average colour.
+	private const int MaxTextureLayers = 2048;
+
+	/// A mesh piece's albedo texture as traced (MeshSource.Tex).
+	public struct TracedTexture
+	{
+		public Texture2D Texture; // null: untextured, or texture coordinates it can't use (triplanar)
+		public Color Tint; // linear albedo colour, without the texture
+		public Vector2 Scale, Offset; // UV1 scale / offset
+		public int Layer; // 0 = not assigned yet, -1 = none (no room / unreadable), else layer + 1
+	}
+
+	private static TracedTexture TracedTextureOf(BaseMaterial3D src)
+	{
+		if (src?.AlbedoTexture == null || src.Uv1Triplanar)
+			return new TracedTexture { Layer = -1 };
+		return new TracedTexture
+		{
+			Texture = src.AlbedoTexture,
+			Tint = src.AlbedoColor.SrgbToLinear(),
+			Scale = new Vector2(src.Uv1Scale.X, src.Uv1Scale.Y),
+			Offset = new Vector2(src.Uv1Offset.X, src.Uv1Offset.Y),
+		};
+	}
+
+	private TracedTextureMode _texMode = TracedTextureMode.Average; // as packed into the instances
+	private int _texSize; // layer size the layers were built at
+	private readonly List<byte[]> _texLayers = []; // per layer: RGBA8 sRGB pixels with all mips
+	private readonly Dictionary<Texture2D, int> _texLayerOf = [];
+	private int _texMips = 1;
+	private byte[][] _texAtlas = [];
+	private long _texAtlasVersion;
+	private double _texMs;
+
+	/// The texture array (RCGIManager binding 37): layers (each its mips one after another, RGBA8 sRGB),
+	/// their size and mip count; empty with TracedTextures = Average. Changes with TextureAtlasVersion.
+	public byte[][] TextureAtlasLayers => _texAtlas;
+	public int TextureAtlasSize => Math.Max(_texSize, 1);
+	public int TextureAtlasMips => _texMips;
+	public long TextureAtlasVersion => _texAtlasVersion;
+
+	private static int PowerOfTwoSize(int size) => 1 << (int)Math.Round(Math.Log2(Math.Clamp(size, 32, 2048)));
+
+	/// Main thread, while the GI isn't reading the scene (_Process): follows TracedTextures /
+	/// TracedTextureSize, gives each newly traced texture its layer and republishes the texture array.
+	private void UpdateTracedTextures()
+	{
+		TracedTextureMode mode = TracedTextures;
+		int size = PowerOfTwoSize(TracedTextureSize);
+		bool atlasChanged = false;
+		bool on = mode != TracedTextureMode.Average;
+		if (mode != _texMode || (on && size != _texSize))
+		{
+			bool drop = !on || size != _texSize;
+			_texMode = mode;
+			if (drop)
+			{
+				// Average: free the textures; other size: rebuild every layer.
+				_texLayers.Clear();
+				_texLayerOf.Clear();
+				_texSize = size;
+				atlasChanged = true;
+				for (int i = 0; i < _meshes.Count; i++)
+					if (_meshes[i].Tex.Layer > 0)
+					{
+						MeshSource m = _meshes[i];
+						m.Tex.Layer = 0;
+						_meshes[i] = m;
+					}
+			}
+			_structureChanged = true; // repack every instance with the new mode
+			_snapFrame = ulong.MaxValue;
+		}
+		if (!on)
+		{
+			if (atlasChanged)
+				PublishTextureAtlas();
+			return;
+		}
+		long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+		int added = 0;
+		for (int i = 0; i < _meshes.Count; i++)
+		{
+			MeshSource m = _meshes[i];
+			if (!m.Alive || m.Tex.Layer != 0)
+				continue;
+			m.Tex.Layer = m.Tex.Texture == null ? -1 : TextureLayer(m.Tex.Texture, ref added) + 1;
+			if (m.Tex.Layer == 0)
+				m.Tex.Layer = -1;
+			_meshes[i] = m;
+			_structureChanged = true;
+		}
+		if (added > 0)
+		{
+			atlasChanged = true;
+			_texMs = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+			RCGILog.Info($"GI: traced textures: {_texLayers.Count} at {_texSize} px (+{added} in {_texMs:0} ms), " +
+				$"{_texLayers.Count * (long)_texLayers[0].Length / (1024 * 1024.0):0.0} MB");
+		}
+		if (atlasChanged)
+			PublishTextureAtlas();
+	}
+
+	private void PublishTextureAtlas()
+	{
+		_texAtlas = _texLayers.ToArray();
+		_texAtlasVersion++;
+	}
+
+	/// The texture's layer, building it if new; -1 if there's no room or it can't be read.
+	private int TextureLayer(Texture2D tex, ref int added)
+	{
+		if (_texLayerOf.TryGetValue(tex, out int layer))
+			return layer;
+		layer = -1;
+		if (_texLayers.Count < MaxTextureLayers)
+		{
+			byte[] pixels = BuildTextureLayer(tex, _texSize, out int mips);
+			if (pixels != null)
+			{
+				layer = _texLayers.Count;
+				_texLayers.Add(pixels);
+				_texMips = mips;
+				added++;
+			}
+		}
+		_texLayerOf[tex] = layer;
+		return layer;
+	}
+
+	/// The texture at size x size (RGBA8, sRGB) with all its mipmaps. See-through texels are filled with the
+	/// texture's average colour (alpha-weighted, as TextureAverage), so cut-out cards and their mips don't
+	/// pick up the colour hidden under alpha 0.
+	private byte[] BuildTextureLayer(Texture2D tex, int size, out int mips)
+	{
+		mips = 1;
+		Image img = SmallMip(tex.GetImage(), size);
+		if (img == null || img.IsEmpty() || (img.IsCompressed() && img.Decompress() != Error.Ok))
+		{
+			GD.PushWarning($"GI: couldn't read {tex.ResourcePath} for traced textures; traced with its average colour.");
+			return null;
+		}
+		if (img.HasMipmaps())
+			img.ClearMipmaps();
+		if (img.GetFormat() != Image.Format.Rgba8)
+			img.Convert(Image.Format.Rgba8);
+		if (img.GetWidth() != size || img.GetHeight() != size)
+			img.Resize(size, size, Image.Interpolation.Bilinear);
+		Color avg = TextureAverage(tex);
+		Color fill = new Color(avg.R, avg.G, avg.B).LinearToSrgb();
+		byte[] d = img.GetData();
+		for (int i = 0; i + 3 < d.Length; i += 4)
+		{
+			float a = d[i + 3] / 255f;
+			if (a < 1f)
+			{
+				d[i] = (byte)Mathf.RoundToInt(Mathf.Lerp(fill.R * 255f, d[i], a));
+				d[i + 1] = (byte)Mathf.RoundToInt(Mathf.Lerp(fill.G * 255f, d[i + 1], a));
+				d[i + 2] = (byte)Mathf.RoundToInt(Mathf.Lerp(fill.B * 255f, d[i + 2], a));
+			}
+			d[i + 3] = 255;
+		}
+		img = Image.CreateFromData(size, size, false, Image.Format.Rgba8, d);
+		img.GenerateMipmaps();
+		mips = img.GetMipmapCount() + 1;
+		return img.GetData();
+	}
+
+	/// An instance's texture fields (rcgi_geometry MeshInstance.tex), 16 bytes.
+	private void PackTexture(Span<byte> dst, in TracedTexture t)
+	{
+		uint mode = _texMode == TracedTextureMode.Average || t.Layer <= 0 ? 0u : (uint)_texMode;
+		BinaryPrimitives.WriteHalfLittleEndian(dst, (Half)t.Scale.X);
+		BinaryPrimitives.WriteHalfLittleEndian(dst.Slice(2), (Half)t.Scale.Y);
+		BinaryPrimitives.WriteHalfLittleEndian(dst.Slice(4), (Half)t.Offset.X);
+		BinaryPrimitives.WriteHalfLittleEndian(dst.Slice(6), (Half)t.Offset.Y);
+		BinaryPrimitives.WriteHalfLittleEndian(dst.Slice(8), (Half)t.Tint.R);
+		BinaryPrimitives.WriteHalfLittleEndian(dst.Slice(10), (Half)t.Tint.G);
+		BinaryPrimitives.WriteHalfLittleEndian(dst.Slice(12), (Half)t.Tint.B);
+		uint high = mode == 0u ? 0u : ((uint)(t.Layer - 1) & 0x3FFFu) | (mode << 14);
+		BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(14), (ushort)high);
+	}
+}

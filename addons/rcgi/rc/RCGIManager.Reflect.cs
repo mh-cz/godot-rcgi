@@ -52,7 +52,7 @@ public partial class RCGIManager
 			[
 				U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer),
 				U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer),
-				U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer),
+				U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer), Sampled(37, _texSampler, _texAtlas),
 				Sampled(3, _linearSampler, _irrTex), Sampled(4, _nearestSampler, _visTex), U(Ssbo, 5, _cascadeBuffer),
 				U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 8, _lightBuffer), U(Ssbo, 14, _regionBuffer),
 			], _reflectShader[m], 0);

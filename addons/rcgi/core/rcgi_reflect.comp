@@ -80,10 +80,10 @@ bool rv_traced_now(ivec2 q, int frame, int n) {
 }
 
 // Light leaving reflection hit `hit` (point p, normal n) towards the viewer: emission, the sun (shadowed) and
-// every lamp in range, of which only the `shadowed` strongest get a shadow ray. Otherwise as rc_scene
+// every lamp in range (footprint: the ray's width there, hit_albedo), of which only the `shadowed` strongest get a shadow ray. Otherwise as rc_scene
 // direct_light (same attenuation and cone).
-vec3 reflect_direct(uint hit, vec3 p, vec3 n, int shadowed) {
-	vec3 albedo = hit_albedo(hit);
+vec3 reflect_direct(uint hit, vec3 p, vec3 n, float footprint, int shadowed) {
+	vec3 albedo = hit_albedo(hit, p, footprint);
 	vec3 radiance = hit_emission(hit);
 	vec3 surface = p + n * 0.01;
 	if (params.sun_dir.w > 0.5) {
@@ -183,6 +183,9 @@ void main() {
 	vec3 V = normalize(mat3(rv.view_to_world) * -Pv);
 	vec3 R = reflect(-V, N);
 	float dist = -Pv.z;
+	// World size of one traced texel at this pixel. (|proj[1][1]|: the renderer's projection has y
+	// pointing down the screen.)
+	float texel_world = (rv.proj[3][3] == 0.0 ? dist : 1.0) * 2.0 / (abs(rv.proj[1][1]) * rv.misc2.z) * float(scale);
 	vec3 o = P + N * (0.01 + 0.002 * dist); // off the surface (depth precision drops with distance)
 	float t;
 	bool inside;
@@ -197,12 +200,14 @@ void main() {
 	} else {
 		vec3 h = o + R * t;
 		vec3 hn = hit_normal_facing(id, h, R);
-		L = reflect_direct(id, h, hn, clamp(int(rv.misc4.x + 0.5), 0, RV_MAX_SHADOWED)) + hit_albedo(id) * sample_rc(h, hn, -R) * rv.misc3.y;
+		// The ray's width at the hit: this texel's size, widening with distance like the view rays and
+		// with roughness like the glossy blur (texture mip level, hit_albedo).
+		float footprint = texel_world + t * (texel_world / max(dist, 1e-3) + rough * rough);
+		L = reflect_direct(id, h, hn, footprint, clamp(int(rv.misc4.x + 0.5), 0, RV_MAX_SHADOWED))
+			+ hit_albedo(id, h, footprint) * sample_rc(h, hn, -R) * rv.misc3.y;
 	}
 	imageStore(rv_out, q, vec4(L, dist));
 	// Glossy blur: world-space spread at the reflected point -> texels at this pixel's depth.
 	float spread = rough * rough * (id == GEO_NONE ? rv.misc3.z : t) * rv.misc4.y;
-	// (|proj[1][1]|: the renderer's projection has y pointing down the screen.)
-	float texel_world = (rv.proj[3][3] == 0.0 ? dist : 1.0) * 2.0 / (abs(rv.proj[1][1]) * rv.misc2.z) * float(scale);
 	imageStore(rv_radius, q, vec4(min(spread / max(texel_world, 1e-6), 32.0)));
 }

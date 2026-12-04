@@ -73,14 +73,24 @@ layout(set = 0, binding = 16, std430) restrict readonly buffer BvhPrims {
 	uint bvh_prims[]; // primitive indices in top-level leaf order
 };
 
-// 80 bytes. rows = world_to_local (mesh space), colours packed as for boxes,
+// 96 bytes. rows = world_to_local (mesh space), colours packed as for boxes,
 // blas.x = first node of its surface's BVH in blas_nodes, blas.y = first triangle in tris,
 // blas.z = flags (MESH_TWO_SIDED, MESH_DYNAMIC, MESH_REFLECT_ONLY).
+// tex (RCGI.TracedTextures): halves x = uv scale, y = uv offset, z = tint.rg, w low = tint.b (linear albedo
+// colour without the texture); w bits 16-29 = layer in traced_textures, 30-31 = TEX_* mode.
 struct MeshInstance {
 	vec4 rows[3];
 	uvec4 colors;
 	ivec4 blas;
+	uvec4 tex;
 };
+
+#define TEX_AVERAGE 0u // colours.albedo: albedo colour x the texture's average
+#define TEX_TRIANGLE 1u // the texture averaged over each triangle (a mip level as big as the triangle)
+#define TEX_FULL 2u // the texture at the hit point (a mip level as big as the ray's footprint)
+
+// Albedo textures of traced meshes (RCGI.TracedTextures): one layer each, sRGB, mipmapped, repeating.
+layout(set = 0, binding = 37) uniform sampler2DArray traced_textures;
 
 layout(set = 0, binding = 19, std430) restrict readonly buffer MeshInstances {
 	MeshInstance instances[];
@@ -90,12 +100,14 @@ layout(set = 0, binding = 20, std430) restrict readonly buffer BlasNodes {
 	BvhNode blas_nodes[]; // per surface, node indices (skip) relative to its first node
 };
 
-// 48 bytes, mesh space, in each surface's leaf order: v0, e1 = v1 - v0, e2 = v2 - v0;
-// cross(e1, e2) points out of the mesh.
+// 64 bytes, mesh space, in each surface's leaf order: v0, e1 = v1 - v0, e2 = v2 - v0;
+// cross(e1, e2) points out of the mesh. Texture coordinates: uv = (uv0, uv1 - uv0), (v0.w, e1.w) = uv2 - uv0;
+// uv.x is NaN for meshes without them.
 struct Triangle {
 	vec4 v0;
 	vec4 e1;
 	vec4 e2;
+	vec4 uv;
 };
 
 layout(set = 0, binding = 21, std430) restrict readonly buffer Triangles {
@@ -265,11 +277,54 @@ vec3 hit_normal_facing(uint id, vec3 p, vec3 d) {
 	return dot(n, d) > 0.0 ? -n : n;
 }
 
-vec3 hit_albedo(uint id) {
+// Albedo at hit `id`, point p. footprint = the ray's width there (m): picks the texture's mip level
+// with TEX_FULL. Boxes and terrains (no texture coordinates) use their average colour.
+vec3 hit_albedo(uint id, vec3 p, float footprint) {
 	if (is_terrain_id(id)) {
 		return colors_albedo(terrains[id - GEO_TERRAIN_BASE].colors);
 	}
-	return (id & GEO_MESH_BIT) == 0u ? colors_albedo(boxes[id].colors) : colors_albedo(instances[hit_instance(id)].colors);
+	if ((id & GEO_MESH_BIT) == 0u) {
+		return colors_albedo(boxes[id].colors);
+	}
+	int inst = hit_instance(id);
+	vec3 average = colors_albedo(instances[inst].colors);
+	uvec4 tx = instances[inst].tex;
+	uint mode = tx.w >> 30u;
+	if (mode == TEX_AVERAGE || average == vec3(0.0)) { // black: hidden (RCGI.TracedColors)
+		return average;
+	}
+	int t = instances[inst].blas.y + hit_local_tri(id, inst);
+	vec4 uv = tris[t].uv;
+	if (isnan(uv.x)) {
+		return average;
+	}
+	vec2 scale = unpackHalf2x16(tx.x);
+	vec2 d1 = uv.zw * scale;
+	vec2 d2 = vec2(tris[t].v0.w, tris[t].e1.w) * scale;
+	vec2 at = uv.xy * scale + unpackHalf2x16(tx.y);
+	float size = float(textureSize(traced_textures, 0).x);
+	float uv_area = 0.5 * abs(d1.x * d2.y - d1.y * d2.x);
+	float lod;
+	if (mode == TEX_TRIANGLE) {
+		at += (d1 + d2) / 3.0; // centroid
+		lod = log2(max(sqrt(2.0 * uv_area) * size, 1e-6)); // a texel about the triangle's size
+	} else {
+		MeshInstance m = instances[inst];
+		vec3 e1 = tris[t].e1.xyz, e2 = tris[t].e2.xyz;
+		vec3 d = rows_point(m.rows[0], m.rows[1], m.rows[2], p) - tris[t].v0.xyz;
+		float d00 = dot(e1, e1), d01 = dot(e1, e2), d11 = dot(e2, e2), d20 = dot(d, e1), d21 = dot(d, e2);
+		float den = d00 * d11 - d01 * d01;
+		vec2 b = abs(den) > 0.0 ? vec2(d11 * d20 - d01 * d21, d00 * d21 - d01 * d20) / den : vec2(1.0 / 3.0);
+		at += d1 * b.x + d2 * b.y;
+		// Footprint in mesh space (world_to_local's mean scale) -> texels.
+		float to_local = pow(abs(determinant(mat3(m.rows[0].xyz, m.rows[1].xyz, m.rows[2].xyz))), 1.0 / 3.0);
+		float area = 0.5 * length(cross(e1, e2));
+		float texels_per_m = size * sqrt(uv_area / max(area, 1e-12));
+		lod = log2(max(footprint * to_local * texels_per_m, 1e-6));
+	}
+	vec3 tint = vec3(unpackHalf2x16(tx.z), unpackHalf2x16(tx.w & 0xFFFFu).x);
+	float layer = float((tx.w >> 16u) & 0x3FFFu);
+	return min(tint * textureLod(traced_textures, vec3(at, layer), lod).rgb, vec3(1.0));
 }
 
 vec3 hit_emission(uint id) {

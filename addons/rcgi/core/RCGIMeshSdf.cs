@@ -23,7 +23,7 @@ public sealed class RCGIMeshSdf
 
 	private readonly Instance[] _inst;
 	private readonly float[] _nodes; // RCGIBoxBvh layout, 8 floats per node (skip / leaf as uint bits)
-	private readonly float[] _tris; // RCGIMeshBlas layout, 12 floats per triangle: v0, e1, e2 (w unused)
+	private readonly float[] _tris; // RCGIMeshBlas layout, 16 floats per triangle: v0, e1, e2, uv
 	private const float Cell = 4f;
 	private readonly Vector3 _gridMin;
 	private readonly Vector3I _dims;
@@ -219,7 +219,7 @@ public sealed class RCGIMeshSdf
 
 	private bool RayTriangle(int t, Vector3 o, Vector3 d, float maxT, out float th, out bool back)
 	{
-		int b = t * 12;
+		int b = t * 16;
 		var v0 = new Vector3(_tris[b], _tris[b + 1], _tris[b + 2]);
 		var e1 = new Vector3(_tris[b + 4], _tris[b + 5], _tris[b + 6]);
 		var e2 = new Vector3(_tris[b + 8], _tris[b + 9], _tris[b + 10]);
@@ -248,7 +248,7 @@ public sealed class RCGIMeshSdf
 	/// Squared distance from q to triangle t (Ericson, Real-Time Collision Detection 5.1.5).
 	private float TriangleDistanceSq(int t, Vector3 p)
 	{
-		int b = t * 12;
+		int b = t * 16;
 		var a = new Vector3(_tris[b], _tris[b + 1], _tris[b + 2]);
 		var ab = new Vector3(_tris[b + 4], _tris[b + 5], _tris[b + 6]);
 		var ac = new Vector3(_tris[b + 8], _tris[b + 9], _tris[b + 10]);

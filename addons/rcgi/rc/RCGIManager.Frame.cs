@@ -295,6 +295,12 @@ public partial class RCGIManager
 			blasData = _scene.BlasNodeData;
 			triData = _scene.TriangleData;
 		}
+		TextureAtlasUpload atlas = null;
+		if (_scene.TextureAtlasVersion != _uploadedAtlasVersion)
+		{
+			_uploadedAtlasVersion = _scene.TextureAtlasVersion;
+			atlas = new TextureAtlasUpload(_scene.TextureAtlasLayers, _scene.TextureAtlasSize, _scene.TextureAtlasMips);
+		}
 		byte[] paramsData = PackParams(lightCount);
 		double toMs = 1000.0 / Stopwatch.Frequency;
 		long tEnd = Stopwatch.GetTimestamp();
@@ -305,7 +311,7 @@ public partial class RCGIManager
 		ulong frame = _frame;
 		bool blurOn = _scene.Blur > 0f;
 		_readyDispatch = () => RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(frame, paramsData, boxData, instanceData, bvhData,
-			bvhPrimData, blasData, triData, hitPageData, terrainData, terrainHeightData, emitterData, tbvhData, tbvhPrimData, lightData, visBatch,
+			bvhPrimData, blasData, triData, atlas, hitPageData, terrainData, terrainHeightData, emitterData, tbvhData, tbvhPrimData, lightData, visBatch,
 			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts, blurOffsets, blurCounts, blurOn)));
 	}
 }

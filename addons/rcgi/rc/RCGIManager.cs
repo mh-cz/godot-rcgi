@@ -441,6 +441,13 @@ public partial class RCGIManager : Node
 	private Rid _linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer;
 	private Rid _irrTex, _visTex, _emitTex;
 	private Rid _linearSampler; // trace pass: hardware bilinear lookups into the irradiance atlas
+	/// Traced meshes' albedo textures (RCGI.TracedTextures, rcgi_geometry binding 37): a texture array, one
+	/// white texel while there are none; filtered, mipmapped, repeating.
+	private Rid _texAtlas, _texSampler;
+	private long _uploadedAtlasVersion = -1;
+
+	/// New contents for the texture array (RCGI.TextureAtlasLayers), handed to the render thread.
+	private sealed record TextureAtlasUpload(byte[][] Layers, int Size, int Mips);
 	private Rid _nearestSampler; // trace pass: textureGather on the visibility atlas
 	private Rid _traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader, _blurShader;
 	private Rid _blurPipeline, _blurSetX, _blurSetY, _blurSetZ, _irrBlurTex, _blurTmpA, _blurTmpB;
@@ -3064,22 +3071,22 @@ public partial class RCGIManager : Node
 
 		_linksSet = _rd.UniformSetCreate(
         [
-            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer),
+            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer), Sampled(37, _texSampler, _texAtlas), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer),
 			U(Ssbo, 7, _linkBuffer), U(Ssbo, 12, _maskListBuffer),
 		], _linksShader, 0);
 		_parallaxSet = _rd.UniformSetCreate(
         [
-            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer),
+            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer), Sampled(37, _texSampler, _texAtlas), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer),
 			U(Ssbo, 11, _parallaxBuffer), U(Ssbo, 12, _maskListBuffer), U(Ssbo, 22, _brickRayBuffer),
 		], _parallaxShader, 0);
 		_visSet = _rd.UniformSetCreate(
         [
-            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer), U(Img, 4, _visTex), U(Ssbo, 5, _cascadeBuffer),
+            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer), Sampled(37, _texSampler, _texAtlas), U(Img, 4, _visTex), U(Ssbo, 5, _cascadeBuffer),
 			U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 9, _visListBuffer), U(Ssbo, 14, _regionBuffer),
 		], _visShader, 0);
 		_traceSet = _rd.UniformSetCreate(
         [
-            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer), U(Ssbo, 2, _rawBuffer), Sampled(3, _linearSampler, _irrTex),
+            U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer), Sampled(37, _texSampler, _texAtlas), U(Ssbo, 2, _rawBuffer), Sampled(3, _linearSampler, _irrTex),
 			Sampled(4, _nearestSampler, _visTex), U(Ssbo, 5, _cascadeBuffer), U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 8, _lightBuffer),
 			U(Ssbo, 13, _workListBuffer), U(Ssbo, 14, _regionBuffer), U(Ssbo, 17, _hitBuffer), U(Ssbo, 18, _directBuffer), U(Ssbo, 22, _brickRayBuffer), U(Ssbo, 31, _rayTransBuffer),
 		], _traceShader, 0);
@@ -3094,7 +3101,7 @@ public partial class RCGIManager : Node
             U(Ubo, 0, _paramsBuffer), U(Ssbo, 2, _rawBuffer), U(Img, 3, _irrTex), U(Ssbo, 5, _cascadeBuffer),
 			U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 10, _mergedBuffer), U(Ssbo, 13, _workListBuffer), U(Ssbo, 22, _brickRayBuffer),
 			U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer), U(Ssbo, 20, _blasBuffer),
-			U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer),
+			U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer), U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer), Sampled(37, _texSampler, _texAtlas),
 			U(Ssbo, 27, _emitterBuffer), U(Img, 28, _emitTex), U(Ssbo, 32, _blurCacheBuffer),
 			U(Ssbo, 33, _brickOfProbeBuffer), U(Ssbo, 34, _brickChangeBuffer),
 		], _irrShader, 0);
@@ -3269,6 +3276,16 @@ public partial class RCGIManager : Node
 			RepeatV = RenderingDevice.SamplerRepeatMode.ClampToEdge,
 		});
 
+		_texSampler = _rd.SamplerCreate(new RDSamplerState
+		{
+			MagFilter = RenderingDevice.SamplerFilter.Linear,
+			MinFilter = RenderingDevice.SamplerFilter.Linear,
+			MipFilter = RenderingDevice.SamplerFilter.Linear,
+			RepeatU = RenderingDevice.SamplerRepeatMode.Repeat,
+			RepeatV = RenderingDevice.SamplerRepeatMode.Repeat,
+		});
+		_texAtlas = CreateTextureAtlas(null);
+
 		CreateUniformSets();
 
 		_irradianceTexture.TextureRdRid = _irrTex;
@@ -3367,6 +3384,30 @@ public partial class RCGIManager : Node
 		return tex;
 	}
 
+	/// The texture array for binding 37: the given layers, or one white texel.
+	private Rid CreateTextureAtlas(TextureAtlasUpload atlas)
+	{
+		bool empty = atlas == null || atlas.Layers.Length == 0;
+		var format = new RDTextureFormat
+		{
+			Format = RenderingDevice.DataFormat.R8G8B8A8Srgb,
+			Width = empty ? 1u : (uint)atlas.Size,
+			Height = empty ? 1u : (uint)atlas.Size,
+			Depth = 1,
+			ArrayLayers = empty ? 1u : (uint)atlas.Layers.Length,
+			Mipmaps = empty ? 1u : (uint)atlas.Mips,
+			TextureType = RenderingDevice.TextureType.Type2DArray,
+			UsageBits = RenderingDevice.TextureUsageBits.SamplingBit | RenderingDevice.TextureUsageBits.CanUpdateBit,
+		};
+		var data = new Godot.Collections.Array<byte[]>();
+		if (empty)
+			data.Add([255, 255, 255, 255]);
+		else
+			foreach (byte[] layer in atlas.Layers)
+				data.Add(layer);
+		return _rd.TextureCreate(format, new RDTextureView(), data);
+	}
+
 	private static byte[] UintBytes(uint[] values)
 	{
 		var bytes = new byte[Math.Max(values.Length, 1) * 4];
@@ -3382,7 +3423,7 @@ public partial class RCGIManager : Node
 	}
 
 	private void Dispatch(ulong frame, byte[] paramsData, byte[] boxData, byte[] instanceData, byte[] bvhData, byte[] bvhPrimData,
-		byte[] blasData, byte[] triData, byte[] hitPageData, byte[] terrainData, byte[] terrainHeightData, byte[] emitterData, byte[] tbvhData, byte[] tbvhPrimData, byte[] lightData, int[] visBatch,
+		byte[] blasData, byte[] triData, TextureAtlasUpload atlas, byte[] hitPageData, byte[] terrainData, byte[] terrainHeightData, byte[] emitterData, byte[] tbvhData, byte[] tbvhPrimData, byte[] lightData, int[] visBatch,
 		int[] maskList, int[] maskOffsets, int[] maskCounts, byte[] workList, int workLength, int[] traceOffsets, int[] traceCounts,
 		int[] mergeOffsets, int[] mergeCounts, int[][] blurOffsets, int[][] blurCounts, bool blurOn)
 	{
@@ -3416,6 +3457,15 @@ public partial class RCGIManager : Node
 		Upload(ref _emitterBuffer, 10, emitterData);
 		Upload(ref _tbvhBuffer, 11, tbvhData);
 		Upload(ref _tbvhPrimBuffer, 12, tbvhPrimData);
+		if (atlas != null)
+		{
+			// Freeing the old array frees the uniform sets using it (the reflection sets are remade on use).
+			Rid old = _texAtlas;
+			_texAtlas = CreateTextureAtlas(atlas);
+			if (old.IsValid)
+				_rd.FreeRid(old);
+			grown = true;
+		}
 		if (grown)
 			CreateUniformSets();
 
@@ -3875,7 +3925,7 @@ public partial class RCGIManager : Node
 		_brickOfProbeBuffer, _brickChangeBuffer,
 		_hitBuffer, _directBuffer,
 		_linkBuffer, _parallaxBuffer, _visListBuffer, _maskListBuffer, _workListBuffer, _brickRayBuffer,
-		_irrTex, _irrBlurTex, _blurTmpA, _blurTmpB, _visTex, _emitTex, _probeTex, _linearSampler, _nearestSampler,
+		_irrTex, _irrBlurTex, _blurTmpA, _blurTmpB, _visTex, _emitTex, _probeTex, _linearSampler, _nearestSampler, _texAtlas, _texSampler,
 	];
 
 	public override void _ExitTree()

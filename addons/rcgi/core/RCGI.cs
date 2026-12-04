@@ -27,7 +27,7 @@ public partial class RCGI : Node
 
 	// Boxes, mesh pieces and lights have no fixed limit: the GI's GPU buffers grow as they're added.
 	public const int BoxStride = 64; // bytes: 3 vec4 rows of world_to_local + albedo/emission as halves
-	public const int InstanceStride = 80; // bytes: 3 vec4 rows + albedo/emission halves + ivec4 BVH offsets / hit base
+	public const int InstanceStride = 96; // bytes: 3 vec4 rows + albedo/emission halves + ivec4 BVH offsets / hit base + texture (PackTexture)
 	public const int LightFloats = 16; // 4 vec4 per light
 	/// Mesh hit ids (rcgi_geometry.comp) come in pages of this many; each mesh piece owns whole pages.
 	public const int HitPageSize = 4096;
@@ -242,6 +242,17 @@ public partial class RCGI : Node
 	/// 4 = a sixteenth (16 frames). Higher: cheaper, but moving reflections lag and smear longer, and
 	/// reflections just come into view start blockier.
 	[Export(PropertyHint.Range, "2,4,1")] public int ReflectionTemporalSpread = 2;
+	[ExportSubgroup("Textures")]
+	/// The colour traced rays (bounce light and reflections) see on a textured mesh. Average: one colour per
+	/// mesh surface, its albedo colour x the texture's average. Per Triangle: the texture averaged over each
+	/// triangle - clothing, skin and hair get their own colours on detailed meshes, big flat surfaces don't
+	/// change. Full: the texture itself at the hit point, at a mip level matching the ray's width (sharp
+	/// in mirror-like reflections, soft in the GI). Per Triangle and Full keep the albedo textures in video
+	/// memory (TracedTextureSize). Boxes and terrains always use their average colour.
+	[Export] public TracedTextureMode TracedTextures = TracedTextureMode.Average;
+	/// Per Triangle / Full: each albedo texture is kept at this size (pixels per side, power of two) with its
+	/// mipmaps: 256 = 0.35 MB per texture. Bigger: sharper textures in close reflections.
+	[Export(PropertyHint.Range, "32,2048,1")] public int TracedTextureSize = 256;
 	[ExportSubgroup("Shading")]
 	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
 	/// Keep them below half the thinnest wall's thickness.
@@ -612,6 +623,7 @@ public partial class RCGI : Node
 		public int HitBase;
 		public bool Transparent; // see BoxSource
 		public Color Transmit;
+		public TracedTexture Tex; // TracedTextures
 	}
 
 	// Mesh hit id pages (HitPageSize ids each) -> mesh slot. Allocated from the end and never moved (a
@@ -2005,6 +2017,7 @@ public partial class RCGI : Node
 			if (_blasJobs.Count > 0)
 				FinishBlasJobs(wait: false); // meshes added at runtime: their BVHs were built in the background
 			PollMaterialEdits();
+			UpdateTracedTextures();
 		}
 		UpdateCapsules();
 		UpdateContactShadows();
@@ -2554,7 +2567,9 @@ public partial class RCGI : Node
 					m.EmissionEnergy = energy;
 					m.Transparent = transparent;
 					m.Transmit = transmit;
+					m.Tex = TracedTextureOf(src); // its layer is looked up again (UpdateTracedTextures)
 					_meshes[i] = m;
+					_structureChanged = true;
 				}
 		}
 		_snapFrame = ulong.MaxValue; // re-read colours this frame
@@ -2681,6 +2696,7 @@ public partial class RCGI : Node
 					Material = sm,
 					Transparent = transparent,
 					Transmit = transparent ? Transmittance(src) : default,
+					Tex = TracedTextureOf(src),
 				});
 				_structureChanged = true;
 			}
@@ -3027,6 +3043,7 @@ public partial class RCGI : Node
 					Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
 					EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
 					Material = sm,
+					Tex = TracedTextureOf(src),
 				}))
 					break;
 			}
@@ -3970,6 +3987,7 @@ public partial class RCGI : Node
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(72), // MESH_TWO_SIDED | MESH_DYNAMIC | MESH_REFLECT_ONLY
 					(_meshes[m].TwoSided ? 1 : 0) | (_meshes[m].Skeleton != null ? 2 : 0) | (_meshes[m].ReflectOnly ? 8 : 0));
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(76), _meshes[m].HitBase);
+				PackTexture(inst.Slice(80), _meshes[m].Tex);
 			}
 			_boxData = boxBytes;
 			_instanceData = instBytes;

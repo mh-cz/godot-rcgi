@@ -106,15 +106,17 @@ void main() {
 	}
 	vec3 p = o + dir * best;
 	vec3 n = hit_normal_facing(hit, p, dir);
+	// The ray's width at the hit: its share of the sphere of directions (texture mip level, hit_albedo).
+	float footprint = best * sqrt(4.0 * PI / float(dirs));
 	vec3 direct;
 	if (mode == MODE_BOUNCE) {
 		direct = ray_rgb(direct_cache[out_index]);
 	} else {
-		direct = direct_light(hit, p, n);
+		direct = direct_light(hit, p, n, footprint);
 		if (emitter_splatted(hit)) {
 			direct -= hit_emission(hit); // its light reaches the probes in the irradiance pass
 		}
 		direct_cache[out_index] = pack_ray(direct, RAY_HIT);
 	}
-	rays_raw[out_index] = pack_ray((direct + bounce_light(hit, p, n, dir)) * trans, state);
+	rays_raw[out_index] = pack_ray((direct + bounce_light(hit, p, n, dir, footprint)) * trans, state);
 }

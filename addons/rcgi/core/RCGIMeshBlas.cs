@@ -8,7 +8,9 @@ using System.Threading.Tasks;
 /// space and shared by every MeshInstance3D that uses that surface.
 public sealed class RCGIMeshBlas
 {
-	public const int TriangleStride = 48; // bytes: vec4 v0, vec4 e1, vec4 e2
+	/// bytes: vec4 v0, vec4 e1, vec4 e2, vec4 uv. Texture coordinates (RCGI.TracedTextures): uv = (uv0, uv1 - uv0),
+	/// v0.w / e1.w = uv2 - uv0; uv.x = NaN without texture coordinates.
+	public const int TriangleStride = 64;
 	public const int MaxTriangles = 1 << 24; // BVH leaves address 2^24 triangles of a surface
 	/// AABB padding (m) so float error in the slab test never culls a grazing hit on a flat triangle.
 	private const float Pad = 1e-4f;
@@ -31,6 +33,13 @@ public sealed class RCGIMeshBlas
 	{
 		public Vector3 A, B, C;
 		public int I0, I1, I2;
+		public Vector2 UA, UB, UC; // texture coordinates (UV1); NaN without
+
+		/// The same triangle with the opposite winding (B and C swapped, with their indices and UVs).
+		public readonly Tri Flipped() => new() { A = A, B = C, C = B, I0 = I0, I1 = I2, I2 = I1, UA = UA, UB = UC, UC = UB };
+
+		/// Moved to other positions, keeping indices and UVs.
+		public readonly Tri At(Vector3 a, Vector3 b, Vector3 c) => this with { A = a, B = b, C = c };
 	}
 
 	/// Appends the surface's BVH nodes and triangles (leaf order) to the shared buffers. Returns null
@@ -205,8 +214,8 @@ public sealed class RCGIMeshBlas
 				byPiece[target.Piece] = pieceTris = [];
 			foreach (Tri t in list)
 			{
-				Vector3 a = bp * t.A, b = bp * t.B, c = bp * t.C;
-				pieceTris.Add(mirrored ? new Tri { A = a, B = c, C = b } : new Tri { A = a, B = b, C = c });
+				Tri moved = t.At(bp * t.A, bp * t.B, bp * t.C);
+				pieceTris.Add(mirrored ? moved.Flipped() : moved);
 			}
 		}
 		// Joint triangles into their second bind's piece too (in that piece's space), unless it is the same piece.
@@ -215,10 +224,10 @@ public sealed class RCGIMeshBlas
 			if (!plan.TryGetValue(bind, out var target) || !plan.TryGetValue(main, out var own) || own.Piece == target.Piece)
 				continue;
 			Transform3D bp = target.Space;
-			Vector3 a = bp * t0.A, b = bp * t0.B, c = bp * t0.C;
+			Tri moved = t0.At(bp * t0.A, bp * t0.B, bp * t0.C);
 			if (!byPiece.TryGetValue(target.Piece, out List<Tri> pieceTris))
 				byPiece[target.Piece] = pieceTris = [];
-			pieceTris.Add(bp.Basis.Determinant() < 0f ? new Tri { A = a, B = c, C = b } : new Tri { A = a, B = b, C = c });
+			pieceTris.Add(bp.Basis.Determinant() < 0f ? moved.Flipped() : moved);
 		}
 		if (pieceScale != Vector3.One)
 			foreach (List<Tri> pieceTris in byPiece.Values)
@@ -256,6 +265,7 @@ public sealed class RCGIMeshBlas
 	private sealed class SurfaceData
 	{
 		public Vector3[] Verts, Normals;
+		public Vector2[] Uvs; // null without texture coordinates
 		public int[] Indices, Bones;
 		public float[] Weights;
 	}
@@ -274,6 +284,10 @@ public sealed class RCGIMeshBlas
 		data = new SurfaceData { Verts = arrays[(int)Mesh.ArrayType.Vertex].AsVector3Array() };
 		Variant normalsVar = arrays[(int)Mesh.ArrayType.Normal];
 		data.Normals = normalsVar.VariantType == Variant.Type.Nil ? null : normalsVar.AsVector3Array();
+		Variant uvVar = arrays[(int)Mesh.ArrayType.TexUV];
+		data.Uvs = uvVar.VariantType == Variant.Type.Nil ? null : uvVar.AsVector2Array();
+		if (data.Uvs != null && data.Uvs.Length != data.Verts.Length)
+			data.Uvs = null;
 		Variant indexVar = arrays[(int)Mesh.ArrayType.Index];
 		data.Indices = indexVar.VariantType == Variant.Type.Nil ? [] : indexVar.AsInt32Array();
 		if (skinned)
@@ -302,6 +316,7 @@ public sealed class RCGIMeshBlas
 		// Triangles oriented outward: cross(e1, e2) agrees with the vertex normals. Without normals use
 		// Godot's winding (clockwise front faces, so the right-hand cross product points inward).
 		tris = new List<Tri>(triCount);
+		var noUv = new Vector2(float.NaN, float.NaN);
 		for (int t = 0; t < triCount; t++)
 		{
 			int i0 = indices.Length > 0 ? indices[3 * t] : 3 * t;
@@ -312,7 +327,14 @@ public sealed class RCGIMeshBlas
 			if (n.LengthSquared() < 1e-20f)
 				continue; // degenerate
 			bool flip = normals != null ? n.Dot(normals[i0] + normals[i1] + normals[i2]) < 0f : true;
-			tris.Add(flip ? new Tri { A = a, B = c, C = b, I0 = i0, I1 = i2, I2 = i1 } : new Tri { A = a, B = b, C = c, I0 = i0, I1 = i1, I2 = i2 });
+			var tri = new Tri { A = a, B = b, C = c, I0 = i0, I1 = i1, I2 = i2, UA = noUv, UB = noUv, UC = noUv };
+			if (data.Uvs != null)
+			{
+				tri.UA = data.Uvs[i0];
+				tri.UB = data.Uvs[i1];
+				tri.UC = data.Uvs[i2];
+			}
+			tris.Add(flip ? tri.Flipped() : tri);
 		}
 		if (tris.Count == 0)
 		{
@@ -338,10 +360,10 @@ public sealed class RCGIMeshBlas
 		if (tris.Count > MaxTriangles || tris.Count == 0 || !RCGIDiskCache.Enabled)
 			return PrepareNow(tris);
 		string key;
-		using (var kb = new RCGIDiskCache.KeyBuilder("blas"))
+		using (var kb = new RCGIDiskCache.KeyBuilder("blas2"))
 			key = kb.Add(System.Runtime.InteropServices.MemoryMarshal.AsBytes(
 				System.Runtime.InteropServices.CollectionsMarshal.AsSpan(tris))).Finish();
-		byte[] cached = RCGIDiskCache.Load("blas", key);
+		byte[] cached = RCGIDiskCache.Load("blas2", key);
 		if (cached != null && cached.Length >= 36)
 		{
 			Prepared fromCache = null;
@@ -379,7 +401,7 @@ public sealed class RCGIMeshBlas
 			}
 			p.Nodes.CopyTo(d.Slice(32));
 			p.Tris.CopyTo(d.Slice(32 + p.Nodes.Length));
-			RCGIDiskCache.Save("blas", key, data);
+			RCGIDiskCache.Save("blas2", key, data);
 		}
 		return p;
 	}
@@ -409,9 +431,14 @@ public sealed class RCGIMeshBlas
 		{
 			Tri t = tris[order[k]];
 			Span<byte> s = all.Slice(k * TriangleStride, TriangleStride);
-			PutVec3(s, t.A);
-			PutVec3(s.Slice(16), t.B - t.A);
-			PutVec3(s.Slice(32), t.C - t.A);
+			Vector2 d1 = t.UB - t.UA, d2 = t.UC - t.UA;
+			PutVec3(s, t.A, d2.X);
+			PutVec3(s.Slice(16), t.B - t.A, d2.Y);
+			PutVec3(s.Slice(32), t.C - t.A, 0f);
+			BinaryPrimitives.WriteSingleLittleEndian(s.Slice(48), t.UA.X); // NaN: no texture coordinates
+			BinaryPrimitives.WriteSingleLittleEndian(s.Slice(52), t.UA.Y);
+			BinaryPrimitives.WriteSingleLittleEndian(s.Slice(56), d1.X);
+			BinaryPrimitives.WriteSingleLittleEndian(s.Slice(60), d1.Y);
 		}
 		return new Prepared { Nodes = nodes, Tris = tri, Count = count, Lo = mlo, Hi = mhi };
 	}
@@ -445,12 +472,12 @@ public sealed class RCGIMeshBlas
 		return blas;
 	}
 
-	private static void PutVec3(Span<byte> s, Vector3 v)
+	private static void PutVec3(Span<byte> s, Vector3 v, float w)
 	{
 		BinaryPrimitives.WriteSingleLittleEndian(s, v.X);
 		BinaryPrimitives.WriteSingleLittleEndian(s.Slice(4), v.Y);
 		BinaryPrimitives.WriteSingleLittleEndian(s.Slice(8), v.Z);
-		BinaryPrimitives.WriteSingleLittleEndian(s.Slice(12), 0f);
+		BinaryPrimitives.WriteSingleLittleEndian(s.Slice(12), w);
 	}
 
 	/// Glowing meshes as area lights (RCGI.PackEmitters): boxes that hug the triangles. A box is split
