@@ -225,7 +225,7 @@ public partial class RCGI : Node
 	/// Hair cards and other see-through skinned surfaces show in reflections as solid surfaces of their
 	/// average colour; only one card of every N is traced (1 = all). Thousands of layered cards are most of
 	/// the cost of a character in a mirror, and at reflection resolution a quarter of them looks the same.
-	/// Read when the meshes are loaded.
+	/// Changing it rebuilds the skeleton meshes' BVHs.
 	[Export(PropertyHint.Range, "1,8,1")] public int ReflectionHairReduction = 4;
 	/// How much a surface's roughness blurs its reflection (0 = always sharp). The blur grows with the
 	/// reflected thing's distance from the surface, like a glossy reflection's.
@@ -294,6 +294,21 @@ public partial class RCGI : Node
 	/// ROT_Forearm) into its parent, whatever its size. Off = leaves only merge when below MinBonePieceSize.
 	/// Careful with rigs whose head or a held prop hangs off a leaf bone: it would then follow the parent.
 	[Export] public bool MergeLeafBones = false;
+	/// Scale of every skinned piece's traced shape, about the piece's own centre, applied to its triangles
+	/// before its BVH is built: below 1 the traced character is slimmer than the drawn one (less
+	/// self-shadowing and darkening of nearby walls, gaps at the joints), above 1 bulkier. 1 = as drawn.
+	/// Changing it rebuilds the skeleton meshes' BVHs (a moment of work per mesh).
+	[Export(PropertyHint.Range, "0.5,1.5,0.01")] public float SkinnedTraceScale = 1f;
+	/// Joints (knees, elbows, hips): a triangle goes to the bone with the most weight on it, and also to any
+	/// other bone carrying at least this share of its weight, so both pieces around a joint have the joint's
+	/// surface and bending it doesn't open a hole between them. Lower = wider overlap, more triangles.
+	/// 0 = off (one bone per triangle). Changing it rebuilds the BVHs, as SkinnedTraceScale.
+	[Export(PropertyHint.Range, "0,0.5,0.01")] public float SkinnedJointOverlap = 0.2f;
+	/// Extra scale of the skinned pieces' traced shape along the bone (the bone's own Y axis, which points
+	/// to its child in glTF / Blender rigs), on top of SkinnedTraceScale, about the piece's centre. Below 1
+	/// shortens limbs (gaps at the joints) without thinning them; above 1 lengthens them so pieces
+	/// overlap at the joints. 1 = as drawn. Changing it rebuilds the BVHs, as SkinnedTraceScale.
+	[Export(PropertyHint.Range, "0.5,1.5,0.01")] public float SkinnedTraceLength = 1f;
 	/// Skinned pieces take their bone poses every this many frames (1 = every frame). Everything traced -
 	/// GPU geometry, RC change detection, the debug view - uses the same paced transforms, so an
 	/// animated skeleton mesh wakes the GI a third as often at 3; the indirect shadow lags slightly in fast
@@ -656,6 +671,10 @@ public partial class RCGI : Node
 	private readonly List<byte> _blasNodeList = [], _triangleList = [];
 	private readonly Dictionary<(Mesh, int), RCGIMeshBlas> _blasCache = [];
 	private readonly Dictionary<(Mesh, int, Skin), Dictionary<int, RCGIMeshBlas>> _skinnedCache = [];
+	// Skinned BVHs built with an older SkinnedTraceScale / Length / ReflectionHairReduction: freed by
+	// ReclaimUnused once no piece uses them.
+	private readonly List<Dictionary<int, RCGIMeshBlas>> _staleSkinned = [];
+	private Vector4 _skinnedBuildSig = new(float.NaN, 0, 0, 0);
 	/// Cache keys whose BVH didn't fit TriangleCapacity: not retried until some BVH loses its last user.
 	private readonly HashSet<object> _noRoom = [];
 	private readonly Dictionary<BaseMaterial3D, ShaderMaterial> _converted = [];
@@ -1978,6 +1997,7 @@ public partial class RCGI : Node
 					Unregister(mi);
 			RegisterPendingLights();
 			_localLights.RemoveAll(l => !IsInstanceValid(l));
+			RebuildSkinnedIfChanged();
 			if (_blasJobs.Count > 0)
 				FinishBlasJobs(wait: false); // meshes added at runtime: their BVHs were built in the background
 			PollMaterialEdits();
@@ -2780,6 +2800,10 @@ public partial class RCGI : Node
 				freedTris += p.TriCount;
 			_skinnedCache.Remove(key);
 		}
+		foreach (Dictionary<int, RCGIMeshBlas> pieces in _staleSkinned)
+			foreach (RCGIMeshBlas p in pieces.Values)
+				freedTris += p.Users == 0 ? p.TriCount : 0;
+		_staleSkinned.RemoveAll(pieces => { foreach (RCGIMeshBlas p in pieces.Values) if (p.Users > 0) return false; return true; });
 		if (freedTris == 0)
 			return false;
 
@@ -2904,6 +2928,39 @@ public partial class RCGI : Node
 		return plan;
 	}
 
+	/// SkinnedTraceScale / SkinnedTraceLength / SkinnedJointOverlap / ReflectionHairReduction changed since the skinned BVHs were
+	/// built: they are built again (the skeleton meshes re-registered; the old BVHs freed once unused).
+	private void RebuildSkinnedIfChanged()
+	{
+		Vector3 k = SkinnedPieceScale();
+		var sig = new Vector4(k.X, k.Y, Math.Max(ReflectionHairReduction, 1), Mathf.Clamp(SkinnedJointOverlap, 0f, 0.5f));
+		if (float.IsNaN(_skinnedBuildSig.X) || sig == _skinnedBuildSig)
+		{
+			_skinnedBuildSig = sig; // first frame: what the initial build used
+			return;
+		}
+		_skinnedBuildSig = sig;
+		var nodes = new HashSet<MeshInstance3D>();
+		foreach (MeshSource m in _meshes)
+			if (m.Alive && m.Skeleton != null && m.Node is MeshInstance3D mi && IsInstanceValid(mi))
+				nodes.Add(mi);
+		_staleSkinned.AddRange(_skinnedCache.Values);
+		_skinnedCache.Clear();
+		foreach (MeshInstance3D mi in nodes)
+		{
+			Unregister(mi);
+			Register(mi);
+		}
+		RCGILog.Info($"GI: skinned traced shapes rebuilt ({nodes.Count} skeleton meshes).");
+	}
+
+	/// SkinnedTraceScale across the bone, times SkinnedTraceLength along it (bone space y).
+	private Vector3 SkinnedPieceScale()
+	{
+		float k = Mathf.Clamp(SkinnedTraceScale, 0.05f, 4f);
+		return new Vector3(k, k * Mathf.Clamp(SkinnedTraceLength, 0.05f, 4f), k);
+	}
+
 	private static bool IsSkinned(Mesh mesh, int surface)
 	{
 		return mesh is ArrayMesh am && (am.SurfaceGetFormat(surface) & Mesh.ArrayFormat.FormatBones) != 0;
@@ -2982,7 +3039,7 @@ public partial class RCGI : Node
 		Transform3D meshToWorld = mi.GlobalTransform;
 		var rest = new SkeletonRest(skeleton);
 		QueueBlas(key, () => RCGIMeshBlas.StartSkinned(mi.Mesh, surface,
-				bounds => PlanBonePieces(rest, bindPoses, bindBones, meshToWorld, bounds), reflectOnly ? Math.Max(ReflectionHairReduction, 1) : 1),
+				bounds => PlanBonePieces(rest, bindPoses, bindBones, meshToWorld, bounds), reflectOnly ? Math.Max(ReflectionHairReduction, 1) : 1, SkinnedPieceScale(), Mathf.Clamp(SkinnedJointOverlap, 0f, 0.5f)),
 			$"{mi.Name} surface {surface}", pieces => _skinnedCache[key] = pieces, Add);
 	}
 

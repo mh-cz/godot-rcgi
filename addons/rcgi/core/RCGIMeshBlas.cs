@@ -95,7 +95,12 @@ public sealed class RCGIMeshBlas
 	/// and each piece's triangles get their own BVH in the piece's space, so an instance placed at the
 	/// piece bone's pose follows the animation. Arrays read now (main thread), the rest on a background task.
 	/// keepEvery > 1: only every keepEvery-th pair of triangles (hair cards are quads), for RCGI.ReflectionHairReduction.
-	public static Job StartSkinned(Mesh mesh, int surface, PieceMapper mapPieces, int keepEvery = 1)
+	/// pieceScale: each piece's triangles scaled about the piece's centre in its own space (y = along the
+	/// bone) before its BVH is built, for RCGI.SkinnedTraceScale / SkinnedTraceLength.
+	/// jointShare > 0: a triangle also goes to every other bind carrying at least this share of its weight
+	/// (joint regions in both pieces, so bending doesn't open gaps), for RCGI.SkinnedJointOverlap.
+	public static Job StartSkinned(Mesh mesh, int surface, PieceMapper mapPieces, int keepEvery = 1, Vector3? pieceScale = null,
+		float jointShare = 0f)
 	{
 		if (!ReadArrays(mesh, surface, skinned: true, out SurfaceData data, out string error))
 			return Job.Failed(error);
@@ -111,11 +116,12 @@ public sealed class RCGIMeshBlas
 						kept.Add(tris[i]);
 				tris = kept;
 			}
-			return PrepareSkinned(data, tris, mapPieces);
+			return PrepareSkinned(data, tris, mapPieces, pieceScale ?? Vector3.One, jointShare);
 		}));
 	}
 
-	private static (List<(int, Prepared)>, string) PrepareSkinned(SurfaceData data, List<Tri> tris, PieceMapper mapPieces)
+	private static (List<(int, Prepared)>, string) PrepareSkinned(SurfaceData data, List<Tri> tris, PieceMapper mapPieces, Vector3 pieceScale,
+		float jointShare)
 	{
 		var result = new List<(int, Prepared)>();
 		int[] bones = data.Bones;
@@ -126,6 +132,8 @@ public sealed class RCGIMeshBlas
 			return (result, "unexpected bone weight layout");
 
 		var byBind = new Dictionary<int, List<Tri>>();
+		// Joint triangles also given to a second bind (jointShare): (that bind, the triangle's own bind, triangle).
+		var extra = new List<(int Bind, int Main, Tri T)>();
 		// Per triangle: total weight per bind over its 3 vertices (at most 3 * per distinct binds; small
 		// arrays instead of a dictionary - this runs for every triangle of the skeleton mesh).
 		var scoreBind = new int[3 * per];
@@ -166,6 +174,15 @@ public sealed class RCGIMeshBlas
 			if (!byBind.TryGetValue(bind, out List<Tri> list))
 				byBind[bind] = list = [];
 			list.Add(t);
+			if (jointShare > 0f)
+			{
+				float total = 0f;
+				for (int j = 0; j < n; j++)
+					total += scoreWeight[j];
+				for (int j = 0; j < n; j++)
+					if (scoreBind[j] != bind && scoreWeight[j] >= jointShare * total)
+						extra.Add((scoreBind[j], bind, t));
+			}
 		}
 
 		var bindBounds = new Dictionary<int, Aabb>();
@@ -192,6 +209,20 @@ public sealed class RCGIMeshBlas
 				pieceTris.Add(mirrored ? new Tri { A = a, B = c, C = b } : new Tri { A = a, B = b, C = c });
 			}
 		}
+		// Joint triangles into their second bind's piece too (in that piece's space), unless it is the same piece.
+		foreach (var (bind, main, t0) in extra)
+		{
+			if (!plan.TryGetValue(bind, out var target) || !plan.TryGetValue(main, out var own) || own.Piece == target.Piece)
+				continue;
+			Transform3D bp = target.Space;
+			Vector3 a = bp * t0.A, b = bp * t0.B, c = bp * t0.C;
+			if (!byPiece.TryGetValue(target.Piece, out List<Tri> pieceTris))
+				byPiece[target.Piece] = pieceTris = [];
+			pieceTris.Add(bp.Basis.Determinant() < 0f ? new Tri { A = a, B = c, C = b } : new Tri { A = a, B = b, C = c });
+		}
+		if (pieceScale != Vector3.One)
+			foreach (List<Tri> pieceTris in byPiece.Values)
+				ScalePiece(pieceTris, pieceScale);
 		// Each piece's BVH is independent: build them in parallel, appended in order later (the buffers
 		// come out exactly as with a sequential build).
 		var pieces = new List<KeyValuePair<int, List<Tri>>>(byPiece);
@@ -200,6 +231,25 @@ public sealed class RCGIMeshBlas
 		for (int i = 0; i < pieces.Count; i++)
 			result.Add((pieces[i].Key, prepared[i]));
 		return (result, pieces.Count == 0 ? "no weighted triangles" : null);
+	}
+
+	/// Scales a piece's triangles about the centre of their bounds (positive scale: winding unchanged).
+	private static void ScalePiece(List<Tri> tris, Vector3 scale)
+	{
+		if (tris.Count == 0)
+			return;
+		var box = new Aabb(tris[0].A, Vector3.Zero);
+		foreach (Tri t in tris)
+			box = box.Expand(t.A).Expand(t.B).Expand(t.C);
+		Vector3 c = box.GetCenter();
+		for (int i = 0; i < tris.Count; i++)
+		{
+			Tri t = tris[i];
+			t.A = c + (t.A - c) * scale;
+			t.B = c + (t.B - c) * scale;
+			t.C = c + (t.C - c) * scale;
+			tris[i] = t;
+		}
 	}
 
 	/// A surface's arrays, copied out of the engine (main thread) for a build on any thread.
