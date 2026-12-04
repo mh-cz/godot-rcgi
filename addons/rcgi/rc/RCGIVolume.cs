@@ -46,7 +46,7 @@ public partial class RCGIVolume : Node3D
 
 	/// Where regions overlap, the higher priority wins (ties go to the denser region); it fades into the
 	/// next region over BlendDistance at its faces.
-	[Export]
+	[Export(PropertyHint.Range, "-10,10,1,or_greater,or_less")]
 	public int Priority
 	{
 		get => _priority;

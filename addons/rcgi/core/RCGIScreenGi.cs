@@ -49,6 +49,7 @@ public partial class RCGIScreenGi : CompositorEffect
 		public float ReflectBlur = 1f; // glossy blur strength (0 = none)
 		public bool ReflectTemporal = true; // a 1 / ReflectSpread² of the rays per frame, the rest from earlier frames
 		public int ReflectSpread = 2;
+		public int ReflectBounces = 2; // surfaces along a reflection's path (mirrors in mirrors)
 	}
 
 	private volatile Inputs _in;
@@ -223,7 +224,7 @@ public partial class RCGIScreenGi : CompositorEffect
 		BitConverter.TryWriteBytes(bytes.AsSpan(o + 12), scale);
 		float[] tail = [inp.VisRange, inp.NormalBias, inp.ViewBias, inp.UseVisibility ? 1f : 0f, inp.SmoothVisibility ? 1f : 0f, size.X, size.Y, 0f,
 			inp.ReflectRoughness, inp.Energy, inp.ReflectDistance, Math.Max(inp.ReflectScale, 1), // misc3, misc4: rcgi_reflect.comp
-			inp.ReflectShadowed, inp.ReflectBlur, 0f, 0f];
+			inp.ReflectShadowed, inp.ReflectBlur, Math.Clamp(inp.ReflectBounces, 1, 4), 0f];
 		Buffer.BlockCopy(tail, 0, bytes, o + 16, tail.Length * 4);
 		// prev_world_to_clip, misc5 (rcgi_reflect.comp, rcgi_reflect_temporal.comp).
 		int pm = o + 16 + tail.Length * 4;

@@ -2,8 +2,7 @@
 // mirror direction through the GI's scene (rcgi_geometry: boxes, meshes, terrain), its hit shaded as the
 // RC trace pass shades ray hits (emission, sun and lamps, see reflect_direct) plus the
 // probes' irradiance there; a miss sees the GI's sky. The level materials use it as their RADIANCE
-// (rcgi_surface). What it can't show: textures (one colour per object), smooth shading (face normals),
-// specular highlights, and anything the GI doesn't trace (particles, small meshes).
+// (rcgi_surface). What it can't show: specular highlights, and anything the GI doesn't trace (particles, small meshes).
 // RCGIManager compiles it after rc_common, rc_regions, core/rcgi_geometry and rc_scene: set 0 is the
 // manager's scene (RCGIManager.ReflectBindings); set 1 the view's, from RCGIScreenGi. Runs right after the
 // screen GI passes and, like them, writes its view into the top-left corner of a texture shared by
@@ -17,6 +16,10 @@
 // traced, rcgi_reflect_temporal.comp fills the rest from earlier frames (blur radius included).
 // Shadow rays at the hit are most of the cost (one per lamp in range): only the strongest few lamps there
 // (misc4.x, RCGI.ReflectionShadowedLights) are shadowed, the rest added unshadowed; glass doesn't tint.
+// Bounces (misc4.z, RCGI.ReflectionBounces): a hit on a surface smooth enough to reflect (material roughness up
+// to misc3.x) continues the ray along its mirror direction, weighted by its Fresnel term (Schlick, metals
+// tinted by their albedo); its diffuse part is shaded as any hit. The last surface's reflection is the
+// probes' light from the mirror direction.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 #ifdef MSAA
@@ -41,7 +44,7 @@ layout(set = 1, binding = 3, std140) uniform ViewParams {
 	vec4 misc2; // y/z full-res size
 	vec4 misc3; // x roughest surface reflecting, y GI energy (the materials' rc_energy), z max ray length (m),
 	            // w full-res pixels per reflection texel (RCGI.ReflectionResolution)
-	vec4 misc4; // x lamps shadowed per hit (0-4), y glossy blur strength
+	vec4 misc4; // x lamps shadowed per hit (0-4), y glossy blur strength, z surfaces along the path (bounces)
 	mat4 prev_world_to_clip; // last frame's camera (rcgi_reflect_temporal.comp)
 	vec4 misc5; // x frame index, y temporal on, z last frame's history valid, w spread (n x n)
 }
@@ -80,10 +83,10 @@ bool rv_traced_now(ivec2 q, int frame, int n) {
 }
 
 // Light leaving reflection hit `hit` (point p, normal n) towards the viewer: emission, the sun (shadowed) and
-// every lamp in range (footprint: the ray's width there, hit_albedo), of which only the `shadowed` strongest get a shadow ray. Otherwise as rc_scene
+// every lamp in range, of which only the `shadowed` strongest get a shadow ray. Otherwise as rc_scene
 // direct_light (same attenuation and cone).
-vec3 reflect_direct(uint hit, vec3 p, vec3 n, float footprint, int shadowed) {
-	vec3 albedo = hit_albedo(hit, p, footprint);
+// albedo: the diffuse colour (metals: none).
+vec3 reflect_direct(uint hit, vec3 p, vec3 n, vec3 albedo, int shadowed) {
 	vec3 radiance = hit_emission(hit);
 	vec3 surface = p + n * 0.01;
 	if (params.sun_dir.w > 0.5) {
@@ -187,27 +190,70 @@ void main() {
 	// pointing down the screen.)
 	float texel_world = (rv.proj[3][3] == 0.0 ? dist : 1.0) * 2.0 / (abs(rv.proj[1][1]) * rv.misc2.z) * float(scale);
 	vec3 o = P + N * (0.01 + 0.002 * dist); // off the surface (depth precision drops with distance)
-	float t;
-	bool inside;
-	uint id = closest_in_interval(o, R, 0.0, rv.misc3.z, t, inside);
-	vec3 L;
-	if (id == GEO_NONE) {
-		L = sky(R);
-	} else if (inside) {
-		// Started inside something (the traced shape differs from the drawn one here): the GI stands in.
-		imageStore(rv_out, q, vec4(0.0, 0.0, 0.0, Pv.z));
-		return;
-	} else {
-		vec3 h = o + R * t;
-		vec3 hn = hit_normal_facing(id, h, R);
+	vec3 dir = R;
+	vec3 L = vec3(0.0);
+	vec3 weight = vec3(1.0); // what reaches the viewer of the light along the current ray
+	float path = 0.0; // length so far (texture footprint)
+	float first_t = -1.0; // first hit's distance (glossy blur); -1 = missed
+	int bounces = clamp(int(rv.misc4.z + 0.5), 1, 4);
+	int shadowed = clamp(int(rv.misc4.x + 0.5), 0, RV_MAX_SHADOWED);
+	for (int b = 0; b < bounces; b++) {
+		float t;
+		bool inside;
+		uint id = closest_in_interval(o, dir, 0.0, rv.misc3.z, t, inside);
+		if (id == GEO_NONE) {
+			L += weight * sky(dir);
+			break;
+		}
+		if (inside) {
+			if (b == 0) {
+				// Started inside something (the traced shape differs from the drawn one here): the GI stands in.
+				imageStore(rv_out, q, vec4(0.0, 0.0, 0.0, Pv.z));
+				return;
+			}
+			L += weight * sample_rc(o, -dir, dir) * rv.misc3.y; // a mirror's reflection started inside: its probes
+			break;
+		}
+		if (b == 0) {
+			first_t = t;
+		}
+		path += t;
+		vec3 h = o + dir * t;
+		vec3 hn = hit_normal_facing(id, h, dir);
 		// The ray's width at the hit: this texel's size, widening with distance like the view rays and
 		// with roughness like the glossy blur (texture mip level, hit_albedo).
-		float footprint = texel_world + t * (texel_world / max(dist, 1e-3) + rough * rough);
-		L = reflect_direct(id, h, hn, footprint, clamp(int(rv.misc4.x + 0.5), 0, RV_MAX_SHADOWED))
-			+ hit_albedo(id, h, footprint) * sample_rc(h, hn, -R) * rv.misc3.y;
+		float footprint = texel_world + path * (texel_world / max(dist, 1e-3) + rough * rough);
+		vec3 albedo = hit_albedo(id, h, footprint);
+		vec2 spec = hit_spec(id);
+		vec3 diffuse = albedo * (1.0 - spec.y);
+		// Its own reflection, weighted by Fresnel (Schlick with roughness, as Godot's environment BRDF).
+		vec3 f0 = mix(vec3(0.04), albedo, spec.y);
+		float ndv = max(dot(hn, -dir), 0.0);
+		vec3 fresnel = f0 + (max(vec3(1.0 - spec.x), f0) - f0) * pow(1.0 - ndv, 5.0);
+		vec3 next = reflect(dir, hn);
+		bool last = spec.x > rv.misc3.x || b == bounces - 1;
+		// Later surfaces: only the strongest lamp shadowed (shadow rays are most of the cost; seen in a
+		// mirror in a mirror, a missing shadow of a weaker lamp hardly shows).
+		L += weight * reflect_direct(id, h, hn, diffuse, b == 0 ? shadowed : min(shadowed, 1));
+		if (last) {
+			// Too rough to trace on, or the last surface: the probes' light for both its diffuse part (around
+			// its normal) and its reflection (from the mirror direction), one lookup leaning between the two
+			// by how much each contributes.
+			float fd = dot(diffuse, vec3(0.3, 0.6, 0.1)), fs = dot(fresnel, vec3(0.3, 0.6, 0.1));
+			vec3 sn = normalize(mix(hn, next, fs / max(fd + fs, 1e-6)));
+			L += weight * (diffuse + fresnel) * sample_rc(h, sn, -dir) * rv.misc3.y;
+			break;
+		}
+		L += weight * diffuse * sample_rc(h, hn, -dir) * rv.misc3.y;
+		weight *= fresnel;
+		if (max(weight.r, max(weight.g, weight.b)) < 0.02) {
+			break;
+		}
+		dir = next;
+		o = h + hn * (0.01 + 0.002 * path);
 	}
 	imageStore(rv_out, q, vec4(L, dist));
 	// Glossy blur: world-space spread at the reflected point -> texels at this pixel's depth.
-	float spread = rough * rough * (id == GEO_NONE ? rv.misc3.z : t) * rv.misc4.y;
+	float spread = rough * rough * (first_t < 0.0 ? rv.misc3.z : first_t) * rv.misc4.y;
 	imageStore(rv_radius, q, vec4(min(spread / max(texel_world, 1e-6), 32.0)));
 }

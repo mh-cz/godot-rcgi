@@ -10,6 +10,7 @@ public partial class RCGIPlugin : EditorPlugin
 {
 	private RCGIVolumeGizmoPlugin _gizmo;
 	private RCGIExportPlugin _export;
+	private RCGISliderInspector _sliders;
 	private Button _pickToggle, _previewToggle;
 
 	public override void _EnterTree()
@@ -18,6 +19,8 @@ public partial class RCGIPlugin : EditorPlugin
 		AddNode3DGizmoPlugin(_gizmo);
 		_export = new RCGIExportPlugin();
 		AddExportPlugin(_export); // the compute shader sources, which exports would leave out
+		_sliders = new RCGISliderInspector();
+		AddInspectorPlugin(_sliders); // whole-number settings as sliders
 		_pickToggle = new Button
 		{
 			Text = "RCGI Volumes",
@@ -93,6 +96,9 @@ public partial class RCGIPlugin : EditorPlugin
 		if (_export != null)
 			RemoveExportPlugin(_export);
 		_export = null;
+		if (_sliders != null)
+			RemoveInspectorPlugin(_sliders);
+		_sliders = null;
 	}
 
 	private void OnSceneChanged(Node sceneRoot) => RefreshVolumes();

@@ -85,7 +85,7 @@ public partial class RCGI : Node
 	/// Indirect at each bounce; reflectance (albedo x this) is capped at 0.95.
 	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float BounceEnergy = 1f;
 	/// Multiplier on every traced material's emission, both on screen and as a GI light source.
-	[Export]
+	[Export(PropertyHint.Range, "0,4,0.05,or_greater")]
 	public float EmissionScale
 	{
 		get => _emissionScale;
@@ -242,6 +242,11 @@ public partial class RCGI : Node
 	/// 4 = a sixteenth (16 frames). Higher: cheaper, but moving reflections lag and smear longer, and
 	/// reflections just come into view start blockier.
 	[Export(PropertyHint.Range, "2,4,1")] public int ReflectionTemporalSpread = 2;
+	/// Surfaces a reflection ray hits along its path. 1: a mirror seen in a mirror shows the GI's light from
+	/// its mirror direction instead of its own reflection. 2+: it shows its own reflection (any surface up to
+	/// ReflectionMaxRoughness, weighted by its metallic / Fresnel), and so on. Each extra bounce costs only
+	/// where a reflection lands on another smooth surface; a level of all-mirror walls pays it everywhere.
+	[Export(PropertyHint.Range, "1,4,1")] public int ReflectionBounces = 2;
 	[ExportSubgroup("Traced surfaces")]
 	/// The colour traced rays (bounce light and reflections) see on a textured mesh. Average: one colour per
 	/// mesh surface, its albedo colour x the texture's average. Per Triangle: the texture averaged over each
@@ -311,7 +316,7 @@ public partial class RCGI : Node
 	/// longest side, at load) are merged into their parent when the parent has geometry of its own in the
 	/// same mesh - fingers into the hand, face bones into the head - so a skeleton mesh needs far fewer
 	/// pieces. 0 = one piece per weighted bone.
-	[Export] public float MinBonePieceSize = 0.3f;
+	[Export(PropertyHint.Range, "0,1,0.01,or_greater,suffix:m")] public float MinBonePieceSize = 0.3f;
 	/// Also merge every leaf bone (no child bones: finger tips, toes, eyes, lips, twist bones like
 	/// ROT_Forearm) into its parent, whatever its size. Off = leaves only merge when below MinBonePieceSize.
 	/// Careful with rigs whose head or a held prop hangs off a leaf bone: it would then follow the parent.
@@ -453,7 +458,7 @@ public partial class RCGI : Node
 	/// Most mesh triangles traced at once (all mesh surfaces in use, ~112 bytes of GPU memory each with
 	/// their BVH nodes). The GPU buffers grow with what is actually traced, up to this; a mesh that would
 	/// go beyond it is lit but not traced.
-	[Export] public int TriangleCapacity = 4_194_304;
+	[Export(PropertyHint.Range, "262144,16777216,262144,or_greater")] public int TriangleCapacity = 4_194_304;
 	/// Level-0 probes whose visibility map is (re)traced per frame.
 	[Export(PropertyHint.Range, "256,65536,256,or_greater")] public int VisibilityProbesPerFrame = 8192;
 	/// Merge-mask work per frame, in probe directions (links + parallax are cached and recomputed only at
@@ -467,7 +472,7 @@ public partial class RCGI : Node
 	/// Refresh period in frames per level near the camera (index = level; missing entries double the last).
 	/// With SleepWhenSettled it only applies to awake bricks: a brick woken after sleeping is usually
 	/// overdue already, so bounce generations run as fast as RayBudget allows.
-	[Export] public int[] UpdateIntervals = { 1, 2, 4, 8 };
+	[Export(PropertyHint.TypeString, "2/1:1,64,1,or_greater")] public int[] UpdateIntervals = { 1, 2, 4, 8 }; // each entry a slider (int / range)
 	/// A brick's target refresh period grows by its level's interval for every DistanceFalloff metres from
 	/// the camera (with SleepWhenSettled: awake bricks only).
 	[Export(PropertyHint.Range, "2,64,1,or_greater")] public float DistanceFalloff = 16f;
@@ -483,9 +488,9 @@ public partial class RCGI : Node
 	/// Level-0 octahedral direction resolution per side (4 = 16 directions). Each level doubles it. Set by Quality.
 	[Export(PropertyHint.Range, "2,8")] public int DirectionResolution = 4;
 	/// Level-0 ray length, in level-0 spacings of the region (keep >= 1).
-	[Export] public float IntervalFactor = 1f;
+	[Export(PropertyHint.Range, "0.5,4,0.05,or_greater")] public float IntervalFactor = 1f;
 	/// Interval growth per level (4 reaches far with few levels; 2 is closer to the penumbra condition).
-	[Export] public float IntervalScale = 4f;
+	[Export(PropertyHint.Range, "1.5,8,0.25,or_greater")] public float IntervalScale = 4f;
 	/// Directions per side of each level-0 probe's visibility map (12 = 144 short rays per probe). Set by Quality.
 	[Export(PropertyHint.Range, "4,32")] public int VisibilityResolution = 12;
 	/// Desired free space around a level-0 probe, in spacings (capped at 0.5 m).
@@ -493,7 +498,7 @@ public partial class RCGI : Node
 	/// How far a level-0 probe may be moved out of geometry, in spacings per axis.
 	[Export(PropertyHint.Range, "0,0.49")] public float MaxRelocation = 0.45f;
 	/// Level-0 probes farther than this x (spacing diagonal) from every surface are disabled.
-	[Export] public float FarFromSurface = 1.25f;
+	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float FarFromSurface = 1.25f;
 	/// Free space level-0 probes keep around glowing surfaces (light strips, screens), in spacings (and at
 	/// most 1 m). A probe right next to one sees it as enormously bright and spreads that over its whole
 	/// cell: a blocky halo around the light, which comes and goes with where the probe grid happens to fall.
@@ -501,7 +506,7 @@ public partial class RCGI : Node
 	/// Exception to FarFromSurface: open-air probes up to this height (m) above the surface straight below them
 	/// stay enabled, so moving objects (skeleton meshes) have probes around them anywhere they can walk.
 	/// 0 = disable all open-air probes.
-	[Export] public float KeepAboveFloor = 2.5f;
+	[Export(PropertyHint.Range, "0,10,0.1,or_greater,suffix:m")] public float KeepAboveFloor = 2.5f;
 	/// Probes inside geometry or closer to it than Clearance: Push = moved to the nearest clear spot within
 	/// MaxRelocation (more usable probes near walls and objects), Turn Off = just disabled (probes stay on
 	/// their grid; the neighbours cover the gap). Applies when the scene starts and when probes are placed
@@ -604,6 +609,7 @@ public partial class RCGI : Node
 		/// blocking it (rcgi_geometry transmittance).
 		public bool Transparent;
 		public Color Transmit;
+		public uint Spec; // SurfaceSpec: roughness / metallic for reflection bounces
 	}
 
 	/// One traced surface of a non-box MeshInstance3D, or (skinned meshes) the part of a surface that
@@ -632,6 +638,7 @@ public partial class RCGI : Node
 		public bool Transparent; // see BoxSource
 		public Color Transmit;
 		public TracedTexture Tex; // TracedTextures
+		public uint Spec; // SurfaceSpec
 	}
 
 	// Mesh hit id pages (HitPageSize ids each) -> mesh slot. Allocated from the end and never moved (a
@@ -1434,7 +1441,14 @@ public partial class RCGI : Node
 		public RCGITerrain Terrain;
 		public Color Albedo, Emission;
 		public float EmissionEnergy;
+		public uint Spec; // SurfaceSpec
 	}
+
+	/// A material's roughness and metallic as rcgi_geometry reads them (colors.w bits 16-23 / 24-31): whether
+	/// a reflection continues off it (ReflectionBounces) and how much it reflects.
+	private static uint SurfaceSpec(BaseMaterial3D m) => m == null ? 255u << 16 : // unknown: rough, not metal
+		((uint)Mathf.RoundToInt(Mathf.Clamp(m.Roughness, 0f, 1f) * 255f) << 16)
+		| ((uint)Mathf.RoundToInt(Mathf.Clamp(m.Metallic, 0f, 1f) * 255f) << 24);
 
 	private readonly List<TerrainSource> _terrains = [];
 	private readonly HashSet<Node> _terrainNodes = []; // TerrainMeshes
@@ -1523,6 +1537,7 @@ public partial class RCGI : Node
 			Albedo = TracedAlbedo(first),
 			Emission = first.EmissionEnabled ? first.Emission.SrgbToLinear() : new Color(0, 0, 0),
 			EmissionEnergy = first.EmissionEnabled ? first.EmissionEnergyMultiplier : 0f,
+			Spec = SurfaceSpec(first),
 		});
 		TerrainsChanged();
 	}
@@ -1570,6 +1585,7 @@ public partial class RCGI : Node
 			Span<float> halves = stackalloc float[8] { albedo.R, albedo.G, albedo.B, emission.R, emission.G, emission.B, 0, 0 };
 			for (int h = 0; h < 8; h++)
 				BinaryPrimitives.WriteHalfLittleEndian(d.Slice(32 + h * 2), (Half)Mathf.Min(halves[h], 65000f));
+			BinaryPrimitives.WriteUInt32LittleEndian(d.Slice(44), ts.Spec); // colors.w
 			BinaryPrimitives.WriteInt32LittleEndian(d.Slice(48), t.Nx);
 			BinaryPrimitives.WriteInt32LittleEndian(d.Slice(52), t.Nz);
 			BinaryPrimitives.WriteInt32LittleEndian(d.Slice(56), offset);
@@ -2311,6 +2327,7 @@ public partial class RCGI : Node
 			ReflectBlur = Mathf.Max(ReflectionBlur, 0f),
 			ReflectTemporal = ReflectionTemporal,
 			ReflectSpread = Math.Clamp(ReflectionTemporalSpread, 2, 4),
+			ReflectBounces = Math.Clamp(ReflectionBounces, 1, 4),
 		};
 		if (_materialParams.TryGetValue(RCGISN.rc_region_table, out Variant table))
 		{
@@ -2353,7 +2370,7 @@ public partial class RCGI : Node
 		&& a.Rc == b.Rc && a.Reflections == b.Reflections && a.ReflectRoughness == b.ReflectRoughness
 		&& a.ReflectDistance == b.ReflectDistance && a.Energy == b.Energy && a.ReflectScale == b.ReflectScale
 		&& a.ReflectShadowed == b.ReflectShadowed && a.ReflectBlur == b.ReflectBlur
-		&& a.ReflectTemporal == b.ReflectTemporal
+		&& a.ReflectTemporal == b.ReflectTemporal && a.ReflectSpread == b.ReflectSpread && a.ReflectBounces == b.ReflectBounces
 		&& a.RegionTable.AsSpan().SequenceEqual(b.RegionTable);
 
 	private void DetachScreenGi()
@@ -2562,8 +2579,10 @@ public partial class RCGI : Node
 			for (int i = 0; i < _boxes.Count; i++)
 				if (_boxes[i].Alive && _boxes[i].Material == sm)
 				{
-					_structureChanged |= _boxes[i].Transparent != transparent; // other BVH
-					_boxes[i] = _boxes[i] with { Albedo = albedo, Emission = emission, EmissionEnergy = energy, Transparent = transparent, Transmit = transmit };
+					_structureChanged |= _boxes[i].Transparent != transparent // other BVH
+						|| _boxes[i].Spec != SurfaceSpec(src); // repacked
+					_boxes[i] = _boxes[i] with { Albedo = albedo, Emission = emission, EmissionEnergy = energy, Transparent = transparent, Transmit = transmit,
+						Spec = SurfaceSpec(src) };
 				}
 			for (int i = 0; i < _meshes.Count; i++)
 				if (_meshes[i].Alive && _meshes[i].Material == sm && _meshes[i].Skeleton == null)
@@ -2576,6 +2595,7 @@ public partial class RCGI : Node
 					m.Transparent = transparent;
 					m.Transmit = transmit;
 					m.Tex = TracedTextureOf(src); // its layer is looked up again (UpdateTracedTextures)
+					m.Spec = SurfaceSpec(src);
 					_meshes[i] = m;
 					_structureChanged = true;
 				}
@@ -2615,6 +2635,7 @@ public partial class RCGI : Node
 				Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
 				EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
 				Material = sm,
+				Spec = SurfaceSpec(src),
 			};
 			if (slot == _boxes.Count)
 				_boxes.Add(source);
@@ -2705,6 +2726,7 @@ public partial class RCGI : Node
 					Transparent = transparent,
 					Transmit = transparent ? Transmittance(src) : default,
 					Tex = TracedTextureOf(src),
+					Spec = SurfaceSpec(src),
 				});
 				_structureChanged = true;
 			}
@@ -3035,9 +3057,9 @@ public partial class RCGI : Node
 				return;
 			foreach (var (key, blas) in pieces)
 			{
-				RCGIMeshBlas.JointInfo joint = blas.Joint; // joint piece: follows BoneA and BoneB blended
-				int bone = joint?.BoneA ?? key;
-				if (bone < 0 || bone >= skeleton.GetBoneCount() || (joint != null && joint.BoneB >= skeleton.GetBoneCount()))
+				RCGIMeshBlas.JointInfo joint = blas.Joint; // joint piece: its bones' skinning matrices blended
+				int bone = joint?.Bones[0] ?? key;
+				if (bone < 0 || bone >= skeleton.GetBoneCount() || (joint != null && Array.Exists(joint.Bones, b => b < 0 || b >= skeleton.GetBoneCount())))
 					continue;
 				if (!AddMeshPiece(new MeshSource
 				{
@@ -3054,6 +3076,7 @@ public partial class RCGI : Node
 					EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
 					Material = sm,
 					Tex = TracedTextureOf(src),
+					Spec = SurfaceSpec(src),
 				}))
 					break;
 			}
@@ -3070,7 +3093,8 @@ public partial class RCGI : Node
 		Transform3D meshToWorld = mi.GlobalTransform;
 		var rest = new SkeletonRest(skeleton);
 		QueueBlas(key, () => RCGIMeshBlas.StartSkinned(mi.Mesh, surface,
-				bounds => PlanBonePieces(rest, bindPoses, bindBones, meshToWorld, bounds), reflectOnly ? Math.Max(ReflectionHairReduction, 1) : 1, SkinnedPieceScale(), Mathf.Clamp(SkinnedJointOverlap, 0f, 0.5f)),
+				bounds => PlanBonePieces(rest, bindPoses, bindBones, meshToWorld, bounds), bindBones, bindPoses, reflectOnly ? Math.Max(ReflectionHairReduction, 1) : 1, SkinnedPieceScale(),
+				reflectOnly ? 0f : Mathf.Clamp(SkinnedJointOverlap, 0f, 0.5f)), // hair cards: no joint pieces
 			$"{mi.Name} surface {surface}", pieces => _skinnedCache[key] = pieces, Add);
 	}
 
@@ -3839,9 +3863,20 @@ public partial class RCGI : Node
 			bool fresh = _meshXfFresh[i];
 			_meshXfFresh[i] = true;
 			Transform3D xf = m.Node.GlobalTransform;
-			if (skinned && m.Blas.Joint is RCGIMeshBlas.JointInfo j) // joint piece: a blend of its two bones
-				xf *= (m.Skeleton.GetBoneGlobalPose(j.BoneA) * j.PreA)
-					.InterpolateWith(m.Skeleton.GetBoneGlobalPose(j.BoneB) * j.PreB, j.Blend) * j.Post;
+			if (skinned && m.Blas.Joint is RCGIMeshBlas.JointInfo j) // joint piece: as skinning, a weighted matrix sum
+			{
+				Basis basis = new(Vector3.Zero, Vector3.Zero, Vector3.Zero);
+				Vector3 origin = Vector3.Zero;
+				for (int k = 0; k < j.Bones.Length; k++)
+				{
+					Transform3D s = m.Skeleton.GetBoneGlobalPose(j.Bones[k]) * j.Binds[k];
+					basis.X += s.Basis.X * j.Weights[k];
+					basis.Y += s.Basis.Y * j.Weights[k];
+					basis.Z += s.Basis.Z * j.Weights[k];
+					origin += s.Origin * j.Weights[k];
+				}
+				xf *= new Transform3D(basis, origin);
+			}
 			else if (skinned)
 				xf *= m.Skeleton.GetBoneGlobalPose(m.Bone);
 			_meshIdle[i] = fresh && xf == _meshXf[i] ? Math.Min(_meshIdle[i] + 1, BoxHotFrames) : 0;
@@ -3985,7 +4020,10 @@ public partial class RCGI : Node
 					if (!_primAlive[i])
 						WriteParked(dst);
 					else
+					{
 						WriteRowsAndColors(dst, _primXf[i].AffineInverse(), _primAlbedo[i], _primEmission[i]);
+						BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(60), _boxes[i].Spec); // colors.w
+					}
 					continue;
 				}
 				int m = i - boxes;
@@ -4002,7 +4040,7 @@ public partial class RCGI : Node
 					(_meshes[m].TwoSided ? 1 : 0) | (_meshes[m].Skeleton != null ? 2 : 0) | (_meshes[m].ReflectOnly ? 8 : 0));
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(76), _meshes[m].HitBase);
 				PackTexture(inst.Slice(80), _meshes[m].Tex);
-				BinaryPrimitives.WriteUInt32LittleEndian(inst.Slice(60), SurfaceFlags()); // colors.w
+				BinaryPrimitives.WriteUInt32LittleEndian(inst.Slice(60), SurfaceFlags() | _meshes[m].Spec); // colors.w
 			}
 			_boxData = boxBytes;
 			_instanceData = instBytes;
