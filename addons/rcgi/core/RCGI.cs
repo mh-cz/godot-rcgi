@@ -217,19 +217,28 @@ public partial class RCGI : Node
 	[Export(PropertyHint.Range, "1,500,1,or_greater,suffix:m")] public float ReflectionDistance = 100f;
 	/// Reflection rays traced once per N x N pixels (1 = every pixel, 2 = half resolution...), upsampled by
 	/// the materials from samples on their own surface. Their cost is per ray: 2 is about a quarter of 1,
-	/// a bit softer. (With ReflectionTemporal each frame traces only a quarter of them anyway.)
+	/// a bit softer. (With ReflectionTemporal each frame traces only some of them anyway.)
 	[Export(PropertyHint.Range, "1,8,1")] public int ReflectionResolution = 1;
 	/// Lamps whose shadows show in reflections, per reflected point: the strongest there. Weaker lamps light
 	/// reflected surfaces unshadowed. Each is one more ray per reflection ray - most of the reflections' cost.
 	[Export(PropertyHint.Range, "0,4,1")] public int ReflectionShadowedLights = 4;
+	/// Hair cards and other see-through skinned surfaces show in reflections as solid surfaces of their
+	/// average colour; only one card of every N is traced (1 = all). Thousands of layered cards are most of
+	/// the cost of a character in a mirror, and at reflection resolution a quarter of them looks the same.
+	/// Read when the meshes are loaded.
+	[Export(PropertyHint.Range, "1,8,1")] public int ReflectionHairReduction = 4;
 	/// How much a surface's roughness blurs its reflection (0 = always sharp). The blur grows with the
 	/// reflected thing's distance from the surface, like a glossy reflection's.
 	[Export(PropertyHint.Range, "0,4,0.05")] public float ReflectionBlur = 1f;
-	/// Reflections built up over frames: each frame traces a quarter of the reflection texels (one of every
-	/// 2 x 2, in turn), the rest come from earlier frames, matched to the same surface point as the camera
-	/// moves. A quarter of the cost; reflections of moving things lag a few frames, and quick camera
-	/// moves can smear them briefly.
+	/// Reflections built up over frames: each frame traces one of every N x N reflection texels
+	/// (ReflectionTemporalSpread, in turn), the rest come from earlier frames, matched to the same surface
+	/// point as the camera moves. 1 / N² of the cost; reflections of moving things lag up to N² frames, and
+	/// quick camera moves can smear them briefly.
 	[Export] public bool ReflectionTemporal = true;
+	/// ReflectionTemporal's N: 2 = a quarter of the rays per frame (4 frames for all), 3 = a ninth (9 frames),
+	/// 4 = a sixteenth (16 frames). Higher: cheaper, but moving reflections lag and smear longer, and
+	/// reflections just come into view start blockier.
+	[Export(PropertyHint.Range, "2,4,1")] public int ReflectionTemporalSpread = 2;
 	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
 	/// Keep them below half the thinnest wall's thickness.
 	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.13f;
@@ -2256,6 +2265,7 @@ public partial class RCGI : Node
 			ReflectShadowed = Math.Clamp(ReflectionShadowedLights, 0, 4),
 			ReflectBlur = Mathf.Max(ReflectionBlur, 0f),
 			ReflectTemporal = ReflectionTemporal,
+			ReflectSpread = Math.Clamp(ReflectionTemporalSpread, 2, 4),
 		};
 		if (_materialParams.TryGetValue(RCGISN.rc_region_table, out Variant table))
 		{
@@ -2972,7 +2982,7 @@ public partial class RCGI : Node
 		Transform3D meshToWorld = mi.GlobalTransform;
 		var rest = new SkeletonRest(skeleton);
 		QueueBlas(key, () => RCGIMeshBlas.StartSkinned(mi.Mesh, surface,
-				bounds => PlanBonePieces(rest, bindPoses, bindBones, meshToWorld, bounds)),
+				bounds => PlanBonePieces(rest, bindPoses, bindBones, meshToWorld, bounds), reflectOnly ? Math.Max(ReflectionHairReduction, 1) : 1),
 			$"{mi.Name} surface {surface}", pieces => _skinnedCache[key] = pieces, Add);
 	}
 

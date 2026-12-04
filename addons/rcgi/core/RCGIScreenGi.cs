@@ -47,7 +47,8 @@ public partial class RCGIScreenGi : CompositorEffect
 		public int ReflectScale = 1; // full-res pixels per reflection texel
 		public int ReflectShadowed = 4; // lamps shadowed per reflection hit
 		public float ReflectBlur = 1f; // glossy blur strength (0 = none)
-		public bool ReflectTemporal = true; // a quarter of the rays per frame, the rest from earlier frames
+		public bool ReflectTemporal = true; // a 1 / ReflectSpread² of the rays per frame, the rest from earlier frames
+		public int ReflectSpread = 2;
 	}
 
 	private volatile Inputs _in;
@@ -233,9 +234,10 @@ public partial class RCGIScreenGi : CompositorEffect
 			Vector4 col = c switch { 0 => prev.X, 1 => prev.Y, 2 => prev.Z, _ => prev.W };
 			prevF[c * 4] = col.X; prevF[c * 4 + 1] = col.Y; prevF[c * 4 + 2] = col.Z; prevF[c * 4 + 3] = col.W;
 		}
-		prevF[16] = view.Frame & 0xFFFF;
+		prevF[16] = view.Frame % 144; // a multiple of 4, 9 and 16: every spread's cycle stays whole
 		prevF[17] = temporal ? 1f : 0f;
 		prevF[18] = view.HasPrev ? 1f : 0f;
+		prevF[19] = Math.Clamp(inp.ReflectSpread, 2, 4);
 		Vector3 prevPos = view.HasPrev ? view.PrevCamPos : cam.Origin; // misc6
 		prevF[20] = prevPos.X; prevF[21] = prevPos.Y; prevF[22] = prevPos.Z;
 		Buffer.BlockCopy(prevF, 0, bytes, pm, prevF.Length * 4);

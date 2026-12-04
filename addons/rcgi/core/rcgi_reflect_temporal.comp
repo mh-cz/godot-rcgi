@@ -1,5 +1,5 @@
 // Temporal reflections (RCGI.ReflectionTemporal, RCGIScreenGi): rcgi_reflect.comp traced one texel of every
-// 2 x 2 this frame (rt_raw); this pass makes the whole view's reflection from them and from last frame's
+// n x n this frame (rt_raw); this pass makes the whole view's reflection from them and from last frame's
 // result (rt_prev, this view's own history), and writes it to this view's history (rt_hist) and to the
 // texture the materials read (rt_out, shared by every camera, like rcgi_reflect.comp's output).
 // Per texel:
@@ -7,7 +7,7 @@
 //     the history texels of the same surface (their stored view depth matches the point's depth then) -
 //     unless the camera's direction to the point turned by more than a small angle (more on rougher
 //     surfaces): a reflection depends on where it is seen from, and the old one would show through;
-//   - traced this frame: the new value (a texel lags at most the 4 frames until it is traced again);
+//   - traced this frame: the new value (a texel lags at most the n * n frames until it is traced again);
 //   - not traced and no history (just came into view, camera cut): this frame's traced neighbours on the
 //     same surface; none - no reflection here this frame (the material keeps the GI).
 // Texels hold rgb = reflected light, a = view depth (negative: none here; 0: sky), as rcgi_reflect.comp.
@@ -42,7 +42,7 @@ layout(set = 0, binding = 3, std140) uniform ViewParams {
 	vec4 misc3; // x roughest surface reflecting, w full-res pixels per reflection texel
 	vec4 misc4;
 	mat4 prev_world_to_clip;
-	vec4 misc5; // x frame index, y temporal on, z last frame's history valid
+	vec4 misc5; // x frame index, y temporal on, z last frame's history valid, w spread (n x n)
 	vec4 misc6; // xyz last frame's camera position
 }
 rv;
@@ -65,9 +65,14 @@ float rt_roughness(float a) {
 }
 
 // As rcgi_reflect.comp's rv_traced_now.
-bool rt_traced_now(ivec2 q, int frame) {
-	const ivec2 order[4] = ivec2[4](ivec2(0, 0), ivec2(1, 1), ivec2(1, 0), ivec2(0, 1));
-	return all(equal(q & 1, order[frame & 3]));
+bool rt_traced_now(ivec2 q, int frame, int n) {
+	// Ordered-dither (Bayer) ranks: each frame's texels spread evenly over the block.
+	const int b2[4] = int[4](0, 2, 3, 1);
+	const int b3[9] = int[9](0, 7, 3, 6, 5, 2, 4, 1, 8);
+	const int b4[16] = int[16](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
+	ivec2 m = q % n;
+	int rank = n == 4 ? b4[m.y * 4 + m.x] : n == 3 ? b3[m.y * 3 + m.x] : b2[m.y * 2 + m.x];
+	return rank == frame % (n * n);
 }
 
 bool rt_same_surface(float a, float z) {
@@ -96,6 +101,7 @@ void main() {
 			result = vec4(0.0, 0.0, 0.0, Pv.z); // too rough: none
 		} else {
 			int frame = int(rv.misc5.x + 0.5);
+			int n = int(rv.misc5.w + 0.5);
 			// Last frame's value at this surface point.
 			vec3 hist = vec3(0.0);
 			float hist_r = 0.0;
@@ -133,7 +139,7 @@ void main() {
 			bool have_hist = hw > 1e-3;
 			hist = have_hist ? hist / hw : vec3(0.0);
 			hist_r = have_hist ? hist_r / hw : 0.0;
-			bool traced = rt_traced_now(q, frame);
+			bool traced = rt_traced_now(q, frame, n);
 			vec4 cur = traced ? imageLoad(rt_raw, q) : vec4(0.0);
 			if (cur.a > 0.0) {
 				result = vec4(cur.rgb, z);
@@ -144,23 +150,26 @@ void main() {
 			} else {
 				// This frame's traced neighbours on the same surface.
 				vec3 sum = vec3(0.0);
-				float n = 0.0;
-				for (int y = -1; y <= 1; y++) {
-					for (int x = -1; x <= 1; x++) {
+				float cnt = 0.0;
+				// (They are n apart: look up to n - 1 texels away, so the nearest few are always in reach.)
+				for (int y = 1 - n; y < n; y++) {
+					for (int x = 1 - n; x < n; x++) {
 						ivec2 t = q + ivec2(x, y);
-						if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, tsize)) || !rt_traced_now(t, frame)) {
+						if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, tsize)) || !rt_traced_now(t, frame, n)) {
 							continue;
 						}
 						vec4 c = imageLoad(rt_raw, t);
 						if (rt_same_surface(c.a, z)) {
-							sum += c.rgb;
-							radius += imageLoad(rt_radius, t).r;
-							n += 1.0;
+							// Tent weights: bilinear between the traced texels, not blocks.
+							float w = (1.0 - abs(float(x)) / float(n)) * (1.0 - abs(float(y)) / float(n));
+							sum += c.rgb * w;
+							radius += imageLoad(rt_radius, t).r * w;
+							cnt += w;
 						}
 					}
 				}
-				result = n > 0.0 ? vec4(sum / n, z) : vec4(0.0, 0.0, 0.0, Pv.z);
-				radius = n > 0.0 ? radius / n : 0.0;
+				result = cnt > 1e-4 ? vec4(sum / cnt, z) : vec4(0.0, 0.0, 0.0, Pv.z);
+				radius = cnt > 1e-4 ? radius / cnt : 0.0;
 			}
 		}
 	}

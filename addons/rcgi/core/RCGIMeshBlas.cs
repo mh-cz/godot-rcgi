@@ -94,7 +94,8 @@ public sealed class RCGIMeshBlas
 	/// weight on its vertices, `mapPieces` groups binds into pieces (e.g. small bones into their parent),
 	/// and each piece's triangles get their own BVH in the piece's space, so an instance placed at the
 	/// piece bone's pose follows the animation. Arrays read now (main thread), the rest on a background task.
-	public static Job StartSkinned(Mesh mesh, int surface, PieceMapper mapPieces)
+	/// keepEvery > 1: only every keepEvery-th pair of triangles (hair cards are quads), for RCGI.ReflectionHairReduction.
+	public static Job StartSkinned(Mesh mesh, int surface, PieceMapper mapPieces, int keepEvery = 1)
 	{
 		if (!ReadArrays(mesh, surface, skinned: true, out SurfaceData data, out string error))
 			return Job.Failed(error);
@@ -102,6 +103,14 @@ public sealed class RCGIMeshBlas
 		{
 			if (!Triangulate(data, out List<Tri> tris, out string err))
 				return (new List<(int, Prepared)>(), err);
+			if (keepEvery > 1)
+			{
+				var kept = new List<Tri>();
+				for (int i = 0; i < tris.Count; i++)
+					if ((i / 2) % keepEvery == 0)
+						kept.Add(tris[i]);
+				tris = kept;
+			}
 			return PrepareSkinned(data, tris, mapPieces);
 		}));
 	}
