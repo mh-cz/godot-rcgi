@@ -593,6 +593,9 @@ public partial class RCGI : Node
 	/// camera - as a translucent box with solid edges, one colour per level: finest cyan, then yellow,
 	/// magenta, green... In the game and the editor preview.
 	[Export] public bool ShowCameraVolumes;
+	/// Shows the frame rate in the top right corner of the game window (not in the editor), refreshed
+	/// every 100 ms.
+	[Export] public bool ShowFps;
 	/// Prints info to the console: scene and probe counts, memory use, streaming, editor preview on/off.
 	/// Off: the GI prints nothing (warnings and errors still show).
 	[Export]
@@ -2077,6 +2080,7 @@ public partial class RCGI : Node
 		UpdateScreenGi();
 		UpdateBoneBoxes();
 		UpdateVolumeDebug();
+		UpdateFps();
 		UpdateStreaming(delta);
 	}
 
@@ -2106,6 +2110,56 @@ public partial class RCGI : Node
 		}
 		if (_volumeDebug != null && _volumeDebug.IsNodeReady())
 			_volumeDebug.Visible = ShowCameraVolumes;
+	}
+
+	private CanvasLayer _fpsLayer;
+	private Label _fpsLabel;
+	private int _fpsFrames;
+	private long _fpsTicks;
+
+	private void UpdateFps()
+	{
+		if (Engine.IsEditorHint())
+			return;
+		if (ShowFps && _fpsLayer == null)
+		{
+			_fpsLayer = new CanvasLayer { Name = "Fps", Layer = 128 };
+			_fpsLabel = new Label
+			{
+				HorizontalAlignment = HorizontalAlignment.Right,
+				AnchorLeft = 1f,
+				AnchorRight = 1f,
+				OffsetLeft = -200f,
+				OffsetRight = -8f,
+				OffsetTop = 4f,
+				GrowHorizontal = Control.GrowDirection.Begin,
+				MouseFilter = Control.MouseFilterEnum.Ignore,
+			};
+			_fpsLabel.AddThemeFontSizeOverride("font_size", 20);
+			_fpsLabel.AddThemeColorOverride("font_outline_color", Colors.Black);
+			_fpsLabel.AddThemeConstantOverride("outline_size", 6);
+			_fpsLayer.AddChild(_fpsLabel);
+			AddChild(_fpsLayer, false, InternalMode.Back); // never saved, not in the scene dock
+		}
+		if (_fpsLayer == null)
+			return;
+		_fpsLayer.Visible = ShowFps;
+		// Refreshed every 100 ms: the average rate of the frames since the last refresh.
+		long now = System.Diagnostics.Stopwatch.GetTimestamp();
+		if (!ShowFps || _fpsTicks == 0)
+		{
+			_fpsTicks = ShowFps ? now : 0;
+			_fpsFrames = 0;
+			return;
+		}
+		_fpsFrames++;
+		long elapsed = now - _fpsTicks;
+		if (elapsed < System.Diagnostics.Stopwatch.Frequency / 10)
+			return;
+		double fps = _fpsFrames * (double)System.Diagnostics.Stopwatch.Frequency / elapsed;
+		_fpsLabel.Text = $"{fps:0} fps";
+		_fpsTicks = now;
+		_fpsFrames = 0;
 	}
 
 	// ---------------------------------------------------------------- contact shadows
