@@ -87,8 +87,9 @@ public partial class RCGIManager : Node
 	public float SmallObjectSize { get => Scene?.SmallObjectSize ?? 2.5f; set { if (Scene != null) Scene.SmallObjectSize = value; } }
 	public float SmallObjectReach { get => Scene?.SmallObjectReach ?? 12f; set { if (Scene != null) Scene.SmallObjectReach = value; } }
 	public int MergeBudget { get => Scene?.MergeBudget ?? 500_000; set { if (Scene != null) Scene.MergeBudget = value; } }
-	public int SkeletonMeshRayBudget { get => Scene?.SkeletonMeshRayBudget ?? 150_000; set { if (Scene != null) Scene.SkeletonMeshRayBudget = value; } }
-	public int SkeletonMeshMergeBudget { get => Scene?.SkeletonMeshMergeBudget ?? 150_000; set { if (Scene != null) Scene.SkeletonMeshMergeBudget = value; } }
+	public int SkeletonMeshRayBudget { get => Scene?.SkeletonMeshRayBudget ?? 300_000; set { if (Scene != null) Scene.SkeletonMeshRayBudget = value; } }
+	public int SkeletonMeshMergeBudget { get => Scene?.SkeletonMeshMergeBudget ?? 300_000; set { if (Scene != null) Scene.SkeletonMeshMergeBudget = value; } }
+	public float MovingUpdateRate { get => Scene?.MovingUpdateRate ?? 30f; set { if (Scene != null) Scene.MovingUpdateRate = value; } }
 	public float RelightCost { get => Scene?.RelightCost ?? 0.6f; set { if (Scene != null) Scene.RelightCost = value; } }
 	public float BounceCost { get => Scene?.BounceCost ?? 0.3f; set { if (Scene != null) Scene.BounceCost = value; } }
 	public float BackfaceThreshold { get => Scene?.BackfaceThreshold ?? 0.25f; set { if (Scene != null) Scene.BackfaceThreshold = value; } }
@@ -264,14 +265,15 @@ public partial class RCGIManager : Node
 		public ulong MergedFrame; // last frame its merge (and at level 0 its irradiance update) ran
 		public Brick[] Neighbours; // the 3x3x3 bricks around it by position (null = rebuild; NeighbourIndex)
 		public bool Added; // added while running (AddBrick), not at load
-		// Skeleton mesh work (SkeletonMeshRayBudget / SkeletonMeshMergeBudget): OtherWork = something besides
-		// skeleton meshes asked this brick for its next update (load, static changes, wakes and merges from
-		// such updates; cleared when that update runs); SkelSource = its last update was skeleton mesh work
-		// only, so the wakes and merges it causes are too.
-		public bool OtherWork = true, SkelSource;
-		public bool SkelChanged; // Changed by a skeleton mesh (settles in MovingSettleUpdates unless also StaticChange)
-		public bool MovingChanged; // Changed by a moving light (rcgi_dynamic): settles in MovingSettleUpdates too
-		public ulong MovingFrame; // last frame a skeleton mesh's change reached it (marked, merged from, woken by): ReadBrickChanges
+		// Moving work (things that move: skeleton meshes, moving objects, moving lights; paced by
+		// MovingUpdateRate): OtherWork = something else asked this brick for its next update (load, static
+		// changes, wakes and merges from such updates; cleared when that update runs); MovingSource = its
+		// last update was moving work only, so the wakes and merges it causes are too. MoverWork /
+		// MoverSource: the same for moving objects and lights - moving work without them is skeleton meshes'
+		// alone, which also stays within SkeletonMeshRayBudget / SkeletonMeshMergeBudget.
+		public bool OtherWork = true, MovingSource, MoverWork, MoverSource;
+		public bool MovingChanged; // Changed by something moving (settles in MovingSettleUpdates unless also StaticChange)
+		public ulong MovingFrame; // last frame a moving thing's change reached it (marked, merged from, woken by): ReadBrickChanges
 		public bool Changed; // something near it changed: update first
 		public int Pending; // bounce generations still to run (0 = asleep, when SleepWhenSettled)
 		public int Level0Slot = -1; // level 0: index in _level0Bricks / the brick change buffer
@@ -284,6 +286,14 @@ public partial class RCGIManager : Node
 		public float CamDist;
 		public int Stamp; // de-duplication in hash queries
 		public bool StaticChange; // changed by something static (door, lamp, setting): full SettleUpdates
+		// New ground of a camera-following region (ScrollEntry): its light is filled in, the world didn't
+		// change. For 2 s (ScrollSettleTicks; from scrolling in, or its probes coming on) its bounce wakes reach
+		// only other new ground (IsScrollNew); a real change here (MarkBrick) ends it.
+		public bool ScrollNew;
+		public long ScrollTicks; // when it last became new ground (Stopwatch)
+		// RealChain: its last trace was part of a real change's bounce (StaticChange, or woken by such a trace -
+		// RealWoken): while a camera volume scrolls, only those keep settling past SettleUpdates (ReadBrickChanges).
+		public bool RealChain, RealWoken;
 	}
 
 
@@ -309,7 +319,7 @@ public partial class RCGIManager : Node
 
 	// Merge-mask (links + parallax) refresh queues, one per non-top entry (null for top entries).
 	private Queue<int>[] _maskQueue = [];
-	private bool[][] _maskPending = [];
+	private byte[][] _maskPending = []; // per probe: MaskQueued / MaskQueuedMoving, 0 = not queued
 	private ulong _frame;
 
 	// Update bricks (4x4x4 probe blocks per entry, listing only active probes).
@@ -541,13 +551,13 @@ public partial class RCGIManager : Node
 
 		_brickOfProbe = null; // a previous start's bricks; the new ones come from BuildBricks
 		_maskQueue = new Queue<int>[_entries.Length];
-		_maskPending = new bool[_entries.Length][];
+		_maskPending = new byte[_entries.Length][];
 		for (int e = 0; e < _entries.Length; e++)
 		{
 			if (_entries[e].IsTop)
 				continue;
 			_maskQueue[e] = new Queue<int>();
-			_maskPending[e] = new bool[_entries[e].ProbeCount];
+			_maskPending[e] = new byte[_entries[e].ProbeCount];
 			for (int i = 0; i < _entries[e].ProbeCount; i++)
 				EnqueueMask(e, i);
 		}
@@ -1012,7 +1022,7 @@ public partial class RCGIManager : Node
 				if (_brickOfProbe[e][p] != null)
 					kept.Enqueue(p);
 				else
-					_maskPending[e][p] = false;
+					_maskPending[e][p] = 0;
 			_maskQueue[e] = kept;
 		}
 		// Every level-0 brick's bounce wake list now, in parallel: built on first use they cost a few ms
@@ -1118,6 +1128,13 @@ public partial class RCGIManager : Node
 			Mode = ModeFull,
 			Added = true,
 		};
+		// In a camera-following region it's new ground the scroll reached (Brick.ScrollNew); a geometry
+		// change placed here marks it as one (ApplyRePlace).
+		if (_regions.Exists(r => r.Scrolls && ei >= r.FirstEntry && ei < r.FirstEntry + Cascades))
+		{
+			b.ScrollNew = true;
+			b.ScrollTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+		}
 		Vector3I nb = e.BrickCounts;
 		_brickTable[e.BrickOffset + coord.X + nb.X * (coord.Y + nb.Y * coord.Z)] = (uint)rayStart;
 		_bricks.Add(b);
@@ -1407,7 +1424,10 @@ public partial class RCGIManager : Node
 
 	// ---------------------------------------------------------------- merge masks
 
-	private void EnqueueMask(int e, int probe)
+	private const byte MaskQueued = 1, MaskQueuedMoving = 2; // _maskPending
+
+	/// moving: only for something still moving (its brick's re-merge is moving work, MovingUpdateRate).
+	private void EnqueueMask(int e, int probe, bool moving = false)
 	{
 		Entry entry = _entries[e];
 		if (entry.IsTop)
@@ -1416,15 +1436,19 @@ public partial class RCGIManager : Node
 			return; // its brick was dropped (no rays)
 		if (entry.Level == 0 && _probeData[(entry.PdOffset + probe) * 4 + 3] < 0.5f)
 			return; // disabled level-0 probe: never merged
-		if (_maskPending[e][probe])
+		if (_maskPending[e][probe] != 0)
+		{
+			if (!moving)
+				_maskPending[e][probe] = MaskQueued; // something static wants it too
 			return;
-		_maskPending[e][probe] = true;
+		}
+		_maskPending[e][probe] = moving ? MaskQueuedMoving : MaskQueued;
 		_maskQueue[e].Enqueue(probe);
 	}
 
 	/// Re-queue merge masks whose segments could cross `changed`: probe-to-upper-probe segments reach
 	/// ~1.75 upper spacings, parallax segments sit at the entry's interval end (t_end) from the probe.
-	private void EnqueueMaskRegion(Aabb changed)
+	private void EnqueueMaskRegion(Aabb changed, bool moving = false)
 	{
 		for (int ei = 0; ei < _entries.Length; ei++)
 		{
@@ -1433,7 +1457,7 @@ public partial class RCGIManager : Node
 				continue;
 			float margin = e.TEnd + _entries[e.Upper].Spacing * 1.75f + (e.Level == 0 ? e.Spacing * MaxRelocation : 0f);
 			int entryIndex = ei;
-			GridRange(e, changed.Grow(margin), i => EnqueueMask(entryIndex, i));
+			GridRange(e, changed.Grow(margin), i => EnqueueMask(entryIndex, i, moving));
 		}
 	}
 
@@ -1454,13 +1478,21 @@ public partial class RCGIManager : Node
 			while (_maskQueue[e].Count > 0 && budget >= dirs)
 			{
 				int probe = _maskQueue[e].Dequeue();
-				_maskPending[e][probe] = false;
+				bool ownerMoving = _maskPending[e][probe] == MaskQueuedMoving;
+				_maskPending[e][probe] = 0;
 				// New masks change this probe's merge: re-merge its brick this frame (masks run first).
+				// Masks queued for something still moving: that re-merge is moving work (paced).
 				Brick owner = _brickOfProbe[e][probe];
 				if (owner != null)
 				{
 					owner.MergeGen = Math.Max(owner.MergeGen, 1);
-					owner.OtherWork = true;
+					if (ownerMoving)
+					{
+						owner.MovingFrame = _frame;
+						owner.MoverWork = true;
+					}
+					else
+						owner.OtherWork = true;
 				}
 					_mergePending = true;
 				list.Add(probe);
@@ -1888,10 +1920,20 @@ public partial class RCGIManager : Node
 				EnqueueMask(e, i);
 			}
 			// Their rays start somewhere else now: the bricks whose probes changed (all a skeleton mesh zone
-			// changes), and around a geometry change everything that sees it (below, once).
+			// changes), and around a geometry change everything that sees it (below, once). Around something
+			// still moving that's moving work (paced; it's placed again as it goes, and once it stops).
+			bool moving = MovingRePlace(changed);
 			foreach (Brick b in touched)
 				if (b != null)
-					MarkBrick(b, ModeFull);
+				{
+					bool near = moving || NearMoving(b.Bounds);
+					long now = System.Diagnostics.Stopwatch.GetTimestamp();
+					_markingScroll = IsScrollNew(b, now) && !near; // new ground's probes coming on
+					if (_markingScroll)
+						b.ScrollTicks = now;
+					MarkBrick(b, ModeFull, near);
+					_markingScroll = false;
+				}
 			_rpMoved += movedCount;
 			_rpOn += onCount;
 			_rpOff += offCount;
@@ -1901,7 +1943,10 @@ public partial class RCGIManager : Node
 		{
 			foreach (var (area, geometry) in changed)
 				if (geometry)
-					MarkChanged(area, ModeFull);
+				{
+					bool moving = NearMoving(area);
+					MarkChanged(area, ModeFull, moving ? ChangeReach(area) : float.PositiveInfinity, moving);
+				}
 			if (_rpMoved + _rpOn + _rpOff > 0)
 				RCGILog.Info($"RC: probes re-placed around a change: {_rpMoved} moved, {_rpOn} on, {_rpOff} off" +
 					(_rpBricks > 0 ? $", {_rpBricks} bricks added" : "") + (_replaceCancel ? " (cancelled: the camera left)" : ""));
@@ -2184,9 +2229,11 @@ public partial class RCGIManager : Node
 		public bool GiPending, MasksPending;
 		public Aabb GiAt, MasksAt; // its bounds at the last hand-over
 		public bool Seen;
+		public long SeenTicks; // Stopwatch time it was last seen moving
 	}
 
 	private const float GiStep = 0.05f, MaskStep = 0.25f; // m
+	private const double StopTime = 0.1; // s
 	private readonly Dictionary<Node, Moving> _moving = [];
 	private readonly Dictionary<Node, Aabb> _slidingByNode = [], _slidingNow = [];
 	private readonly List<Node> _stopped = [];
@@ -2205,48 +2252,82 @@ public partial class RCGIManager : Node
 			mv.GiPending = mv.MasksPending = true;
 			if (started || Shift(mv.GiAt, now) >= GiStep)
 			{
-				FlushGi(mv);
+				FlushGi(mv, moving: true);
 				mv.GiAt = now;
 			}
 			if (started || Shift(mv.MasksAt, now) >= MaskStep)
 			{
-				FlushMasks(mv);
+				FlushMasks(mv, moving: true);
 				mv.MasksAt = now;
 			}
 		}
 		_stopped.Clear();
+		long ticks = System.Diagnostics.Stopwatch.GetTimestamp();
 		foreach (var (node, mv) in _moving)
 		{
 			if (mv.Seen)
 			{
 				mv.Seen = false;
+				mv.SeenTicks = ticks;
 				continue;
 			}
-			FlushGi(mv); // stopped: catch up with where it ended
-			FlushMasks(mv);
+			// Stopped only after StopTime unmoved: GI frames can outpace the game's (two of them between
+			// two moves), and a false stop did the whole catch-up, at full reach, every time.
+			if (ticks - mv.SeenTicks < StopTime * System.Diagnostics.Stopwatch.Frequency)
+				continue;
+			FlushGi(mv, moving: false); // stopped: catch up with where it ended, at once
+			FlushMasks(mv, moving: false);
 			_stopped.Add(node);
 		}
 		foreach (Node node in _stopped)
 			_moving.Remove(node);
 	}
 
-	private void FlushGi(Moving mv)
+	/// moving: it's still on its way (moving work, paced); false: where it ended (static, at once).
+	private void FlushGi(Moving mv, bool moving)
 	{
 		if (!mv.GiPending)
 			return;
 		mv.GiPending = false;
 		float reach = ChangeReach(mv.Gi);
-		MarkChanged(mv.Gi, ModeFull, reach);
-		MarkShadowsChanged(mv.Gi, reach);
+		MarkChanged(mv.Gi, ModeFull, reach, moving);
+		MarkShadowsChanged(mv.Gi, reach, moving);
 	}
 
-	private void FlushMasks(Moving mv)
+	/// Whether a re-place only follows things still moving (every geometry change it covers touches one).
+	private bool MovingRePlace(List<(Aabb Box, bool Geometry)> changed)
+	{
+		if (_moving.Count == 0)
+			return false;
+		bool any = false;
+		foreach (var (area, geometry) in changed)
+		{
+			if (!geometry)
+				continue;
+			if (!NearMoving(area))
+				return false;
+			any = true;
+		}
+		return any;
+	}
+
+	/// Whether `area` touches something still moving (UpdateMoving): work there is redone as it moves on.
+	private bool NearMoving(Aabb area)
+	{
+		foreach (Moving mv in _moving.Values)
+			if (mv.GiAt.Grow(MaskStep).Intersects(area))
+				return true;
+		return false;
+	}
+
+	/// moving: as FlushGi.
+	private void FlushMasks(Moving mv, bool moving)
 	{
 		if (!mv.MasksPending)
 			return;
 		mv.MasksPending = false;
 		EnqueueVisibilityRegion(mv.Masks);
-		EnqueueMaskRegion(mv.Masks);
+		EnqueueMaskRegion(mv.Masks, moving);
 	}
 
 	/// How far a box moved: the largest change of any face.
@@ -2561,38 +2642,61 @@ public partial class RCGIManager : Node
 			MarkBrick(b, mode);
 	}
 
-	/// What changed it decides how far its bounce settles: a skeleton mesh (_markingSkeletonMesh) or a
-	/// moving light (`moving`) MovingSettleUpdates, anything else (static) SettleUpdates.
+	/// What changed it decides how its update is paced and how far its bounce settles: something moving
+	/// (a skeleton mesh - _markingSkeletonMesh -, a moving object or light - `moving`) is moving work
+	/// (MovingUpdateRate) settling in MovingSettleUpdates, anything else (static) SettleUpdates.
 	private void MarkBrick(Brick b, int mode, bool moving = false)
 	{
-		if (_markingSkeletonMesh)
+		if (_markingScroll)
+			b.OtherWork = true; // static-paced, but not a change anyone else sees (Brick.ScrollNew)
+		else if (_markingSkeletonMesh || moving)
 		{
-			b.SkelChanged = true;
+			b.MovingChanged = true;
 			b.MovingFrame = _frame;
+			b.MoverWork |= moving;
 		}
 		else
 		{
 			b.OtherWork = true;
-			if (moving)
-			{
-				b.MovingChanged = true;
-				b.MovingFrame = _frame;
-			}
-			else
-				b.StaticChange = true;
+			b.StaticChange = true;
+			b.ScrollNew = false;
 		}
 		b.Changed = true;
 		b.Mode = Math.Min(b.Mode, mode); // lower mode = more work, covers the cheaper ones
 	}
 
 	private bool _markingSkeletonMesh; // MarkBrick calls come from a skeleton mesh (DetectGeometryChanges)
+	private bool _markingScroll; // MarkBrick calls fill in a scrolled region's new ground (Brick.ScrollNew)
 
-	/// b's pending work only comes from skeleton meshes (nothing static mixed in): it falls under
-	/// SkeletonMeshRayBudget / SkeletonMeshMergeBudget.
-	private static bool SkeletonMeshWork(Brick b) => !b.StaticChange && !b.EmitterDirty
+	/// b's pending work only comes from things that move (nothing static mixed in): it runs on
+	/// MovingUpdateRate's updates (and if only skeleton meshes asked for it, !MoverWork, within
+	/// SkeletonMeshRayBudget / SkeletonMeshMergeBudget).
+	private static bool MovingWork(Brick b) => !b.StaticChange && !b.EmitterDirty
 		// A changed brick: what changed it decides (bounce work also pending rides along, the same trace
 		// refreshes it). Otherwise (bounce wake / re-merge only): where that came from.
-		&& (b.Changed ? b.SkelChanged : !b.OtherWork);
+		&& (b.Changed ? b.MovingChanged : !b.OtherWork);
+
+	// MovingUpdateRate: whether this frame runs moving work (MovingTurn), and the updates owed so far.
+	private bool _movingTurn = true;
+	private double _movingDue = 1;
+	private long _movingTicks;
+
+	/// Whether this frame is one of MovingUpdateRate's updates: owed updates accumulate with time (at most
+	/// one in reserve, so a hitch doesn't make a burst), and a frame with one owed takes it.
+	private bool MovingTurn()
+	{
+		long now = System.Diagnostics.Stopwatch.GetTimestamp();
+		double dt = _movingTicks == 0 ? 0 : (now - _movingTicks) / (double)System.Diagnostics.Stopwatch.Frequency;
+		_movingTicks = now;
+		float rate = MovingUpdateRate;
+		if (rate <= 0f)
+			return true;
+		_movingDue = Math.Min(_movingDue + dt * rate, 2.0);
+		if (_movingDue < 1.0)
+			return false;
+		_movingDue -= 1.0;
+		return true;
+	}
 
 	private static float AabbDistance(Aabb a, Aabb b)
 	{
@@ -2613,17 +2717,29 @@ public partial class RCGIManager : Node
 			_wakeListDistance = reach;
 		}
 		source.Wakes ??= BuildWakeList(source, reach);
+		long now = System.Diagnostics.Stopwatch.GetTimestamp();
+		bool fromNew = IsScrollNew(source, now);
 		foreach (Brick b in source.Wakes)
 		{
-			if (!source.SkelSource)
+			// New ground converging wakes only new ground: the light it fills in was there before (coarser),
+			// and waking everything around every scroll step kept the whole camera volume re-tracing.
+			if (fromNew && !IsScrollNew(b, now))
+				continue;
+			if (!source.MovingSource)
 				b.OtherWork = true;
 			else
 				b.MovingFrame = _frame;
+			b.MoverWork |= source.MoverSource;
+			b.RealWoken |= source.RealChain;
 			b.Pending = Math.Max(b.Pending, gen);
 		}
 	}
 
 	private readonly List<Brick> _needWakes = [];
+
+	/// How long new ground of a scrolled camera volume counts as filling in (Brick.ScrollNew).
+	private static readonly long ScrollSettleTicks = System.Diagnostics.Stopwatch.Frequency * 2;
+	private static bool IsScrollNew(Brick b, long now) => b.ScrollNew && now - b.ScrollTicks < ScrollSettleTicks;
 
 	/// Wake lists the bounce wake-ups after this frame's traces will need, built together in parallel
 	/// (after a scroll dozens are missing at once; one by one they cost ~0.1 ms each on the main thread).
@@ -2664,10 +2780,11 @@ public partial class RCGIManager : Node
 		{
 			foreach (Brick lower in b.Below)
 			{
-				if (!b.SkelSource)
+				if (!b.MovingSource)
 					lower.OtherWork = true;
 				else
 					lower.MovingFrame = _frame;
+				lower.MoverWork |= b.MoverSource;
 				lower.MergeGen = Math.Max(lower.MergeGen, Math.Max(gen, 1));
 				_mergePending = true;
 			}
@@ -2746,7 +2863,7 @@ public partial class RCGIManager : Node
 				// that lasts (a door sliding), coarse levels - whose rays reach everything - would
 				// otherwise re-trace every frame and re-merge their whole region below.
 				if (!everTraced || age >= period)
-					candidates.Add((1e9f - b.CamDist + (SkeletonMeshWork(b) ? age * MergeAgeing : 0f), b));
+					candidates.Add((1e9f - b.CamDist + (MovingWork(b) ? age * MergeAgeing : 0f), b));
 				continue;
 			}
 			if (age >= period)
@@ -2773,6 +2890,7 @@ public partial class RCGIManager : Node
 		float[] modeCost = { 1f, Mathf.Clamp(RelightCost, 0.05f, 1f), Mathf.Clamp(BounceCost, 0.05f, 1f) };
 		var modeRays = new long[ModeCount];
 		double budget = Math.Max(RayBudget, 1), spent = 0;
+		_movingTurn = MovingTurn();
 		double skelBudget = Math.Max(SkeletonMeshRayBudget, 1), skelSpent = 0;
 		int waiting = 0;
 		foreach (var (_, b) in candidates)
@@ -2780,27 +2898,35 @@ public partial class RCGIManager : Node
 			// Unchanged bricks (bounce generations / periodic refresh) only need the bounce lookup.
 			int mode = b.Changed ? b.Mode : ModeBounce;
 			double cost = b.Cost * modeCost[mode];
+			bool moving = MovingWork(b), skelMesh = moving && !b.MoverWork;
+			// Moving work waits for MovingUpdateRate's next update; skeleton meshes' also for the next one
+			// once this one's SkeletonMeshRayBudget is spent. Not counted in BricksWaiting: it never empties
+			// while things move.
+			if (moving && !_movingTurn)
+				continue;
+			if (skelMesh && skelSpent + cost > skelBudget && skelSpent > 0)
+				continue;
 			if (spent + cost > budget && spent > 0)
 			{
 				waiting++;
 				continue; // doesn't fit this frame; a smaller brick further down still might
 			}
-			if (SkeletonMeshWork(b))
-			{
-				if (skelSpent + cost > skelBudget && skelSpent > 0)
-					continue; // waits for a later frame (not counted in BricksWaiting: it never empties while they move)
+			if (skelMesh)
 				skelSpent += cost;
-			}
 			traced[mode * n + b.Entry].Add(b);
 			spent += cost;
 			modeRays[mode] += b.Cost;
-			// A change that only came from skeleton meshes / moving lights (smoothed) settles in fewer generations.
-			bool skelMesh = SkeletonMeshWork(b);
-			b.SkelSource = skelMesh;
-			b.OtherWork = false; // its pending work is consumed by this update (traced bricks also merge now)
-			// The change's own source decides how far its bounce settles, whatever else was pending here.
-			int settle = !b.StaticChange && (b.SkelChanged || b.MovingChanged) ? MovingSettleUpdates : SettleUpdates;
-			b.SkelChanged = b.MovingChanged = false;
+			b.MovingSource = moving;
+			b.MoverSource = moving && b.MoverWork;
+			b.OtherWork = b.MoverWork = false; // its pending work is consumed by this update (traced bricks also merge now)
+			// The change's own source decides how far its bounce settles, whatever else was pending here: one
+			// that only came from moving things settles in fewer generations.
+			int settle = !b.StaticChange && b.MovingChanged ? MovingSettleUpdates : SettleUpdates;
+			// A coarse level's new ground (marked by nothing but the scroll): its generations would pass down
+			// as the finer levels' MergeGen and start bounce waves wherever one is traced; it changed nothing.
+			if (b.ScrollNew && b.Changed && !b.StaticChange && !b.MovingChanged && _entries[b.Entry].Level > 0)
+				settle = 1;
+			b.MovingChanged = false;
 			b.UpdateGen = b.Changed ? Math.Max(settle, b.Pending) : b.Pending;
 			b.StaticChange = false;
 			b.Pending = 0;
@@ -2808,6 +2934,8 @@ public partial class RCGIManager : Node
 			b.Mode = ModeBounce;
 			b.LastUpdate = _frame;
 			b.TracedFrame = _frame;
+			b.RealChain = b.StaticChange || b.RealWoken;
+			b.RealWoken = false;
 			if (mode != ModeBounce)
 				b.RelitFrame = _frame;
 		}
@@ -2827,7 +2955,7 @@ public partial class RCGIManager : Node
 			_mergePending = false; // set again by whatever flags a re-merge from here on
 			PrepareWakeLists();
 			ScheduleMerges(merged);
-			if (MergesWaiting > 0 || _skeletonMeshMergesWaiting > 0)
+			if (MergesWaiting > 0 || _movingMergesWaiting > 0)
 				_mergePending = true;
 		}
 		else
@@ -2962,7 +3090,7 @@ public partial class RCGIManager : Node
 
 	private readonly List<(float Score, Brick B)> _candidates = [];
 	private bool _mergePending = true; // some brick may have MergeGen > 0
-	private int _skeletonMeshMergesWaiting; // re-merges held back by SkeletonMeshMergeBudget
+	private int _movingMergesWaiting; // re-merges held back for MovingUpdateRate / SkeletonMeshMergeBudget
 	private int[] _levelInterval = [];
 	private Vector3 _cam;
 	private List<Brick>[] _tracedBricks = [], _mergedBricks = [];
@@ -2977,7 +3105,7 @@ public partial class RCGIManager : Node
 	{
 		long budget = Math.Max(MergeBudget, 0), merges = 0;
 		long skelBudget = Math.Max(SkeletonMeshMergeBudget, 1), skelMerges = 0;
-		int waiting = 0, skelWaiting = 0;
+		int waiting = 0, movingWaiting = 0;
 		var due = new List<Brick>();
 		for (int level = Cascades - 1; level >= 0; level--)
 		{
@@ -3010,19 +3138,22 @@ public partial class RCGIManager : Node
 			bool any = false;
 			foreach (Brick b in due)
 			{
+				// Moving things' re-merges (mostly easing their light in) run on MovingUpdateRate's updates,
+				// skeleton meshes' within their own budget. Not in MergesWaiting (Warm): it never empties while
+				// they move.
+				bool moving = MovingWork(b), skelMesh = moving && !b.MoverWork;
+				if (moving && (!_movingTurn || (skelMesh && skelMerges > 0 && skelMerges + b.Cost > skelBudget)))
+				{
+					if (_movingTurn)
+						b.MergeWait++;
+					movingWaiting++;
+					continue;
+				}
 				// At least one per level each frame, even a brick costing more than the whole budget.
 				if (any && merges + b.Cost > budget)
 				{
 					b.MergeWait++;
 					waiting++;
-					continue;
-				}
-				// Skeleton meshes' re-merges (mostly easing their smoothed light in) have their own budget.
-				bool skelMesh = SkeletonMeshWork(b);
-				if (skelMesh && skelMerges > 0 && skelMerges + b.Cost > skelBudget)
-				{
-					b.MergeWait++;
-					skelWaiting++; // not in MergesWaiting (Warm): it never empties while they move
 					continue;
 				}
 				if (skelMesh)
@@ -3032,15 +3163,16 @@ public partial class RCGIManager : Node
 				merges += b.Cost;
 				int gen = b.MergeGen;
 				b.MergeGen = 0;
-				b.SkelSource = skelMesh;
-				b.OtherWork = false; // consumed by this re-merge
+				b.MovingSource = moving;
+				b.MoverSource = moving && b.MoverWork;
+				b.OtherWork = b.MoverWork = false; // consumed by this re-merge
 				merged[b.Entry].Add(b);
 				Propagate(b, gen, traced: false);
 			}
 		}
 		RaysMergedPerFrame = merges;
 		MergesWaiting = waiting;
-		_skeletonMeshMergesWaiting = skelWaiting;
+		_movingMergesWaiting = movingWaiting;
 	}
 
 	// ---------------------------------------------------------------- GPU (render thread)
@@ -3598,6 +3730,7 @@ public partial class RCGIManager : Node
 			return;
 		uint limit = (uint)Mathf.Clamp(threshold * 65535f, 1f, 65535f);
 		int n = Math.Min(_level0Bricks.Count, read.Data.Length / 4);
+		bool scrolling = System.Diagnostics.Stopwatch.GetTimestamp() - _lastScrollTicks < ScrollSettleTicks;
 		_settling.Clear();
 		for (int i = 0; i < n; i++)
 		{
@@ -3606,7 +3739,13 @@ public partial class RCGIManager : Node
 				continue; // its region was removed
 			// Skeleton meshes' (and smoothed) changes are left to their own settling: an animating one keeps
 			// its light changing, and waking around it would keep the whole neighbourhood re-tracing.
-			if (BinaryPrimitives.ReadUInt32LittleEndian(read.Data.AsSpan(i * 4)) > limit && b.MovingFrame + MovingSettleFrames < read.From)
+			bool moved = BinaryPrimitives.ReadUInt32LittleEndian(read.Data.AsSpan(i * 4)) > limit;
+			// While a camera volume scrolls, light everywhere shifts a little (finer / coarser levels take over
+			// where it samples): only a real change's bounce, traced in the window, keeps settling - otherwise
+			// every brick looked unsettled and woke everything around it for as long as the camera moved.
+			if (moved && scrolling && (!b.RealChain || b.TracedFrame == ulong.MaxValue || b.TracedFrame < read.From))
+				continue;
+			if (moved && b.MovingFrame + MovingSettleFrames < read.From)
 				_settling.Add(b);
 		}
 		// Their wake lists first, in parallel (after a scroll hundreds are missing at once).

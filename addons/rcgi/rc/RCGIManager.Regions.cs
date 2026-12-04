@@ -181,7 +181,7 @@ public partial class RCGIManager
 			_brickAt[ei] = [];
 			_brickOfProbe[ei] = new Brick[e.ProbeCount];
 			_maskQueue[ei] = e.IsTop ? null : new Queue<int>();
-			_maskPending[ei] = e.IsTop ? null : new bool[e.ProbeCount];
+			_maskPending[ei] = e.IsTop ? null : new byte[e.ProbeCount];
 		}
 		EnsureLinkCapacity(_linkAlloc.End);
 		EnsureTableCapacity(_tableAlloc.End);

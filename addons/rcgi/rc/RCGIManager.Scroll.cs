@@ -11,6 +11,7 @@ public partial class RCGIManager
 {
 	private bool _hasScrolling;
 	private bool _scrollTablesDirty;
+	private long _lastScrollTicks = long.MinValue / 2; // last time a level scrolled (Stopwatch; ReadBrickChanges)
 
 	/// Logical probe (0,0,0)'s world grid coords (this level's spacing) for a level of `counts` probes
 	/// centred on `center`: whole bricks, so the wrap moves by whole bricks.
@@ -81,6 +82,7 @@ public partial class RCGIManager
 			}
 			if (!moved)
 				continue;
+			_lastScrollTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 			SetScrollBounds(r);
 			RelinkRegion(r);
 			_scrollTablesDirty = true;
@@ -122,6 +124,8 @@ public partial class RCGIManager
 			if (!_brickAt[ei].TryGetValue(sb, out Brick b))
 				continue;
 			MoveInHash(b, box);
+			b.ScrollNew = true;
+			b.ScrollTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 			// Its bounce wake list is rebuilt where it is now. Other bricks' lists are left as they are
 			// (rebuilding every list near the move cost tens of ms per scroll): one near where it left may
 			// wake it needlessly, one near where it arrived doesn't wake it for bounce changes until that
@@ -146,7 +150,9 @@ public partial class RCGIManager
 			}
 			else
 			{
+				_markingScroll = true;
 				MarkBrick(b, ModeFull);
+				_markingScroll = false;
 				if (!e.IsTop)
 					foreach (int i in b.Probes)
 						EnqueueMask(ei, i); // its own merge masks, at the new place

@@ -342,9 +342,9 @@ public partial class RCGI : Node
 	/// overlap at the joints. 1 = as drawn. Changing it rebuilds the BVHs, as SkinnedTraceScale.
 	[Export(PropertyHint.Range, "0.5,1.5,0.01")] public float SkinnedTraceLength = 1f;
 	/// Skinned pieces take their bone poses every this many frames (1 = every frame). Everything traced -
-	/// GPU geometry, RC change detection, the debug view - uses the same paced transforms, so an
-	/// animated skeleton mesh wakes the GI a third as often at 3; the indirect shadow lags slightly in fast
-	/// motion.
+	/// GPU geometry, RC change detection, the debug view - uses the same paced transforms (the GI's own
+	/// updates for them are paced by MovingUpdateRate); higher = less CPU work per frame, the indirect
+	/// shadow lags slightly in fast motion.
 	[Export(PropertyHint.Range, "1,15")] public int SkinnedUpdateInterval = 3;
 	[ExportGroup("Dynamic")]
 	/// Lights flagged as moving (group "rcgi_dynamic", or metadata rcgi_dynamic = true; e.g. a flashlight) only
@@ -364,10 +364,18 @@ public partial class RCGI : Node
 	/// after a quiet spell is picked up right away. Longer = less work while things move; 0 = every frame
 	/// (as fast as the placement worker keeps up).
 	[Export(PropertyHint.Range, "0,5,0.05,or_greater,suffix:s")] public float ProbeUpdateInterval = 0.25f;
-	/// SettleUpdates for changes that only come from skeleton meshes or moving lights. 1 = only the bricks they
+	/// SettleUpdates for changes that only come from things that move (skeleton meshes, moving objects while
+	/// they move, moving lights). 1 = only the bricks they
 	/// marked update; each step more also re-lights the bricks within BounceWakeDistance of the last ones,
 	/// so with 4 an animating skeleton mesh kept the whole level re-tracing for a small indirect effect.
 	[Export(PropertyHint.Range, "1,16")] public int MovingSettleUpdates = 1;
+	/// How many times per second the GI catches up with things that move (skeleton meshes, moving objects
+	/// while they move, moving lights), each time within RayBudget / MergeBudget (skeleton meshes: within
+	/// SkeletonMeshRayBudget / SkeletonMeshMergeBudget); the frames between pay nothing for them. Their cost
+	/// per second is then the same at 60 or 600 fps instead of a fixed share of every frame. Higher = their
+	/// indirect light and shadows follow more closely, at more cost; when the game runs below this rate,
+	/// every frame updates. Where a moving object stops is caught up with at once. 0 = every frame.
+	[Export(PropertyHint.Range, "0,120,1,or_greater,suffix:Hz")] public float MovingUpdateRate = 30f;
 	/// Lighting that appears while moving - ground a camera volume scrolls onto, a volume loading in,
 	/// probes coming on around something that moved - fades in over this time (s) instead of popping:
 	/// it blends from what lit the spot before (a coarser volume, the neighbouring probes). 0 = at once.
@@ -448,14 +456,15 @@ public partial class RCGI : Node
 	/// Probe directions re-merged per frame without re-tracing (levels below updated bricks). A top-level update re-merges its whole region; this
 	/// spreads that over a few frames.
 	[Export(PropertyHint.Range, "50000,4000000,50000,or_greater")] public int MergeBudget = 500_000;
-	/// Most rays re-traced per frame for skeleton meshes, within RayBudget. An animating
-	/// skeleton mesh changes the GI around it every few frames; its updates beyond this wait (farther ones
-	/// move up the longer they wait), so it costs at most this. Doors, lamps and other changes aren't
-	/// limited by it.
-	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int SkeletonMeshRayBudget = 150_000;
-	/// Most probe directions re-merged per frame for skeleton meshes, within MergeBudget (their changes
-	/// re-merging into the levels below); beyond this they take more frames instead.
-	[Export(PropertyHint.Range, "10000,1000000,10000,or_greater")] public int SkeletonMeshMergeBudget = 150_000;
+	/// Most rays re-traced for skeleton meshes per MovingUpdateRate update, within RayBudget. An animating
+	/// skeleton mesh changes the GI around it all the time; its updates beyond this wait for the next one
+	/// (farther ones move up the longer they wait), so it costs at most this, MovingUpdateRate times per
+	/// second. Moving objects and lights use RayBudget on those updates; doors stopping, lamps switching and
+	/// other changes aren't paced.
+	[Export(PropertyHint.Range, "10000,2000000,10000,or_greater")] public int SkeletonMeshRayBudget = 300_000;
+	/// Most probe directions re-merged for skeleton meshes per MovingUpdateRate update, within MergeBudget
+	/// (their changes re-merging into the levels below); beyond this they take more updates instead.
+	[Export(PropertyHint.Range, "10000,2000000,10000,or_greater")] public int SkeletonMeshMergeBudget = 300_000;
 	/// Level-0 probes "Generate GI volumes" aims for (over all the rooms it makes);
 	/// probe spacing follows from the volume (never below 0.25 m). Set by Quality.
 	[Export(PropertyHint.Range, "5000,500000,5000,or_greater")] public int AutoProbeBudget = 60000;
