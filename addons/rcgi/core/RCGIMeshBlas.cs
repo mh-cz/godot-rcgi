@@ -119,8 +119,9 @@ public sealed class RCGIMeshBlas
 	/// keepEvery > 1: only every keepEvery-th pair of triangles (hair cards are quads), for RCGI.ReflectionHairReduction.
 	/// pieceScale: each piece's triangles scaled about the piece's centre in its own space (y = along the
 	/// bone) before its BVH is built, for RCGI.SkinnedTraceScale / SkinnedTraceLength.
-	/// jointShare > 0: a triangle also goes to every other bind carrying at least this share of its weight
-	/// (joint regions in both pieces, so bending doesn't open gaps), for RCGI.SkinnedJointOverlap.
+	/// jointShare > 0: a triangle with at least this share of its weight on another piece's bind also goes to
+	/// a joint piece of those two pieces (JointInfo), which follows a blend of both bones (joint regions bend
+	/// with the joint instead of leaving gaps), for RCGI.SkinnedJointOverlap. Joint pieces have negative keys.
 	public static Job StartSkinned(Mesh mesh, int surface, PieceMapper mapPieces, int keepEvery = 1, Vector3? pieceScale = null,
 		float jointShare = 0f)
 	{
@@ -155,7 +156,7 @@ public sealed class RCGIMeshBlas
 
 		var byBind = new Dictionary<int, List<Tri>>();
 		// Joint triangles also given to a second bind (jointShare): (that bind, the triangle's own bind, triangle).
-		var extra = new List<(int Bind, int Main, Tri T)>();
+		var extra = new List<(int Bind, int Main, float Share, float MainShare, Tri T)>();
 		// Per triangle: total weight per bind over its 3 vertices (at most 3 * per distinct binds; small
 		// arrays instead of a dictionary - this runs for every triangle of the skeleton mesh).
 		var scoreBind = new int[3 * per];
@@ -203,7 +204,7 @@ public sealed class RCGIMeshBlas
 					total += scoreWeight[j];
 				for (int j = 0; j < n; j++)
 					if (scoreBind[j] != bind && scoreWeight[j] >= jointShare * total)
-						extra.Add((scoreBind[j], bind, t));
+						extra.Add((scoreBind[j], bind, scoreWeight[j] / total, best / total, t));
 			}
 		}
 
@@ -231,27 +232,63 @@ public sealed class RCGIMeshBlas
 				pieceTris.Add(mirrored ? moved.Flipped() : moved);
 			}
 		}
-		// Joint triangles into their second bind's piece too (in that piece's space), unless it is the same piece.
-		foreach (var (bind, main, t0) in extra)
+		// Joint triangles also into a joint piece of their two pieces (A = the lower bone), in A's space. Its
+		// blend is the triangles' mean share of B (of A + B): a rigid copy on either bone alone would stick
+		// out when the joint bends far from the bind pose (a T-pose shoulder with the arm down).
+		var byJoint = new Dictionary<(int A, int B), (List<Tri> Tris, Transform3D SpaceA, Transform3D SpaceB, double BlendSum)>();
+		foreach (var (bind, main, share, mainShare, t0) in extra)
 		{
-			if (!plan.TryGetValue(bind, out var target) || !plan.TryGetValue(main, out var own) || own.Piece == target.Piece)
+			if (!plan.TryGetValue(bind, out var other) || !plan.TryGetValue(main, out var own) || own.Piece == other.Piece)
 				continue;
-			Transform3D bp = target.Space;
-			Tri moved = t0.Transformed(bp);
-			if (!byPiece.TryGetValue(target.Piece, out List<Tri> pieceTris))
-				byPiece[target.Piece] = pieceTris = [];
-			pieceTris.Add(bp.Basis.Determinant() < 0f ? moved.Flipped() : moved);
+			bool ownIsA = own.Piece < other.Piece;
+			var (a, b) = ownIsA ? (own, other) : (other, own);
+			float shareB = ownIsA ? share : mainShare;
+			if (!byJoint.TryGetValue((a.Piece, b.Piece), out var joint))
+				joint = ([], a.Space, b.Space, 0.0);
+			Tri moved = t0.Transformed(a.Space);
+			joint.Tris.Add(a.Space.Basis.Determinant() < 0f ? moved.Flipped() : moved);
+			joint.BlendSum += shareB / (share + mainShare);
+			byJoint[(a.Piece, b.Piece)] = joint;
+		}
+		var pieces = new List<(int Key, List<Tri> Tris, JointInfo Joint)>();
+		foreach (var (piece, pieceTris) in byPiece)
+			pieces.Add((piece, pieceTris, null));
+		int jointKey = -1;
+		foreach (var ((a, b), joint) in byJoint)
+		{
+			// Pivot: the joint triangles' centre (mesh space). Both bones' transforms are blended about it,
+			// as skinning blends the vertices there; blending about the mesh origin would swing the region
+			// away from the body by its distance from the origin.
+			Vector3 lo = joint.Tris[0].A, hi = lo;
+			foreach (Tri t in joint.Tris)
+			{
+				lo = lo.Min(t.A).Min(t.B).Min(t.C);
+				hi = hi.Max(t.A).Max(t.B).Max(t.C);
+			}
+			Transform3D spaceAInverse = joint.SpaceA.AffineInverse();
+			var pivot = new Transform3D(Basis.Identity, spaceAInverse * ((lo + hi) * 0.5f));
+			pieces.Add((jointKey--, joint.Tris, new JointInfo
+			{
+				BoneA = a,
+				BoneB = b,
+				Blend = (float)(joint.BlendSum / joint.Tris.Count),
+				PreA = joint.SpaceA * pivot,
+				PreB = joint.SpaceB * pivot,
+				Post = pivot.AffineInverse() * spaceAInverse,
+			}));
 		}
 		if (pieceScale != Vector3.One)
-			foreach (List<Tri> pieceTris in byPiece.Values)
-				ScalePiece(pieceTris, pieceScale);
+			foreach (var piece in pieces)
+				ScalePiece(piece.Tris, pieceScale);
 		// Each piece's BVH is independent: build them in parallel, appended in order later (the buffers
 		// come out exactly as with a sequential build).
-		var pieces = new List<KeyValuePair<int, List<Tri>>>(byPiece);
 		var prepared = new Prepared[pieces.Count];
-		Parallel.For(0, pieces.Count, i => prepared[i] = Prepare(pieces[i].Value));
+		Parallel.For(0, pieces.Count, i => prepared[i] = Prepare(pieces[i].Tris));
 		for (int i = 0; i < pieces.Count; i++)
+		{
+			prepared[i].Joint = pieces[i].Joint;
 			result.Add((pieces[i].Key, prepared[i]));
+		}
 		return (result, pieces.Count == 0 ? "no weighted triangles" : null);
 	}
 
@@ -375,7 +412,21 @@ public sealed class RCGIMeshBlas
 		public string Key;
 		public Vector3 Lo, Hi;
 		public string Error;
+		public JointInfo Joint;
 	}
+
+	/// A skinned joint piece (StartSkinned's jointShare): its triangles are in bone A's bind space and follow
+	/// a blend of both bones about the joint's centre P (mesh space): node x interpolate(poseA x bindA x P,
+	/// poseB x bindB x P, Blend) x inverse(P) x inverse(bindA) = node x interpolate(poseA x PreA, poseB x PreB) x Post.
+	public sealed class JointInfo
+	{
+		public int BoneA, BoneB;
+		public float Blend; // 0 = bone A, 1 = bone B
+		public Transform3D PreA, PreB, Post;
+	}
+
+	/// Skinned joint piece (StartSkinned), else null.
+	public JointInfo Joint;
 
 	/// Prepare with the disk cache (RCGIDiskCache): the BVH depends only on the triangles.
 	private static Prepared Prepare(List<Tri> tris)
@@ -497,6 +548,7 @@ public sealed class RCGIMeshBlas
 		}
 		blas.Area = (float)area;
 		blas.Key = p.Key;
+		blas.Joint = p.Joint;
 		return blas;
 	}
 

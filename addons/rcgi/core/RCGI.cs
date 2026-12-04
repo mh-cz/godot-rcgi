@@ -321,10 +321,11 @@ public partial class RCGI : Node
 	/// self-shadowing and darkening of nearby walls, gaps at the joints), above 1 bulkier. 1 = as drawn.
 	/// Changing it rebuilds the skeleton meshes' BVHs (a moment of work per mesh).
 	[Export(PropertyHint.Range, "0.5,1.5,0.01")] public float SkinnedTraceScale = 1f;
-	/// Joints (knees, elbows, hips): a triangle goes to the bone with the most weight on it, and also to any
-	/// other bone carrying at least this share of its weight, so both pieces around a joint have the joint's
-	/// surface and bending it doesn't open a hole between them. Lower = wider overlap, more triangles.
-	/// 0 = off (one bone per triangle). Changing it rebuilds the BVHs, as SkinnedTraceScale.
+	/// Joints (knees, elbows, shoulders): a triangle goes to the bone with the most weight on it, and a
+	/// triangle with at least this share of its weight on another bone also goes to a joint piece that
+	/// follows a blend of the two bones (as skinning does), so bending the joint doesn't open a hole.
+	/// Lower = wider joint regions, more triangles. 0 = off (one bone per triangle). Changing it rebuilds
+	/// the BVHs, as SkinnedTraceScale.
 	[Export(PropertyHint.Range, "0,0.5,0.01")] public float SkinnedJointOverlap = 0.2f;
 	/// Extra scale of the skinned pieces' traced shape along the bone (the bone's own Y axis, which points
 	/// to its child in glTF / Blender rigs), on top of SkinnedTraceScale, about the piece's centre. Below 1
@@ -3032,9 +3033,11 @@ public partial class RCGI : Node
 		{
 			if (!IsCurrent(mi, gen) || !IsInstanceValid(skeleton))
 				return;
-			foreach (var (bone, blas) in pieces)
+			foreach (var (key, blas) in pieces)
 			{
-				if (bone < 0 || bone >= skeleton.GetBoneCount())
+				RCGIMeshBlas.JointInfo joint = blas.Joint; // joint piece: follows BoneA and BoneB blended
+				int bone = joint?.BoneA ?? key;
+				if (bone < 0 || bone >= skeleton.GetBoneCount() || (joint != null && joint.BoneB >= skeleton.GetBoneCount()))
 					continue;
 				if (!AddMeshPiece(new MeshSource
 				{
@@ -3836,7 +3839,11 @@ public partial class RCGI : Node
 			bool fresh = _meshXfFresh[i];
 			_meshXfFresh[i] = true;
 			Transform3D xf = m.Node.GlobalTransform;
-			xf = skinned ? xf * m.Skeleton.GetBoneGlobalPose(m.Bone) : xf;
+			if (skinned && m.Blas.Joint is RCGIMeshBlas.JointInfo j) // joint piece: a blend of its two bones
+				xf *= (m.Skeleton.GetBoneGlobalPose(j.BoneA) * j.PreA)
+					.InterpolateWith(m.Skeleton.GetBoneGlobalPose(j.BoneB) * j.PreB, j.Blend) * j.Post;
+			else if (skinned)
+				xf *= m.Skeleton.GetBoneGlobalPose(m.Bone);
 			_meshIdle[i] = fresh && xf == _meshXf[i] ? Math.Min(_meshIdle[i] + 1, BoxHotFrames) : 0;
 			_meshXf[i] = xf;
 		}
