@@ -282,7 +282,8 @@ public partial class RCGI : Node
 	/// Skeleton meshes block and bounce light into the probes. Off = they only receive GI:
 	/// the probes never see them, so nothing flickers around them as they move (a probe's few rays
 	/// switch between wall and limb in single steps) and animating them costs no GI updates; their
-	/// direct shadows still come from the engine's shadow maps. Can be switched at runtime.
+	/// direct shadows still come from the engine's shadow maps. Reflections show them either way.
+	/// Can be switched at runtime.
 	[Export]
 	public bool SkeletonMeshesAffectGi
 	{
@@ -644,8 +645,14 @@ public partial class RCGI : Node
 		/// with the metadata rcgi_two_sided = true.
 		public bool TwoSided;
 		/// Seen only by reflection rays (rcgi_geometry MESH_REFLECT_ONLY): hair cards and eyelashes on skeleton
-		/// meshes, which the GI's rays skip.
+		/// meshes, which the GI's rays skip, and deformed skeleton meshes (Deform).
 		public bool ReflectOnly;
+		/// Not seen by reflection rays (rcgi_geometry MESH_NO_REFLECT): rigid bone pieces of a skinned surface
+		/// that reflections see deformed instead.
+		public bool NoReflect;
+		/// A skinned surface as a whole, deformed every frame on the GPU (rcgi_deform.comp) for reflections:
+		/// its BVH (its own copy) is in mesh space, placed at the node's transform. Null for everything else.
+		public DeformInfo Deform;
 		public Color Albedo; // linear
 		public Color Emission; // linear, without energy
 		public float EmissionEnergy;
@@ -2502,7 +2509,7 @@ public partial class RCGI : Node
 			for (int i = 0; i < _meshes.Count && n < MaxCapsules; i++)
 			{
 				MeshSource m = _meshes[i];
-				if (!m.Alive || m.Skeleton == null || !IsInstanceValid(m.Node) || !PrimVisible(boxes + i))
+				if (!m.Alive || m.Skeleton == null || m.Deform != null || !IsInstanceValid(m.Node) || !PrimVisible(boxes + i))
 					continue;
 				Transform3D xf = MeshTransform(i);
 				Vector3 h = (m.Blas.Hi - m.Blas.Lo) * 0.5f;
@@ -2873,6 +2880,7 @@ public partial class RCGI : Node
 			{
 				_meshes[i] = _meshes[i] with { Alive = false };
 				_freeMeshes.Push(i);
+				_deformStaticDirty |= _meshes[i].Deform != null;
 				if (--_meshes[i].Blas.Users == 0)
 					_noRoom.Clear(); // its space can be reclaimed: what didn't fit before may now
 			}
@@ -2941,7 +2949,14 @@ public partial class RCGI : Node
 			foreach (RCGIMeshBlas p in pieces.Values)
 				freedTris += p.TriCount;
 			_skinnedCache.Remove(key);
+			_deformTemplates.Remove(key);
 		}
+		foreach (RCGIMeshBlas d in new List<RCGIMeshBlas>(_deformBlas))
+			if (d.Users == 0)
+			{
+				freedTris += d.TriCount;
+				_deformBlas.Remove(d);
+			}
 		foreach (Dictionary<int, RCGIMeshBlas> pieces in _staleSkinned)
 			foreach (RCGIMeshBlas p in pieces.Values)
 				freedTris += p.Users == 0 ? p.TriCount : 0;
@@ -2955,6 +2970,7 @@ public partial class RCGI : Node
 				live.Add(b);
 		foreach (Dictionary<int, RCGIMeshBlas> pieces in _skinnedCache.Values)
 			live.AddRange(pieces.Values);
+		live.AddRange(_deformBlas);
 		live.Sort((a, b) => a.TriBase.CompareTo(b.TriBase));
 		byte[] nodes = _blasNodeList.ToArray(), tris = _triangleList.ToArray();
 		_blasNodeList.Clear();
@@ -3088,6 +3104,7 @@ public partial class RCGI : Node
 				nodes.Add(mi);
 		_staleSkinned.AddRange(_skinnedCache.Values);
 		_skinnedCache.Clear();
+		_deformTemplates.Clear();
 		foreach (MeshInstance3D mi in nodes)
 		{
 			Unregister(mi);
@@ -3139,10 +3156,28 @@ public partial class RCGI : Node
 			}
 		}
 
-		var key = (mi.Mesh, surface, skin);
-		if (_noRoom.Contains(key))
+		var cacheKey = (mi.Mesh, surface, skin);
+		if (_noRoom.Contains(cacheKey))
 			return;
 		int gen = _registerGen[mi];
+		var like = new MeshSource
+		{
+			Alive = true,
+			Node = mi,
+			Surface = surface,
+			Skeleton = skeleton,
+			TwoSided = true,
+			ReflectOnly = reflectOnly,
+			Albedo = TracedAlbedo(src),
+			Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
+			EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
+			Material = sm,
+			Tex = TracedTextureOf(src),
+			// Hair cards: their texture's holes cut out (else solid sheets of their average colour).
+			AlphaTest = reflectOnly && src.AlbedoTexture != null && !src.Uv1Triplanar,
+			AlphaCut = AlphaCutOf(src),
+			Spec = SurfaceSpec(src),
+		};
 		void Add(Dictionary<int, RCGIMeshBlas> pieces)
 		{
 			if (!IsCurrent(mi, gen) || !IsInstanceValid(skeleton))
@@ -3153,31 +3188,14 @@ public partial class RCGI : Node
 				int bone = joint?.Bones[0] ?? key;
 				if (bone < 0 || bone >= skeleton.GetBoneCount() || (joint != null && Array.Exists(joint.Bones, b => b < 0 || b >= skeleton.GetBoneCount())))
 					continue;
-				if (!AddMeshPiece(new MeshSource
-				{
-					Alive = true,
-					Node = mi,
-					Surface = surface,
-					Blas = blas,
-					Skeleton = skeleton,
-					Bone = bone,
-					TwoSided = true,
-					ReflectOnly = reflectOnly,
-					Albedo = TracedAlbedo(src),
-					Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
-					EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
-					Material = sm,
-					Tex = TracedTextureOf(src),
-					// Hair cards: their texture's holes cut out (else solid sheets of their average colour).
-					AlphaTest = reflectOnly && src.AlbedoTexture != null && !src.Uv1Triplanar,
-					AlphaCut = AlphaCutOf(src),
-					Spec = SurfaceSpec(src),
-				}))
+				if (!AddMeshPiece(like with { Blas = blas, Bone = bone }))
 					break;
 			}
+			// Reflections: the whole surface, deformed (after the pieces: making room may reclaim unused BVHs).
+			AddDeformed(cacheKey, mi, surface, skeleton, skin, bindBones, bindPoses, like, reflectOnly);
 			_structureChanged = true;
 		}
-		if (_skinnedCache.TryGetValue(key, out Dictionary<int, RCGIMeshBlas> cached))
+		if (_skinnedCache.TryGetValue(cacheKey, out Dictionary<int, RCGIMeshBlas> cached))
 		{
 			Add(cached);
 			return;
@@ -3187,10 +3205,11 @@ public partial class RCGI : Node
 		// rest pose is copied here: the pieces are planned on the build's background task.
 		Transform3D meshToWorld = mi.GlobalTransform;
 		var rest = new SkeletonRest(skeleton);
-		QueueBlas(key, () => RCGIMeshBlas.StartSkinned(mi.Mesh, surface,
+		QueueBlas(cacheKey, () => RCGIMeshBlas.StartSkinned(mi.Mesh, surface,
 				bounds => PlanBonePieces(rest, bindPoses, bindBones, meshToWorld, bounds), bindBones, bindPoses, reflectOnly ? Math.Max(ReflectionHairReduction, 1) : 1, SkinnedPieceScale(),
-				reflectOnly ? 0f : Mathf.Clamp(SkinnedJointOverlap, 0f, 0.5f)), // hair cards: no joint pieces
-			$"{mi.Name} surface {surface}", pieces => _skinnedCache[key] = pieces, Add);
+				reflectOnly ? 0f : Mathf.Clamp(SkinnedJointOverlap, 0f, 0.5f), // hair cards: no joint pieces
+				deform: true),
+			$"{mi.Name} surface {surface}", pieces => _skinnedCache[cacheKey] = pieces, Add);
 	}
 
 	/// A skeleton's bone hierarchy and rest poses, copied for use off the main thread.
@@ -3280,6 +3299,8 @@ public partial class RCGI : Node
 				continue;
 			}
 			Dictionary<int, RCGIMeshBlas> pieces = fitted != null ? built : [];
+			if (fitted != null && j.Job.Deform is RCGIMeshBlas.DeformSource deform)
+				_deformTemplates[j.Key] = deform; // CPU only: each instance appends its own copy (AddDeformed)
 			j.Cache(pieces);
 			foreach (var done in j.Waiters)
 				done(pieces);
@@ -3723,11 +3744,12 @@ public partial class RCGI : Node
 		emission = _primEmission[_boxes.Count + i];
 	}
 
-	/// Whether mesh instance i is traced: alive, and not a skeleton mesh while SkeletonMeshesAffectGi is off.
+	/// Whether mesh instance i is traced: alive, and not a skeleton mesh's bone piece while SkeletonMeshesAffectGi
+	/// is off (deformed skeleton meshes are: reflections show them either way).
 	public bool MeshTraced(int i)
 	{
 		MeshSource m = _meshes[i];
-		return m.Alive && IsInstanceValid(m.Node) && (_skeletonMeshesAffectGi || m.Skeleton == null);
+		return m.Alive && IsInstanceValid(m.Node) && (_skeletonMeshesAffectGi || m.Skeleton == null || m.Deform != null);
 	}
 
 	/// Box i's node transform this frame (alive boxes only).
@@ -3959,6 +3981,15 @@ public partial class RCGI : Node
 				_meshXfFresh[i] = false; // a reused slot reads its pose straight away
 				continue;
 			}
+			if (m.Deform != null)
+			{
+				// Deformed (reflections): mesh space at the node; the pose is in its triangles (UpdateDeformFrame).
+				Transform3D nodeXf = m.Node.GlobalTransform;
+				_meshIdle[i] = _meshXfFresh[i] && nodeXf == _meshXf[i] ? Math.Min(_meshIdle[i] + 1, BoxHotFrames) : 0;
+				_meshXfFresh[i] = true;
+				_meshXf[i] = nodeXf;
+				continue;
+			}
 			bool skinned = m.Skeleton != null && IsInstanceValid(m.Skeleton);
 			if (skinned && !skinnedDue && _meshXfFresh[i])
 				continue;
@@ -3974,7 +4005,7 @@ public partial class RCGI : Node
 				Vector3 origin = Vector3.Zero;
 				for (int k = 0; k < j.Bones.Length; k++)
 				{
-					Transform3D s = m.Skeleton.GetBoneGlobalPose(j.Bones[k]) * j.Binds[k];
+					Transform3D s = BonePose(m.Skeleton, j.Bones[k]) * j.Binds[k];
 					basis.X += s.Basis.X * j.Weights[k];
 					basis.Y += s.Basis.Y * j.Weights[k];
 					basis.Z += s.Basis.Z * j.Weights[k];
@@ -3983,10 +4014,11 @@ public partial class RCGI : Node
 				xf *= new Transform3D(basis, origin);
 			}
 			else if (skinned)
-				xf *= m.Skeleton.GetBoneGlobalPose(m.Bone);
+				xf *= BonePose(m.Skeleton, m.Bone); // as drawn, SkeletonModifier3Ds included
 			_meshIdle[i] = fresh && xf == _meshXf[i] ? Math.Min(_meshIdle[i] + 1, BoxHotFrames) : 0;
 			_meshXf[i] = xf;
 		}
+		UpdateDeformFrame();
 	}
 
 	/// Skinned pieces (skeleton meshes): they don't affect RC's merge masks and visibility maps (MESH_DYNAMIC).
@@ -4001,6 +4033,8 @@ public partial class RCGI : Node
 	/// World AABB of mesh instance i placed at `xf` (from MeshTransform).
 	public Aabb MeshBounds(int i, Transform3D xf)
 	{
+		if (_meshes[i].Deform is { HasPublished: true } d)
+			return d.Published; // deformed: where the pose put it (world space)
 		RCGIMeshBlas b = _meshes[i].Blas;
 		return xf * new Aabb(b.Lo, b.Hi - b.Lo);
 	}
@@ -4066,7 +4100,7 @@ public partial class RCGI : Node
 		// refitted (not rebuilt) when the same primitives just moved - every few frames while a skeleton mesh
 		// animates. Exact comparisons: a static node recomputes the identical transform.
 		_dirtyPrims.Clear();
-		bool moved = structural, aliveChanged = false;
+		bool moved = structural, aliveChanged = false, deformMoved = false;
 		for (int i = 0; i < prims; i++)
 		{
 			bool isBox = i < boxes;
@@ -4095,6 +4129,10 @@ public partial class RCGI : Node
 			else if (alive && xf != _primXf[i])
 			{
 				moved = dirty = true;
+			}
+			else if (alive && !isBox && DeformBoundsChanged(i - boxes))
+			{
+				moved = deformMoved = true; // its pose left its bounds: the top level is refitted (and uploaded)
 			}
 			else if (alive && (_primAlbedo[i] != _packedAlbedo[i] || _primEmission[i] != _packedEmission[i]))
 			{
@@ -4143,9 +4181,9 @@ public partial class RCGI : Node
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(64), _meshes[m].Blas.NodeBase);
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(68), _meshes[m].Blas.TriBase);
 				bool alphaTest = TracedAlphaTest(_meshes[m]);
-				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(72), // MESH_TWO_SIDED | MESH_DYNAMIC | MESH_REFLECT_ONLY | MESH_ALPHA_TEST
+				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(72), // MESH_TWO_SIDED | DYNAMIC | REFLECT_ONLY | ALPHA_TEST | NO_REFLECT
 					(_meshes[m].TwoSided || alphaTest ? 1 : 0) | (_meshes[m].Skeleton != null ? 2 : 0) | (_meshes[m].ReflectOnly ? 8 : 0)
-					| (alphaTest ? 16 : 0));
+					| (alphaTest ? 16 : 0) | (_meshes[m].NoReflect ? 32 : 0));
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(76), _meshes[m].HitBase);
 				PackTexture(inst.Slice(80), _meshes[m].Tex);
 				uint alphaBits = alphaTest ? AlphaBits(_meshes[m].AlphaCut)
@@ -4157,6 +4195,8 @@ public partial class RCGI : Node
 			_emitterData = PackEmitters(boxes, out _emitterCount);
 			_geometryVersion++;
 		}
+		else if (deformMoved)
+			_geometryVersion++; // nothing to repack, but the top-level BVH changes below
 
 		if (!moved && !aliveChanged)
 			return;

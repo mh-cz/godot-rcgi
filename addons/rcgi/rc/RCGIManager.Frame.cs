@@ -295,6 +295,14 @@ public partial class RCGIManager
 			blasData = _scene.BlasNodeData;
 			triData = _scene.TriangleData;
 		}
+		// Deformed skeleton meshes (reflections): their vertices etc. when they changed, this frame's bones always.
+		RCGI.DeformStaticData deformStatic = null;
+		if (_scene.DeformStaticVersion != _uploadedDeformVersion)
+		{
+			_uploadedDeformVersion = _scene.DeformStaticVersion;
+			deformStatic = _scene.DeformStatic;
+		}
+		RCGI.DeformFrameData deformFrame = _scene.DeformFrame;
 		TextureAtlasUpload atlas = null;
 		if (_scene.TextureAtlasVersion != _uploadedAtlasVersion)
 		{
@@ -312,6 +320,7 @@ public partial class RCGIManager
 		bool blurOn = _scene.Blur > 0f;
 		_readyDispatch = () => RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(frame, paramsData, boxData, instanceData, bvhData,
 			bvhPrimData, blasData, triData, atlas, hitPageData, terrainData, terrainHeightData, emitterData, tbvhData, tbvhPrimData, lightData, visBatch,
-			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts, blurOffsets, blurCounts, blurOn)));
+			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts, blurOffsets, blurCounts, blurOn,
+			deformStatic, deformFrame)));
 	}
 }

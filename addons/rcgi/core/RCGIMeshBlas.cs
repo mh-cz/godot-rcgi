@@ -63,14 +63,26 @@ public sealed class RCGIMeshBlas
 	public sealed class Job
 	{
 		private readonly Task<(List<(int Piece, Prepared P)> Pieces, string Error)> _task;
+		private readonly Task<DeformSource> _deform;
 
-		internal Job(Task<(List<(int, Prepared)>, string)> task) => _task = task;
+		internal Job(Task<(List<(int, Prepared)>, string)> task, Task<DeformSource> deform = null)
+		{
+			_task = task;
+			_deform = deform;
+		}
 
 		internal static Job Failed(string error) => new(Task.FromResult((new List<(int, Prepared)>(), error)));
 
-		public bool IsCompleted => _task.IsCompleted;
+		public bool IsCompleted => _task.IsCompleted && (_deform?.IsCompleted ?? true);
 
-		public void Wait() => _task.Wait();
+		public void Wait()
+		{
+			_task.Wait();
+			_deform?.Wait();
+		}
+
+		/// A skinned surface's whole-surface BVH for deforming (StartSkinned with deform), null if none.
+		public DeformSource Deform => _deform != null && _deform.IsCompletedSuccessfully ? _deform.Result : null;
 
 		/// Piece -> BVH (a rigid surface: piece 0). Empty if nothing could be built (error says why).
 		public Dictionary<int, RCGIMeshBlas> Append(List<byte> nodeBuffer, List<byte> triBuffer, out string error)
@@ -122,15 +134,16 @@ public sealed class RCGIMeshBlas
 	/// jointShare > 0: a triangle with at least this share of its weight on another bind also goes to a joint
 	/// piece of the triangles with the same weights (JointInfo), moved as skinning moves them (joint regions
 	/// bend with the joint instead of leaving gaps), for RCGI.SkinnedJointOverlap. Joint pieces have negative keys.
+	/// deform: also a DeformSource (Job.Deform) of the same triangles, for reflections of the drawn shape.
 	public static Job StartSkinned(Mesh mesh, int surface, PieceMapper mapPieces, int[] bindBones, Transform3D[] bindPoses,
-		int keepEvery = 1, Vector3? pieceScale = null, float jointShare = 0f)
+		int keepEvery = 1, Vector3? pieceScale = null, float jointShare = 0f, bool deform = false)
 	{
 		if (!ReadArrays(mesh, surface, skinned: true, out SurfaceData data, out string error))
 			return Job.Failed(error);
-		return new Job(Task.Run(() =>
+		Task<List<Tri>> triangulated = Task.Run(() =>
 		{
 			if (!Triangulate(data, out List<Tri> tris, out string err))
-				return (new List<(int, Prepared)>(), err);
+				throw new InvalidOperationException(err);
 			if (keepEvery > 1)
 			{
 				var kept = new List<Tri>();
@@ -139,9 +152,162 @@ public sealed class RCGIMeshBlas
 						kept.Add(tris[i]);
 				tris = kept;
 			}
-			return PrepareSkinned(data, tris, mapPieces, bindBones, bindPoses, pieceScale ?? Vector3.One, jointShare);
-		}));
+			return tris;
+		});
+		Task<(List<(int, Prepared)>, string)> pieces = triangulated.ContinueWith(t => t.IsCompletedSuccessfully
+			? PrepareSkinned(data, t.Result, mapPieces, bindBones, bindPoses, pieceScale ?? Vector3.One, jointShare)
+			: (new List<(int, Prepared)>(), t.Exception?.InnerException?.Message ?? "no triangles"));
+		Task<DeformSource> deformed = deform
+			? triangulated.ContinueWith(t =>
+			{
+				if (!t.IsCompletedSuccessfully)
+					return null;
+				try
+				{
+					return PrepareDeform(data, t.Result);
+				}
+				catch (Exception e)
+				{
+					GD.PushWarning($"GI: no deformed shape for reflections ({e.Message}); they show the bone pieces.");
+					return null;
+				}
+			})
+			: null;
+		return new Job(pieces, deformed);
 	}
+
+	/// A skinned surface as one BVH over all its (kept) triangles in mesh space at the bind pose, with what
+	/// the GPU needs to deform it each frame as skinning does (core/rcgi_deform.comp): the vertices with
+	/// their 4 strongest skin binds, each triangle's vertex indices (leaf order), and the BVH's nodes
+	/// grouped by depth, deepest first, for a bottom-up refit. Each instance gets its own copy
+	/// (RCGI.AddDeformed): the copies in the shared buffers are rewritten every frame.
+	public sealed class DeformSource
+	{
+		internal Prepared P;
+		/// Per vertex 32 bytes: position xyz (float), normal (octahedral snorm16 x 2; 0 = none), 4 binds
+		/// (uint16 x 4), 4 weights (unorm16 x 4, sum 1).
+		public byte[] Verts;
+		/// Per triangle in leaf order 16 bytes: its three vertex indices (outward winding), 0.
+		public byte[] TriVerts;
+		/// Node indices (relative to the BVH) by depth, deepest first: level l is Order[Levels[l] .. Levels[l + 1]).
+		public int[] Order, Levels;
+		/// Each skin bind's vertices' bounds (mesh space), for the deformed shape's bounds: every skinned
+		/// vertex lies within the union of its binds' boxes moved by their skinning matrices.
+		public Dictionary<int, Aabb> BindBounds;
+		public int BindCount; // highest bind index + 1
+		/// The same as arrays: each bind with vertices, its box's centre and half diagonal (a sphere around them).
+		public int[] UsedBinds;
+		public Vector3[] BindCenters;
+		public float[] BindRadii;
+		public int VertCount => Verts.Length / 32;
+	}
+
+	private static DeformSource PrepareDeform(SurfaceData data, List<Tri> tris)
+	{
+		int vertexCount = data.Verts.Length;
+		int per = vertexCount > 0 && data.Bones != null ? data.Bones.Length / vertexCount : 0;
+		if (per == 0 || data.Weights.Length != data.Bones.Length || tris.Count == 0 || tris.Count > MaxTriangles)
+			return null;
+		var order = new int[tris.Count];
+		Prepared p = PrepareNow(tris, order);
+		if (p.Error != null)
+			return null;
+		var d = new DeformSource { P = p, BindBounds = [] };
+
+		d.TriVerts = new byte[tris.Count * 16];
+		var used = new bool[vertexCount];
+		for (int k = 0; k < tris.Count; k++)
+		{
+			Tri t = tris[order[k]];
+			Span<byte> s = d.TriVerts.AsSpan(k * 16, 16);
+			BinaryPrimitives.WriteInt32LittleEndian(s, t.I0);
+			BinaryPrimitives.WriteInt32LittleEndian(s.Slice(4), t.I1);
+			BinaryPrimitives.WriteInt32LittleEndian(s.Slice(8), t.I2);
+			used[t.I0] = used[t.I1] = used[t.I2] = true;
+		}
+
+		Vector3[] normals = data.Normals != null && data.Normals.Length == vertexCount ? data.Normals : null;
+		d.Verts = new byte[vertexCount * 32];
+		Span<int> bind = stackalloc int[4];
+		Span<float> weight = stackalloc float[4];
+		for (int v = 0; v < vertexCount; v++)
+		{
+			// The 4 strongest binds, renormalized (8-weight meshes lose their weakest four).
+			bind.Clear();
+			weight.Clear();
+			for (int k = 0; k < per; k++)
+			{
+				float w = data.Weights[v * per + k];
+				if (!(w > 0f))
+					continue;
+				int slot = 0;
+				for (int j = 1; j < 4; j++)
+					if (weight[j] < weight[slot])
+						slot = j;
+				if (w > weight[slot])
+				{
+					weight[slot] = w;
+					bind[slot] = data.Bones[v * per + k];
+				}
+			}
+			float sum = weight[0] + weight[1] + weight[2] + weight[3];
+			Span<byte> s = d.Verts.AsSpan(v * 32, 32);
+			Vector3 pos = data.Verts[v];
+			PutVec3(s, pos, 0f);
+			Vector3 n = normals != null ? normals[v] : Vector3.Zero;
+			BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(12), n.LengthSquared() > 1e-12f ? OctPack(n.Normalized()) : 0u);
+			for (int j = 0; j < 4; j++)
+			{
+				float w = sum > 0f ? weight[j] / sum : 0f;
+				int b = w > 0f ? Math.Clamp(bind[j], 0, 65535) : 0;
+				BinaryPrimitives.WriteUInt16LittleEndian(s.Slice(16 + 2 * j), (ushort)b);
+				BinaryPrimitives.WriteUInt16LittleEndian(s.Slice(24 + 2 * j), (ushort)Math.Round(w * 65535f));
+				if (w <= 0f || !used[v])
+					continue;
+				d.BindBounds[b] = d.BindBounds.TryGetValue(b, out Aabb box) ? box.Expand(pos) : new Aabb(pos, Vector3.Zero);
+				d.BindCount = Math.Max(d.BindCount, b + 1);
+			}
+		}
+
+		d.UsedBinds = new int[d.BindBounds.Count];
+		d.BindCenters = new Vector3[d.BindBounds.Count];
+		d.BindRadii = new float[d.BindBounds.Count];
+		int u = 0;
+		foreach (var (b, box) in d.BindBounds)
+		{
+			d.UsedBinds[u] = b;
+			d.BindCenters[u] = box.GetCenter();
+			d.BindRadii[u++] = box.Size.Length() * 0.5f;
+		}
+
+		// Node depths (the first child of node i is i + 1, the second the first child's skip), grouped deepest first.
+		ReadOnlySpan<byte> nodes = p.Nodes;
+		int count = nodes.Length / RCGIBoxBvh.NodeStride;
+		var depth = new int[count];
+		int maxDepth = 0;
+		for (int i = 0; i < count; i++)
+		{
+			if (BinaryPrimitives.ReadUInt32LittleEndian(nodes.Slice(i * RCGIBoxBvh.NodeStride + 28)) != 0)
+				continue; // leaf
+			int c1 = i + 1, c2 = (int)BinaryPrimitives.ReadUInt32LittleEndian(nodes.Slice(c1 * RCGIBoxBvh.NodeStride + 12));
+			depth[c1] = depth[c2] = depth[i] + 1;
+			maxDepth = Math.Max(maxDepth, depth[i] + 1);
+		}
+		d.Levels = new int[maxDepth + 2];
+		var perLevel = new int[maxDepth + 1];
+		foreach (int dep in depth)
+			perLevel[maxDepth - dep]++;
+		for (int l = 0; l <= maxDepth; l++)
+			d.Levels[l + 1] = d.Levels[l] + perLevel[l];
+		d.Order = new int[count];
+		var fill = (int[])d.Levels.Clone();
+		for (int i = 0; i < count; i++)
+			d.Order[fill[maxDepth - depth[i]]++] = i;
+		return d;
+	}
+
+	/// Appends one instance's copy of a deforming BVH to the shared buffers.
+	public static RCGIMeshBlas AppendDeform(DeformSource d, List<byte> nodeBuffer, List<byte> triBuffer) => Append(d.P, nodeBuffer, triBuffer);
 
 	private static (List<(int, Prepared)>, string) PrepareSkinned(SurfaceData data, List<Tri> tris, PieceMapper mapPieces, int[] bindBones,
 		Transform3D[] bindPoses, Vector3 pieceScale, float jointShare)
@@ -509,7 +675,8 @@ public sealed class RCGIMeshBlas
 		return p;
 	}
 
-	private static Prepared PrepareNow(List<Tri> tris)
+	/// orderOut (tris.Count long, or null): the triangle index of each leaf-order slot.
+	private static Prepared PrepareNow(List<Tri> tris, int[] orderOut = null)
 	{
 		int count = tris.Count;
 		if (count > MaxTriangles)
@@ -526,7 +693,7 @@ public sealed class RCGIMeshBlas
 			mlo = mlo.Min(lo[t]);
 			mhi = mhi.Max(hi[t]);
 		}
-		var order = new int[count];
+		int[] order = orderOut ?? new int[count];
 		byte[] nodes = RCGIBoxBvh.Build(lo, hi, order);
 		var tri = new byte[count * TriangleStride];
 		Span<byte> all = tri;

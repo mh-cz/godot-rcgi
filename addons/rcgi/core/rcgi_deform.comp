@@ -1,0 +1,171 @@
+// Deforming skeleton meshes for reflections (RCGIManager.Deform.cs): each skinned surface also has one BVH
+// over all its triangles (RCGIMeshBlas.DeformSource), its own copy per instance in the shared node and
+// triangle buffers (rcgi_geometry blas_nodes / tris). Every frame this pass skins its vertices as the
+// engine does (4 strongest binds, mesh space: sum of weight x pose(bone) x bind pose), rewrites its
+// triangles (positions, edges, vertex normals; texture coordinates stay), then refits its BVH bottom-up:
+// the same tree, bounds from the moved triangles. Reflections then see the drawn shape - no gaps or
+// bends at the joints as with the rigid bone pieces the GI traces.
+// DEFORM_SKIN: one thread per triangle, workgroup y = instance. DEFORM_REFIT: one workgroup per instance,
+// walking its BVH's levels deepest first (Order / Levels), a barrier between levels.
+
+struct BvhNode {
+	vec3 lo;
+	uint skip;
+	vec3 hi;
+	uint leaf;
+};
+
+struct Triangle {
+	vec4 v0;
+	vec4 e1;
+	vec4 e2;
+	vec4 uv;
+	uvec4 n;
+};
+
+// Per instance: a = (first triangle in tris, triangle count, first of its DeformTris, first vertex),
+// b = (first bone matrix, first node in blas_nodes, first of its levels in refit[], level count).
+struct DeformJob {
+	uvec4 a;
+	uvec4 b;
+};
+
+layout(set = 0, binding = 0, std430) restrict buffer BlasNodes {
+	BvhNode blas_nodes[];
+};
+
+layout(set = 0, binding = 1, std430) restrict buffer Triangles {
+	Triangle tris[];
+};
+
+// Two per vertex: (position xyz as float bits, octahedral normal), (binds 0-1 / 2-3 as uint16 pairs,
+// weights 0-1 / 2-3 as unorm16 pairs).
+layout(set = 0, binding = 2, std430) restrict readonly buffer DeformVerts {
+	uvec4 dverts[];
+};
+
+// Per triangle in leaf order: its vertex indices (xyz).
+layout(set = 0, binding = 3, std430) restrict readonly buffer DeformTris {
+	uvec4 dtris[];
+};
+
+// Per instance at b.z: level count + 1 absolute starts into this array, then the node indices
+// (relative to the instance's first node) level by level.
+layout(set = 0, binding = 4, std430) restrict readonly buffer RefitOrder {
+	uint refit[];
+};
+
+layout(set = 0, binding = 5, std430) restrict readonly buffer DeformJobs {
+	DeformJob jobs[];
+};
+
+// Skinning matrices (pose(bone) x bind pose, mesh space), 3 rows each, per instance by bind index.
+layout(set = 0, binding = 6, std430) restrict readonly buffer DeformBones {
+	vec4 bones[];
+};
+
+uint oct_pack(vec3 n) {
+	n /= abs(n.x) + abs(n.y) + abs(n.z);
+	vec2 e = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+	return packSnorm2x16(e);
+}
+
+vec3 oct_unpack(uint packed) {
+	vec2 e = unpackSnorm2x16(packed);
+	vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+	float f = max(-n.z, 0.0);
+	n.x += n.x >= 0.0 ? -f : f;
+	n.y += n.y >= 0.0 ? -f : f;
+	return normalize(n);
+}
+
+#ifdef DEFORM_SKIN
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// Vertex v of the instance, skinned: position and normal (zero if it has none).
+void skin(uint vert_base, uint bone_base, uint v, out vec3 p, out vec3 n) {
+	uvec4 a = dverts[2u * (vert_base + v)];
+	uvec4 w = dverts[2u * (vert_base + v) + 1u];
+	vec4 rest = vec4(uintBitsToFloat(a.xyz), 1.0);
+	vec3 rn = a.w != 0u ? oct_unpack(a.w) : vec3(0.0);
+	uint binds[4] = uint[4](w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+	vec2 w01 = unpackUnorm2x16(w.z), w23 = unpackUnorm2x16(w.w);
+	float weights[4] = float[4](w01.x, w01.y, w23.x, w23.y);
+	p = vec3(0.0);
+	n = vec3(0.0);
+	for (int k = 0; k < 4; k++) {
+		if (weights[k] <= 0.0) {
+			continue;
+		}
+		uint m = 3u * (bone_base + binds[k]);
+		vec4 r0 = bones[m], r1 = bones[m + 1u], r2 = bones[m + 2u];
+		p += weights[k] * vec3(dot(r0, rest), dot(r1, rest), dot(r2, rest));
+		n += weights[k] * vec3(dot(r0.xyz, rn), dot(r1.xyz, rn), dot(r2.xyz, rn));
+	}
+}
+
+void main() {
+	DeformJob job = jobs[gl_WorkGroupID.y];
+	uint t = gl_GlobalInvocationID.x;
+	if (t >= job.a.y) {
+		return;
+	}
+	uvec3 idx = dtris[job.a.z + t].xyz;
+	vec3 p0, p1, p2, n0, n1, n2;
+	skin(job.a.w, job.b.x, idx.x, p0, n0);
+	skin(job.a.w, job.b.x, idx.y, p1, n1);
+	skin(job.a.w, job.b.x, idx.z, p2, n2);
+	uint ti = job.a.x + t;
+	// The .w components hold texture coordinate deltas: kept.
+	tris[ti].v0.xyz = p0;
+	tris[ti].e1.xyz = p1 - p0;
+	tris[ti].e2.xyz = p2 - p0;
+	if (tris[ti].n.w != 0u && dot(n0, n0) > 0.0 && dot(n1, n1) > 0.0 && dot(n2, n2) > 0.0) {
+		tris[ti].n.xyz = uvec3(oct_pack(n0), oct_pack(n1), oct_pack(n2));
+	}
+}
+
+#endif
+
+#ifdef DEFORM_REFIT
+
+#define REFIT_THREADS 256
+// As RCGIMeshBlas.Pad: float error in the slab test never culls a grazing hit.
+#define REFIT_PAD 1e-4
+
+layout(local_size_x = REFIT_THREADS, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+	DeformJob job = jobs[gl_WorkGroupID.x];
+	uint node_base = job.b.y, tri_base = job.a.x, levels = job.b.z, level_count = job.b.w;
+	for (uint l = 0u; l < level_count; l++) {
+		uint start = refit[levels + l], end = refit[levels + l + 1u];
+		for (uint i = start + gl_LocalInvocationID.x; i < end; i += REFIT_THREADS) {
+			uint node = node_base + refit[i];
+			uint leaf = blas_nodes[node].leaf;
+			vec3 lo = vec3(1e30), hi = vec3(-1e30);
+			if (leaf != 0u) {
+				uint first = tri_base + (leaf >> 8u), count = leaf & 0xFFu;
+				for (uint k = first; k < first + count; k++) {
+					vec3 a = tris[k].v0.xyz, b = a + tris[k].e1.xyz, c = a + tris[k].e2.xyz;
+					lo = min(lo, min(a, min(b, c)));
+					hi = max(hi, max(a, max(b, c)));
+				}
+				lo -= vec3(REFIT_PAD);
+				hi += vec3(REFIT_PAD);
+			} else {
+				// Children: the next node and the node after its subtree (deeper levels, already refitted).
+				uint c1 = node + 1u, c2 = node_base + blas_nodes[c1].skip;
+				lo = min(blas_nodes[c1].lo, blas_nodes[c2].lo);
+				hi = max(blas_nodes[c1].hi, blas_nodes[c2].hi);
+			}
+			blas_nodes[node].lo = lo;
+			blas_nodes[node].hi = hi;
+		}
+		memoryBarrierBuffer();
+		barrier();
+	}
+}
+
+#endif

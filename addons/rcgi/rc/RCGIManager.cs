@@ -1547,7 +1547,8 @@ public partial class RCGIManager : Node
 			if (!first && _scene.PrimStamp(slot) <= _seenGeometryClock)
 				continue;
 			MeshInstance3D node = isBox ? boxes[slot].Node : meshes[m].Node;
-			bool alive = isBox ? boxes[slot].Alive && IsInstanceValid(node) : _scene.MeshTraced(m);
+			// Reflection-only meshes (hair cards, deformed skeleton meshes) don't touch the probes: as gone.
+			bool alive = isBox ? boxes[slot].Alive && IsInstanceValid(node) : _scene.MeshTraced(m) && !meshes[m].ReflectOnly;
 			if (!alive)
 			{
 				if (_prevAlive[k] && !first)
@@ -3557,11 +3558,14 @@ public partial class RCGIManager : Node
 	private void Dispatch(ulong frame, byte[] paramsData, byte[] boxData, byte[] instanceData, byte[] bvhData, byte[] bvhPrimData,
 		byte[] blasData, byte[] triData, TextureAtlasUpload atlas, byte[] hitPageData, byte[] terrainData, byte[] terrainHeightData, byte[] emitterData, byte[] tbvhData, byte[] tbvhPrimData, byte[] lightData, int[] visBatch,
 		int[] maskList, int[] maskOffsets, int[] maskCounts, byte[] workList, int workLength, int[] traceOffsets, int[] traceCounts,
-		int[] mergeOffsets, int[] mergeCounts, int[][] blurOffsets, int[][] blurCounts, bool blurOn)
+		int[] mergeOffsets, int[] mergeCounts, int[][] blurOffsets, int[][] blurCounts, bool blurOn,
+		RCGI.DeformStaticData deformStatic, RCGI.DeformFrameData deformFrame)
 	{
 		if (!_gpuReady)
 		{
 			ArrayPool<byte>.Shared.Return(workList);
+			if (deformStatic != null)
+				_deformStaticPending = deformStatic;
 			return;
 		}
 		if (blurOn != _irrBlurTex.IsValid)
@@ -3600,6 +3604,7 @@ public partial class RCGIManager : Node
 		}
 		if (grown)
 			CreateUniformSets();
+		RunDeform(deformStatic, deformFrame);
 
 		ReadTimestamps();
 		_rd.CaptureTimestamp("rc_begin");
@@ -4056,6 +4061,7 @@ public partial class RCGIManager : Node
 	private Rid[] AllRids() =>
 	[
 		.. ReflectRids(),
+		.. DeformRids(),
 		_traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet, _blurSetX, _blurSetY, _blurSetZ,
 		_tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline, _blurPipeline,
 		_traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader, _blurShader,

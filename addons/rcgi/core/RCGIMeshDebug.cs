@@ -34,7 +34,7 @@ public partial class RCGIMeshDebug : MeshInstance3D
 		for (int i = 0; i < Scene.Meshes.Count; i++)
 		{
 			RCGI.MeshSource m = Scene.Meshes[i];
-			if (!m.Alive || !IsInstanceValid(m.Node) || !m.Node.IsVisibleInTree())
+			if (!m.Alive || m.Deform != null || !IsInstanceValid(m.Node) || !m.Node.IsVisibleInTree())
 				continue;
 			Transform3D xf = Scene.MeshTransform(i);
 			int key = m.Skeleton != null ? m.Bone : i;
