@@ -242,7 +242,7 @@ public partial class RCGI : Node
 	/// 4 = a sixteenth (16 frames). Higher: cheaper, but moving reflections lag and smear longer, and
 	/// reflections just come into view start blockier.
 	[Export(PropertyHint.Range, "2,4,1")] public int ReflectionTemporalSpread = 2;
-	[ExportSubgroup("Textures")]
+	[ExportSubgroup("Traced surfaces")]
 	/// The colour traced rays (bounce light and reflections) see on a textured mesh. Average: one colour per
 	/// mesh surface, its albedo colour x the texture's average. Per Triangle: the texture averaged over each
 	/// triangle - clothing, skin and hair get their own colours on detailed meshes, big flat surfaces don't
@@ -253,6 +253,13 @@ public partial class RCGI : Node
 	/// Per Triangle / Full: each albedo texture is kept at this size (pixels per side, power of two) with its
 	/// mipmaps: 256 = 0.35 MB per texture. Bigger: sharper textures in close reflections.
 	[Export(PropertyHint.Range, "32,2048,1")] public int TracedTextureSize = 256;
+	/// Full: softens the traced textures by this many mip levels (each one halves their detail). 0 = as sharp
+	/// as the ray's width allows; 2-4 = smooth colour regions without Per Triangle's steps between triangles.
+	[Export(PropertyHint.Range, "0,8,0.25")] public float TracedTextureBlur = 0f;
+	/// Traced meshes are shaded with their vertex normals blended across each triangle, like the rendered
+	/// meshes, instead of each triangle's flat normal: curved surfaces (characters) stop looking faceted
+	/// in reflections and bounce light. Boxes and terrains are unaffected.
+	[Export] public bool SmoothTracedNormals = true;
 	[ExportSubgroup("Shading")]
 	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
 	/// Keep them below half the thinnest wall's thickness.
@@ -3988,6 +3995,7 @@ public partial class RCGI : Node
 					(_meshes[m].TwoSided ? 1 : 0) | (_meshes[m].Skeleton != null ? 2 : 0) | (_meshes[m].ReflectOnly ? 8 : 0));
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(76), _meshes[m].HitBase);
 				PackTexture(inst.Slice(80), _meshes[m].Tex);
+				BinaryPrimitives.WriteUInt32LittleEndian(inst.Slice(60), SurfaceFlags()); // colors.w
 			}
 			_boxData = boxBytes;
 			_instanceData = instBytes;

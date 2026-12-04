@@ -37,6 +37,8 @@ public partial class RCGI
 	}
 
 	private TracedTextureMode _texMode = TracedTextureMode.Average; // as packed into the instances
+	private bool _packedSmooth;
+	private float _packedBlur;
 	private int _texSize; // layer size the layers were built at
 	private readonly List<byte[]> _texLayers = []; // per layer: RGBA8 sRGB pixels with all mips
 	private readonly Dictionary<Texture2D, int> _texLayerOf = [];
@@ -59,6 +61,15 @@ public partial class RCGI
 	private void UpdateTracedTextures()
 	{
 		TracedTextureMode mode = TracedTextures;
+		bool smooth = SmoothTracedNormals;
+		float blur = Mathf.Clamp(TracedTextureBlur, 0f, 15.9f);
+		if (smooth != _packedSmooth || blur != _packedBlur)
+		{
+			_packedSmooth = smooth;
+			_packedBlur = blur;
+			_structureChanged = true; // repack every instance (SurfaceFlags)
+			_snapFrame = ulong.MaxValue;
+		}
 		int size = PowerOfTwoSize(TracedTextureSize);
 		bool atlasChanged = false;
 		bool on = mode != TracedTextureMode.Average;
@@ -178,6 +189,9 @@ public partial class RCGI
 		mips = img.GetMipmapCount() + 1;
 		return img.GetData();
 	}
+
+	/// An instance's colors.w (rcgi_geometry MeshInstance): bit 0 smooth normals, bits 8-15 texture mip bias x 16.
+	private uint SurfaceFlags() => (_packedSmooth ? 1u : 0u) | ((uint)Mathf.RoundToInt(_packedBlur * 16f) & 0xFFu) << 8;
 
 	/// An instance's texture fields (rcgi_geometry MeshInstance.tex), 16 bytes.
 	private void PackTexture(Span<byte> dst, in TracedTexture t)

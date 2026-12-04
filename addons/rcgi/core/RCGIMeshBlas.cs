@@ -8,9 +8,10 @@ using System.Threading.Tasks;
 /// space and shared by every MeshInstance3D that uses that surface.
 public sealed class RCGIMeshBlas
 {
-	/// bytes: vec4 v0, vec4 e1, vec4 e2, vec4 uv. Texture coordinates (RCGI.TracedTextures): uv = (uv0, uv1 - uv0),
-	/// v0.w / e1.w = uv2 - uv0; uv.x = NaN without texture coordinates.
-	public const int TriangleStride = 64;
+	/// bytes: vec4 v0, vec4 e1, vec4 e2, vec4 uv, uvec4 n. Texture coordinates (RCGI.TracedTextures): uv = (uv0, uv1 - uv0),
+	/// v0.w / e1.w = uv2 - uv0; uv.x = NaN without texture coordinates. Vertex normals (RCGI.SmoothTracedNormals):
+	/// n.xyz = octahedral snorm16 x 2 per vertex, n.w = 1 (0 without normals).
+	public const int TriangleStride = 80;
 	public const int MaxTriangles = 1 << 24; // BVH leaves address 2^24 triangles of a surface
 	/// AABB padding (m) so float error in the slab test never culls a grazing hit on a flat triangle.
 	private const float Pad = 1e-4f;
@@ -34,12 +35,24 @@ public sealed class RCGIMeshBlas
 		public Vector3 A, B, C;
 		public int I0, I1, I2;
 		public Vector2 UA, UB, UC; // texture coordinates (UV1); NaN without
+		public Vector3 NA, NB, NC; // vertex normals (unit); NaN without
 
-		/// The same triangle with the opposite winding (B and C swapped, with their indices and UVs).
-		public readonly Tri Flipped() => new() { A = A, B = C, C = B, I0 = I0, I1 = I2, I2 = I1, UA = UA, UB = UC, UC = UB };
+		/// The same triangle with the opposite winding (B and C swapped, with their indices, UVs and normals).
+		public readonly Tri Flipped() => new()
+		{
+			A = A, B = C, C = B, I0 = I0, I1 = I2, I2 = I1, UA = UA, UB = UC, UC = UB, NA = NA, NB = NC, NC = NB,
+		};
 
-		/// Moved to other positions, keeping indices and UVs.
-		public readonly Tri At(Vector3 a, Vector3 b, Vector3 c) => this with { A = a, B = b, C = c };
+		/// Transformed by `xf` (normals by its inverse transpose), keeping indices and UVs.
+		public readonly Tri Transformed(Transform3D xf)
+		{
+			Basis nb = xf.Basis.Inverse().Transposed();
+			return this with
+			{
+				A = xf * A, B = xf * B, C = xf * C,
+				NA = (nb * NA).Normalized(), NB = (nb * NB).Normalized(), NC = (nb * NC).Normalized(),
+			};
+		}
 	}
 
 	/// Appends the surface's BVH nodes and triangles (leaf order) to the shared buffers. Returns null
@@ -214,7 +227,7 @@ public sealed class RCGIMeshBlas
 				byPiece[target.Piece] = pieceTris = [];
 			foreach (Tri t in list)
 			{
-				Tri moved = t.At(bp * t.A, bp * t.B, bp * t.C);
+				Tri moved = t.Transformed(bp);
 				pieceTris.Add(mirrored ? moved.Flipped() : moved);
 			}
 		}
@@ -224,7 +237,7 @@ public sealed class RCGIMeshBlas
 			if (!plan.TryGetValue(bind, out var target) || !plan.TryGetValue(main, out var own) || own.Piece == target.Piece)
 				continue;
 			Transform3D bp = target.Space;
-			Tri moved = t0.At(bp * t0.A, bp * t0.B, bp * t0.C);
+			Tri moved = t0.Transformed(bp);
 			if (!byPiece.TryGetValue(target.Piece, out List<Tri> pieceTris))
 				byPiece[target.Piece] = pieceTris = [];
 			pieceTris.Add(bp.Basis.Determinant() < 0f ? moved.Flipped() : moved);
@@ -257,6 +270,9 @@ public sealed class RCGIMeshBlas
 			t.A = c + (t.A - c) * scale;
 			t.B = c + (t.B - c) * scale;
 			t.C = c + (t.C - c) * scale;
+			t.NA = (t.NA / scale).Normalized(); // inverse transpose of the scale
+			t.NB = (t.NB / scale).Normalized();
+			t.NC = (t.NC / scale).Normalized();
 			tris[i] = t;
 		}
 	}
@@ -317,6 +333,7 @@ public sealed class RCGIMeshBlas
 		// Godot's winding (clockwise front faces, so the right-hand cross product points inward).
 		tris = new List<Tri>(triCount);
 		var noUv = new Vector2(float.NaN, float.NaN);
+		var noN = new Vector3(float.NaN, float.NaN, float.NaN);
 		for (int t = 0; t < triCount; t++)
 		{
 			int i0 = indices.Length > 0 ? indices[3 * t] : 3 * t;
@@ -327,7 +344,13 @@ public sealed class RCGIMeshBlas
 			if (n.LengthSquared() < 1e-20f)
 				continue; // degenerate
 			bool flip = normals != null ? n.Dot(normals[i0] + normals[i1] + normals[i2]) < 0f : true;
-			var tri = new Tri { A = a, B = b, C = c, I0 = i0, I1 = i1, I2 = i2, UA = noUv, UB = noUv, UC = noUv };
+			var tri = new Tri { A = a, B = b, C = c, I0 = i0, I1 = i1, I2 = i2, UA = noUv, UB = noUv, UC = noUv, NA = noN, NB = noN, NC = noN };
+			if (normals != null)
+			{
+				tri.NA = normals[i0].Normalized();
+				tri.NB = normals[i1].Normalized();
+				tri.NC = normals[i2].Normalized();
+			}
 			if (data.Uvs != null)
 			{
 				tri.UA = data.Uvs[i0];
@@ -360,10 +383,10 @@ public sealed class RCGIMeshBlas
 		if (tris.Count > MaxTriangles || tris.Count == 0 || !RCGIDiskCache.Enabled)
 			return PrepareNow(tris);
 		string key;
-		using (var kb = new RCGIDiskCache.KeyBuilder("blas2"))
+		using (var kb = new RCGIDiskCache.KeyBuilder("blas3"))
 			key = kb.Add(System.Runtime.InteropServices.MemoryMarshal.AsBytes(
 				System.Runtime.InteropServices.CollectionsMarshal.AsSpan(tris))).Finish();
-		byte[] cached = RCGIDiskCache.Load("blas2", key);
+		byte[] cached = RCGIDiskCache.Load("blas3", key);
 		if (cached != null && cached.Length >= 36)
 		{
 			Prepared fromCache = null;
@@ -401,7 +424,7 @@ public sealed class RCGIMeshBlas
 			}
 			p.Nodes.CopyTo(d.Slice(32));
 			p.Tris.CopyTo(d.Slice(32 + p.Nodes.Length));
-			RCGIDiskCache.Save("blas2", key, data);
+			RCGIDiskCache.Save("blas3", key, data);
 		}
 		return p;
 	}
@@ -439,6 +462,11 @@ public sealed class RCGIMeshBlas
 			BinaryPrimitives.WriteSingleLittleEndian(s.Slice(52), t.UA.Y);
 			BinaryPrimitives.WriteSingleLittleEndian(s.Slice(56), d1.X);
 			BinaryPrimitives.WriteSingleLittleEndian(s.Slice(60), d1.Y);
+			bool hasNormals = t.NA.IsFinite() && t.NB.IsFinite() && t.NC.IsFinite();
+			BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(64), hasNormals ? OctPack(t.NA) : 0u);
+			BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(68), hasNormals ? OctPack(t.NB) : 0u);
+			BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(72), hasNormals ? OctPack(t.NC) : 0u);
+			BinaryPrimitives.WriteUInt32LittleEndian(s.Slice(76), hasNormals ? 1u : 0u);
 		}
 		return new Prepared { Nodes = nodes, Tris = tri, Count = count, Lo = mlo, Hi = mhi };
 	}
@@ -470,6 +498,20 @@ public sealed class RCGIMeshBlas
 		blas.Area = (float)area;
 		blas.Key = p.Key;
 		return blas;
+	}
+
+	/// Unit vector -> octahedral encoding, two snorm16 (GLSL unpackSnorm2x16; rcgi_geometry tri_normal).
+	private static uint OctPack(Vector3 n)
+	{
+		n /= Math.Abs(n.X) + Math.Abs(n.Y) + Math.Abs(n.Z);
+		float x = n.X, y = n.Y;
+		if (n.Z < 0f)
+		{
+			x = (1f - Math.Abs(n.Y)) * (n.X >= 0f ? 1f : -1f);
+			y = (1f - Math.Abs(n.X)) * (n.Y >= 0f ? 1f : -1f);
+		}
+		static uint Snorm(float v) => (ushort)(short)Math.Round(Math.Clamp(v, -1f, 1f) * 32767f);
+		return Snorm(x) | (Snorm(y) << 16);
 	}
 
 	private static void PutVec3(Span<byte> s, Vector3 v, float w)

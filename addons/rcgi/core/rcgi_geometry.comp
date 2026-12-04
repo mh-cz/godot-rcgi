@@ -76,6 +76,7 @@ layout(set = 0, binding = 16, std430) restrict readonly buffer BvhPrims {
 // 96 bytes. rows = world_to_local (mesh space), colours packed as for boxes,
 // blas.x = first node of its surface's BVH in blas_nodes, blas.y = first triangle in tris,
 // blas.z = flags (MESH_TWO_SIDED, MESH_DYNAMIC, MESH_REFLECT_ONLY).
+// colors.w: bit 0 = smooth normals (RCGI.SmoothTracedNormals), bits 8-15 = mip bias x 16 (TracedTextureBlur).
 // tex (RCGI.TracedTextures): halves x = uv scale, y = uv offset, z = tint.rg, w low = tint.b (linear albedo
 // colour without the texture); w bits 16-29 = layer in traced_textures, 30-31 = TEX_* mode.
 struct MeshInstance {
@@ -100,7 +101,7 @@ layout(set = 0, binding = 20, std430) restrict readonly buffer BlasNodes {
 	BvhNode blas_nodes[]; // per surface, node indices (skip) relative to its first node
 };
 
-// 64 bytes, mesh space, in each surface's leaf order: v0, e1 = v1 - v0, e2 = v2 - v0;
+// 80 bytes, mesh space, in each surface's leaf order: v0, e1 = v1 - v0, e2 = v2 - v0;
 // cross(e1, e2) points out of the mesh. Texture coordinates: uv = (uv0, uv1 - uv0), (v0.w, e1.w) = uv2 - uv0;
 // uv.x is NaN for meshes without them.
 struct Triangle {
@@ -108,6 +109,7 @@ struct Triangle {
 	vec4 e1;
 	vec4 e2;
 	vec4 uv;
+	uvec4 n; // vertex normals (octahedral snorm16 x 2) at v0, v1, v2; w = 1, 0 without normals
 };
 
 layout(set = 0, binding = 21, std430) restrict readonly buffer Triangles {
@@ -257,24 +259,68 @@ uint mesh_hit_id(int inst, int local_tri) {
 
 vec3 terrain_normal(int k, vec3 p);
 
-vec3 hit_normal(uint id, vec3 p) {
+// Point p's barycentric weights of v1 and v2 on triangle t of instance m (p near the triangle's plane).
+vec2 tri_barycentric(MeshInstance m, int t, vec3 p) {
+	vec3 e1 = tris[t].e1.xyz, e2 = tris[t].e2.xyz;
+	vec3 d = rows_point(m.rows[0], m.rows[1], m.rows[2], p) - tris[t].v0.xyz;
+	float d00 = dot(e1, e1), d01 = dot(e1, e2), d11 = dot(e2, e2), d20 = dot(d, e1), d21 = dot(d, e2);
+	float den = d00 * d11 - d01 * d01;
+	return abs(den) > 0.0 ? vec2(d11 * d20 - d01 * d21, d00 * d21 - d01 * d20) / den : vec2(1.0 / 3.0);
+}
+
+// Octahedral-encoded unit vector (RCGIMeshBlas.OctPack).
+vec3 tri_normal(uint packed) {
+	vec2 e = unpackSnorm2x16(packed);
+	vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+	float f = max(-n.z, 0.0);
+	n.x += n.x >= 0.0 ? -f : f;
+	n.y += n.y >= 0.0 ? -f : f;
+	return normalize(n);
+}
+
+// The geometric (face) normal and the shading normal at hit `id`, point p (world space). They differ only
+// on meshes with smooth normals (vertex normals blended across the triangle).
+void hit_normals(uint id, vec3 p, out vec3 face, out vec3 shading) {
 	if (is_terrain_id(id)) {
-		return terrain_normal(int(id - GEO_TERRAIN_BASE), p);
+		face = shading = terrain_normal(int(id - GEO_TERRAIN_BASE), p);
+		return;
 	}
 	if ((id & GEO_MESH_BIT) == 0u) {
-		return box_normal(int(id), p);
+		face = shading = box_normal(int(id), p);
+		return;
 	}
 	int inst = hit_instance(id);
 	int t = instances[inst].blas.y + hit_local_tri(id, inst);
 	MeshInstance m = instances[inst];
-	return rows_normal(m.rows[0], m.rows[1], m.rows[2], cross(tris[t].e1.xyz, tris[t].e2.xyz));
+	vec3 n = cross(tris[t].e1.xyz, tris[t].e2.xyz);
+	face = shading = rows_normal(m.rows[0], m.rows[1], m.rows[2], n);
+	uvec4 vn = tris[t].n;
+	if ((m.colors.w & 1u) != 0u && vn.w != 0u) {
+		vec2 b = tri_barycentric(m, t, p);
+		vec3 s = tri_normal(vn.x) * (1.0 - b.x - b.y) + tri_normal(vn.y) * b.x + tri_normal(vn.z) * b.y;
+		if (dot(s, n) > 0.0) { // on the triangle's outer side (else the vertex normals disagree: keep the face's)
+			shading = rows_normal(m.rows[0], m.rows[1], m.rows[2], s);
+		}
+	}
+}
+
+vec3 hit_normal(uint id, vec3 p) {
+	vec3 face, shading;
+	hit_normals(id, p, face, shading);
+	return shading;
 }
 
 // hit_normal() turned to face against the ray direction d: two-sided meshes are hit from either side.
-// (Hits on boxes and closed meshes already face the ray; inside hits are never shaded.)
+// (Hits on boxes and closed meshes already face the ray; inside hits are never shaded.) The side comes from
+// the face normal; a smooth normal tilted away from the ray (near silhouettes) falls back to the face's.
 vec3 hit_normal_facing(uint id, vec3 p, vec3 d) {
-	vec3 n = hit_normal(id, p);
-	return dot(n, d) > 0.0 ? -n : n;
+	vec3 face, shading;
+	hit_normals(id, p, face, shading);
+	if (dot(face, d) > 0.0) {
+		face = -face;
+		shading = -shading;
+	}
+	return dot(shading, d) < 0.0 ? shading : face;
 }
 
 // Albedo at hit `id`, point p. footprint = the ray's width there (m): picks the texture's mip level
@@ -311,16 +357,14 @@ vec3 hit_albedo(uint id, vec3 p, float footprint) {
 	} else {
 		MeshInstance m = instances[inst];
 		vec3 e1 = tris[t].e1.xyz, e2 = tris[t].e2.xyz;
-		vec3 d = rows_point(m.rows[0], m.rows[1], m.rows[2], p) - tris[t].v0.xyz;
-		float d00 = dot(e1, e1), d01 = dot(e1, e2), d11 = dot(e2, e2), d20 = dot(d, e1), d21 = dot(d, e2);
-		float den = d00 * d11 - d01 * d01;
-		vec2 b = abs(den) > 0.0 ? vec2(d11 * d20 - d01 * d21, d00 * d21 - d01 * d20) / den : vec2(1.0 / 3.0);
+		vec2 b = tri_barycentric(m, t, p);
 		at += d1 * b.x + d2 * b.y;
 		// Footprint in mesh space (world_to_local's mean scale) -> texels.
 		float to_local = pow(abs(determinant(mat3(m.rows[0].xyz, m.rows[1].xyz, m.rows[2].xyz))), 1.0 / 3.0);
 		float area = 0.5 * length(cross(e1, e2));
 		float texels_per_m = size * sqrt(uv_area / max(area, 1e-12));
 		lod = log2(max(footprint * to_local * texels_per_m, 1e-6));
+		lod += float((m.colors.w >> 8u) & 0xFFu) / 16.0; // TracedTextureBlur
 	}
 	vec3 tint = vec3(unpackHalf2x16(tx.z), unpackHalf2x16(tx.w & 0xFFFFu).x);
 	float layer = float((tx.w >> 16u) & 0x3FFFu);
