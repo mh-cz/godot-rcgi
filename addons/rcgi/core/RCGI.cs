@@ -174,11 +174,11 @@ public partial class RCGI : Node
 	[Export] public Godot.Collections.Array<NodePath> TerrainMeshes = [];
 	[ExportGroup("Look")]
 	/// How finely the GI is looked up on screen: once per N x N pixels - 1 = every pixel, 2 = half
-	/// resolution, 3 = a third, 4 = a quarter... Each pixel upsamples it from samples on its own surface
+	/// resolution, 3 = a third, 4 = a quarter, up to 8... Each pixel upsamples it from samples on its own surface
 	/// (same depth and facing); where none matches - edges, thin things - the pixel's own lookup is done
 	/// (all in a compute pass, RCGIScreenGi; glass looks it up in its material). Indirect light changes slowly across a surface, so even 4 is hard to tell from 1, while the
 	/// lookup was the biggest per-frame cost of the GI. Higher values soften GI detail on small objects.
-	[Export(PropertyHint.Range, "1,4,1")] public int GiResolution = 2;
+	[Export(PropertyHint.Range, "1,8,1")] public int GiResolution = 2;
 	[ExportSubgroup("Blur")]
 	/// Smooths the GI everywhere: the materials see each probe blended with the probes around it, out to
 	/// Blur Radius, through open space only (no light through walls). Hides the probe grid where light or
