@@ -33,6 +33,7 @@
 #define MESH_DYNAMIC 2 // skinned (skeleton meshes): skipped by passes that define GEO_STATIC_ONLY
 #define MESH_TRANSPARENT 4 // in the transparent BVH only; colours hold its transmittance
 #define MESH_REFLECT_ONLY 8 // hair cards etc. on skeleton meshes: hit only by passes that define GEO_REFLECTIONS
+#define MESH_ALPHA_TEST 16 // alpha scissor / hash: hits on texels with alpha below colors.w bits 1-7 / 127 pass through
 
 // Transparent primitives (glass, foliage cards: RCGIScene, transparent materials) are not in the main
 // BVH - rays and shadow rays pass through them - but in a second, separate one: transmittance() walks it
@@ -76,8 +77,10 @@ layout(set = 0, binding = 16, std430) restrict readonly buffer BvhPrims {
 // 96 bytes. rows = world_to_local (mesh space), colours packed as for boxes,
 // blas.x = first node of its surface's BVH in blas_nodes, blas.y = first triangle in tris,
 // blas.z = flags (MESH_TWO_SIDED, MESH_DYNAMIC, MESH_REFLECT_ONLY).
-// colors.w: bit 0 = smooth normals (RCGI.SmoothTracedNormals), bits 8-15 = mip bias x 16 (TracedTextureBlur),
+// colors.w: bit 0 = smooth normals (RCGI.SmoothTracedNormals), bits 1-7 = alpha x 127 (MESH_ALPHA_TEST: the cut
+// threshold; transparent: its coverage, see hit_glass), bits 8-15 = mip bias x 16 (TracedTextureBlur),
 // 16-23 / 24-31 = roughness / metallic x 255 (hit_spec; boxes and terrains carry them in colors.w too).
+// Transparent instances / boxes: colours' albedo = transmittance, emission = their own colour (hit_glass).
 // tex (RCGI.TracedTextures): halves x = uv scale, y = uv offset, z = tint.rg, w low = tint.b (linear albedo
 // colour without the texture); w bits 16-29 = layer in traced_textures, 30-31 = TEX_* mode.
 struct MeshInstance {
@@ -226,9 +229,10 @@ vec3 box_normal(int i, vec3 p) {
 
 // Moller-Trumbore in mesh space (d need not be unit length: t is the same parameter as in world
 // space). back = the ray hits the triangle from inside the mesh.
-bool intersect_tri(int t, vec3 o, vec3 d, out float th, out bool back) {
+bool intersect_tri(int t, vec3 o, vec3 d, out float th, out bool back, out vec2 bc) {
 	th = 0.0;
 	back = false;
+	bc = vec2(0.0);
 	vec3 e1 = tris[t].e1.xyz;
 	vec3 e2 = tris[t].e2.xyz;
 	vec3 p = cross(d, e2);
@@ -249,7 +253,21 @@ bool intersect_tri(int t, vec3 o, vec3 d, out float th, out bool back) {
 	}
 	th = dot(e2, q) * inv;
 	back = det < 0.0;
+	bc = vec2(u, v);
 	return true;
+}
+
+// MESH_ALPHA_TEST: whether the texel at barycentric bc (weights of v1, v2) of triangle t is a hole. Full-size
+// texels (mip 0): the cut shape doesn't depend on the ray's distance.
+bool tri_alpha_hole(int inst, int t, vec2 bc) {
+	vec4 uv = tris[t].uv;
+	if (isnan(uv.x)) {
+		return false;
+	}
+	uvec4 tx = instances[inst].tex;
+	vec2 at = (uv.xy + uv.zw * bc.x + vec2(tris[t].v0.w, tris[t].e1.w) * bc.y) * unpackHalf2x16(tx.x) + unpackHalf2x16(tx.y);
+	float cut = float((instances[inst].colors.w >> 1u) & 0x7Fu) / 127.0;
+	return textureLod(traced_textures, vec3(at, float((tx.w >> 16u) & 0x3FFFu)), 0.0).a < cut;
 }
 
 uint mesh_hit_id(int inst, int local_tri) {
@@ -436,11 +454,15 @@ void consider_box(inout Query q, int i, vec3 o, vec3 d) {
 	}
 }
 
-void consider_tri(inout Query q, int inst, int local_tri, int t, vec3 o, vec3 d, bool two_sided, bool cull_back) {
+void consider_tri(inout Query q, int inst, int local_tri, int t, vec3 o, vec3 d, bool two_sided, bool cull_back, bool alpha_test) {
 	float th;
 	bool back;
-	if (!intersect_tri(t, o, d, th, back) || th < q.t0 || (cull_back && (back || th < geo_dynamic_min_t))) {
+	vec2 bc;
+	if (!intersect_tri(t, o, d, th, back, bc) || th < q.t0 || th > q.best || (cull_back && (back || th < geo_dynamic_min_t))) {
 		return;
+	}
+	if (alpha_test && tri_alpha_hole(inst, t, bc)) {
+		return; // only for hits that would count: one texture fetch each
 	}
 	back = back && !two_sided; // open mesh: the back of a triangle is just another surface
 	uint id = mesh_hit_id(inst, local_tri);
@@ -481,6 +503,7 @@ void consider_mesh(inout Query q, int inst, vec3 o, vec3 d) {
 	int first_tri = m.blas.y;
 	bool two_sided = (m.blas.z & MESH_TWO_SIDED) != 0;
 	bool cull_back = (m.blas.z & MESH_DYNAMIC) != 0;
+	bool alpha_test = (m.blas.z & MESH_ALPHA_TEST) != 0;
 	int end = int(blas_nodes[base].skip);
 	int node = 0;
 	while (node < end && !(q.kind == Q_ANY && q.flag)) {
@@ -490,7 +513,7 @@ void consider_mesh(inout Query q, int inst, vec3 o, vec3 d) {
 			int first = int(n.leaf >> 8u);
 			int count = int(n.leaf & 0xFFu);
 			for (int k = first; k < first + count; k++) {
-				consider_tri(q, inst, k, first_tri + k, lo, ld, two_sided, cull_back);
+				consider_tri(q, inst, k, first_tri + k, lo, ld, two_sided, cull_back, alpha_test);
 			}
 			node = int(n.skip);
 		} else {
@@ -740,8 +763,9 @@ layout(set = 0, binding = 30, std430) restrict readonly buffer TransparentBvhPri
 };
 
 // Light let through along o + d * [t0, t1): product of the transmittance of each transparent object the
-// segment crosses (a box: the segment overlaps it; a mesh: it crosses one of its triangles).
-vec3 transmittance(vec3 o, vec3 d, float t0, float t1) {
+// segment crosses (a box: the segment overlaps it; a mesh: it crosses one of its triangles), except
+// primitive `skip` (index as in bvh_prims; -1 = none).
+vec3 transmittance_except(vec3 o, vec3 d, float t0, float t1, int skip) {
 	vec3 t = vec3(1.0);
 	if (transparent_count() == 0 || t1 <= t0) {
 		return t;
@@ -758,6 +782,9 @@ vec3 transmittance(vec3 o, vec3 d, float t0, float t1) {
 			int count = int(leaf & 0xFFu);
 			for (int k = first; k < first + count; k++) {
 				int p = int(tbvh_prims[k]);
+				if (p == skip) {
+					continue;
+				}
 				if (p < boxes_n) {
 					float tn, tf;
 					if (intersect_box(p, o, d, tn, tf) && max(tn, t0) < min(tf, t1)) {
@@ -777,6 +804,65 @@ vec3 transmittance(vec3 o, vec3 d, float t0, float t1) {
 		}
 	}
 	return t;
+}
+
+vec3 transmittance(vec3 o, vec3 d, float t0, float t1) {
+	return transmittance_except(o, d, t0, t1, -1);
+}
+
+// The nearest transparent surface along o + d * (0, t1): its hit id (GEO_NONE = none), distance and
+// primitive (for transmittance_except). Inside a glass box: its far side.
+uint nearest_transparent(vec3 o, vec3 d, float t1, out float best, out int prim) {
+	best = t1;
+	prim = -1;
+	uint id = GEO_NONE;
+	if (transparent_count() == 0) {
+		return id;
+	}
+	int boxes_n = box_count();
+	vec3 inv_d = safe_inverse(d);
+	int end = int(tbvh[0].skip);
+	int node = 0;
+	while (node < end) {
+		bool hit = aabb_overlaps(tbvh[node].lo, tbvh[node].hi, o, inv_d, 0.0, best);
+		uint leaf = tbvh[node].leaf;
+		if (hit && leaf != 0u) {
+			int first = int(leaf >> 8u);
+			int count = int(leaf & 0xFFu);
+			for (int k = first; k < first + count; k++) {
+				int p = int(tbvh_prims[k]);
+				if (p < boxes_n) {
+					float tn, tf;
+					if (intersect_box(p, o, d, tn, tf)) {
+						float th = tn > 1e-4 ? tn : tf;
+						if (th > 1e-4 && th < best) {
+							best = th;
+							prim = p;
+							id = uint(p);
+						}
+					}
+				} else {
+					Query q = new_query(Q_INTERVAL, 0.0, best);
+					consider_mesh(q, p - boxes_n, o, d);
+					if (q.id != GEO_NONE && q.best < best) {
+						best = q.best;
+						prim = p;
+						id = q.id;
+					}
+				}
+			}
+			node = int(tbvh[node].skip);
+		} else {
+			node = hit && leaf == 0u ? node + 1 : int(tbvh[node].skip);
+		}
+	}
+	return id;
+}
+
+// A transparent hit's own colour (rgb) and coverage (a): what of it reflections see over what's behind.
+vec4 hit_glass(uint id) {
+	uvec4 c = (id & GEO_MESH_BIT) == 0u ? boxes[id].colors : instances[hit_instance(id)].colors;
+	return vec4(colors_emission(c), float((c.w >> 1u) & 0x7Fu) / 127.0);
 }
 
 // Any hit closer than max_t (a ray starting inside a box counts as blocked).
@@ -819,7 +905,7 @@ bool hit_in_interval(uint id, vec3 o, vec3 d, float t0, float t1, out float best
 		vec3 lo = rows_point(m.rows[0], m.rows[1], m.rows[2], o);
 		vec3 ld = rows_dir(m.rows[0], m.rows[1], m.rows[2], d);
 		consider_tri(q, inst, local_tri, m.blas.y + local_tri, lo, ld, (m.blas.z & MESH_TWO_SIDED) != 0,
-		(m.blas.z & MESH_DYNAMIC) != 0);
+			(m.blas.z & MESH_DYNAMIC) != 0, (m.blas.z & MESH_ALPHA_TEST) != 0);
 	}
 	finish_interval(q);
 	best = q.best;

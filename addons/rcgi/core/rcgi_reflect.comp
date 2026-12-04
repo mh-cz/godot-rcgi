@@ -15,7 +15,12 @@
 // Temporal (RCGI.ReflectionTemporal, misc5.y): each frame only one texel of every n x n (misc5.w, rotating) is
 // traced, rcgi_reflect_temporal.comp fills the rest from earlier frames (blur radius included).
 // Shadow rays at the hit are most of the cost (one per lamp in range): only the strongest few lamps there
-// (misc4.x, RCGI.ReflectionShadowedLights) are shadowed, the rest added unshadowed; glass doesn't tint.
+// (misc4.x, RCGI.ReflectionShadowedLights) are shadowed, the rest added unshadowed; glass doesn't tint them
+// (a transmittance walk per shadow ray cost ~5% of the frame for a barely visible tint; the probes' light is tinted).
+// Glass and other transparent objects (the transparent BVH): the nearest one before each hit is shaded - its
+// colour by its coverage (alpha), lit like any hit, plus its Fresnel reflection of the probes' light - and
+// what's behind seen through it as alpha blending shows it, tinted by any further transparent objects.
+// Alpha scissor / hash meshes are no glass: they're traced with their texture's holes (MESH_ALPHA_TEST).
 // Bounces (misc4.z, RCGI.ReflectionBounces): a hit on a surface smooth enough to reflect (material roughness up
 // to misc3.x) continues the ray along its mirror direction, weighted by its Fresnel term (Schlick, metals
 // tinted by their albedo); its diffuse part is shaded as any hit. The last surface's reflection is the
@@ -85,14 +90,14 @@ bool rv_traced_now(ivec2 q, int frame, int n) {
 // Light leaving reflection hit `hit` (point p, normal n) towards the viewer: emission, the sun (shadowed) and
 // every lamp in range, of which only the `shadowed` strongest get a shadow ray. Otherwise as rc_scene
 // direct_light (same attenuation and cone).
-// albedo: the diffuse colour (metals: none).
-vec3 reflect_direct(uint hit, vec3 p, vec3 n, vec3 albedo, int shadowed) {
-	vec3 radiance = hit_emission(hit);
+// albedo: the diffuse colour (metals: none); emission: whether hit's emission counts (glass: no).
+vec3 reflect_direct(uint hit, vec3 p, vec3 n, vec3 albedo, bool emission, int shadowed) {
+	vec3 radiance = emission ? hit_emission(hit) : vec3(0.0);
 	vec3 surface = p + n * 0.01;
 	if (params.sun_dir.w > 0.5) {
 		float ndl = dot(n, params.sun_dir.xyz);
-		if (ndl > 0.0 && !occluded(surface, params.sun_dir.xyz, FAR_DIST)) {
-			radiance += albedo * params.sun_color.rgb * ndl;
+		if (ndl > 0.0) {
+			radiance += occluded(surface, params.sun_dir.xyz, FAR_DIST) ? vec3(0.0) : albedo * params.sun_color.rgb * ndl;
 		}
 	}
 	// The strongest lamps so far (unshadowed light, direction and distance), strongest first.
@@ -201,16 +206,39 @@ void main() {
 		float t;
 		bool inside;
 		uint id = closest_in_interval(o, dir, 0.0, rv.misc3.z, t, inside);
+		if (id != GEO_NONE && inside && b == 0) {
+			// Started inside something (the traced shape differs from the drawn one here): the GI stands in.
+			imageStore(rv_out, q, vec4(0.0, 0.0, 0.0, Pv.z));
+			return;
+		}
+		// Glass before the hit (or the sky): shaded, then what's behind it seen through it.
+		float t_end = id == GEO_NONE ? rv.misc3.z : t;
+		float tg;
+		int gprim;
+		uint gid = nearest_transparent(o, dir, t_end, tg, gprim);
+		if (gid != GEO_NONE && !(inside && tg >= t)) {
+			vec3 hg = o + dir * tg;
+			vec3 ng = hit_normal_facing(gid, hg, dir);
+			vec4 glass = hit_glass(gid);
+			vec2 gspec = hit_spec(gid);
+			vec3 gdiffuse = glass.rgb * glass.a * (1.0 - gspec.y);
+			vec3 gf0 = mix(vec3(0.04), glass.rgb, gspec.y);
+			vec3 gfresnel = gf0 + (max(vec3(1.0 - gspec.x), gf0) - gf0) * pow(1.0 - max(dot(ng, -dir), 0.0), 5.0);
+			// Its diffuse part and its reflection in one probe lookup (as the last surface below).
+			float fd = dot(gdiffuse, vec3(0.3, 0.6, 0.1)), fs = dot(gfresnel, vec3(0.3, 0.6, 0.1));
+			vec3 sn = normalize(mix(ng, reflect(dir, ng), fs / max(fd + fs, 1e-6)));
+			L += weight * (reflect_direct(gid, hg, ng, gdiffuse, false, b == 0 ? shadowed : min(shadowed, 1))
+				+ (gdiffuse + gfresnel) * sample_rc(hg, sn, -dir) * rv.misc3.y);
+			weight *= (1.0 - gfresnel) * (1.0 - glass.a) * transmittance_except(o, dir, 0.0, t_end, gprim);
+			if (max(weight.r, max(weight.g, weight.b)) < 0.02) {
+				break;
+			}
+		}
 		if (id == GEO_NONE) {
 			L += weight * sky(dir);
 			break;
 		}
 		if (inside) {
-			if (b == 0) {
-				// Started inside something (the traced shape differs from the drawn one here): the GI stands in.
-				imageStore(rv_out, q, vec4(0.0, 0.0, 0.0, Pv.z));
-				return;
-			}
 			L += weight * sample_rc(o, -dir, dir) * rv.misc3.y; // a mirror's reflection started inside: its probes
 			break;
 		}
@@ -234,7 +262,7 @@ void main() {
 		bool last = spec.x > rv.misc3.x || b == bounces - 1;
 		// Later surfaces: only the strongest lamp shadowed (shadow rays are most of the cost; seen in a
 		// mirror in a mirror, a missing shadow of a weaker lamp hardly shows).
-		L += weight * reflect_direct(id, h, hn, diffuse, b == 0 ? shadowed : min(shadowed, 1));
+		L += weight * reflect_direct(id, h, hn, diffuse, true, b == 0 ? shadowed : min(shadowed, 1));
 		if (last) {
 			// Too rough to trace on, or the last surface: the probes' light for both its diffuse part (around
 			// its normal) and its reflection (from the mirror direction), one lookup leaning between the two

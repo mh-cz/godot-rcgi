@@ -609,6 +609,7 @@ public partial class RCGI : Node
 		/// blocking it (rcgi_geometry transmittance).
 		public bool Transparent;
 		public Color Transmit;
+		public float Coverage; // transparent: its alpha (how much of its own colour reflections see)
 		public uint Spec; // SurfaceSpec: roughness / metallic for reflection bounces
 	}
 
@@ -637,9 +638,23 @@ public partial class RCGI : Node
 		public int HitBase;
 		public bool Transparent; // see BoxSource
 		public Color Transmit;
+		public float Coverage;
+		/// Alpha scissor / hash (and hair cards) with an albedo texture: traced as opaque with the texture's
+		/// holes cut out (rcgi_geometry MESH_ALPHA_TEST) once its texture layer exists (TracedAlphaTest);
+		/// until then (or if it can't be read) as glass of its average alpha.
+		public bool AlphaTest;
+		public float AlphaCut; // alpha below which a texel is a hole
 		public TracedTexture Tex; // TracedTextures
 		public uint Spec; // SurfaceSpec
 	}
+
+	private static bool TracedAlphaTest(in MeshSource m) => m.AlphaTest && m.Tex.Layer > 0;
+
+	private static bool IsAlphaTested(BaseMaterial3D src) =>
+		src.Transparency is BaseMaterial3D.TransparencyEnum.AlphaScissor or BaseMaterial3D.TransparencyEnum.AlphaHash;
+
+	private static float AlphaCutOf(BaseMaterial3D src) =>
+		src.Transparency == BaseMaterial3D.TransparencyEnum.AlphaScissor ? Mathf.Clamp(src.AlphaScissorThreshold, 0f, 1f) : 0.5f;
 
 	// Mesh hit id pages (HitPageSize ids each) -> mesh slot. Allocated from the end and never moved (a
 	// cached hit stays valid while its piece lives); when the id space runs out they're handed out again
@@ -2574,15 +2589,17 @@ public partial class RCGI : Node
 			ApplySourceParams(sm, src);
 			bool transparent = src.Transparency != BaseMaterial3D.TransparencyEnum.Disabled;
 			Color albedo = TracedAlbedo(src), transmit = transparent ? Transmittance(src) : default;
+			float coverage = transparent ? Coverage(src) : 1f;
 			Color emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0);
 			float energy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f;
 			for (int i = 0; i < _boxes.Count; i++)
 				if (_boxes[i].Alive && _boxes[i].Material == sm)
 				{
 					_structureChanged |= _boxes[i].Transparent != transparent // other BVH
+						|| transparent // glass colour / coverage (packed beside the transmittance)
 						|| _boxes[i].Spec != SurfaceSpec(src); // repacked
 					_boxes[i] = _boxes[i] with { Albedo = albedo, Emission = emission, EmissionEnergy = energy, Transparent = transparent, Transmit = transmit,
-						Spec = SurfaceSpec(src) };
+						Coverage = coverage, Spec = SurfaceSpec(src) };
 				}
 			for (int i = 0; i < _meshes.Count; i++)
 				if (_meshes[i].Alive && _meshes[i].Material == sm && _meshes[i].Skeleton == null)
@@ -2594,7 +2611,10 @@ public partial class RCGI : Node
 					m.EmissionEnergy = energy;
 					m.Transparent = transparent;
 					m.Transmit = transmit;
+					m.Coverage = coverage;
 					m.Tex = TracedTextureOf(src); // its layer is looked up again (UpdateTracedTextures)
+					m.AlphaTest = IsAlphaTested(src) && m.Tex.Texture != null;
+					m.AlphaCut = AlphaCutOf(src);
 					m.Spec = SurfaceSpec(src);
 					_meshes[i] = m;
 					_structureChanged = true;
@@ -2631,6 +2651,7 @@ public partial class RCGI : Node
 				Size = box.Size,
 				Transparent = transparent,
 				Transmit = transparent ? Transmittance(src) : default,
+				Coverage = transparent ? Coverage(src) : 1f,
 				Albedo = TracedAlbedo(src),
 				Emission = src.EmissionEnabled ? src.Emission.SrgbToLinear() : new Color(0, 0, 0),
 				EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
@@ -2725,7 +2746,10 @@ public partial class RCGI : Node
 					Material = sm,
 					Transparent = transparent,
 					Transmit = transparent ? Transmittance(src) : default,
+					Coverage = transparent ? Coverage(src) : 1f,
 					Tex = TracedTextureOf(src),
+					AlphaTest = IsAlphaTested(src) && src.AlbedoTexture != null && !src.Uv1Triplanar,
+					AlphaCut = AlphaCutOf(src),
 					Spec = SurfaceSpec(src),
 				});
 				_structureChanged = true;
@@ -3076,6 +3100,9 @@ public partial class RCGI : Node
 					EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
 					Material = sm,
 					Tex = TracedTextureOf(src),
+					// Hair cards: their texture's holes cut out (else solid sheets of their average colour).
+					AlphaTest = reflectOnly && src.AlbedoTexture != null && !src.Uv1Triplanar,
+					AlphaCut = AlphaCutOf(src),
 					Spec = SurfaceSpec(src),
 				}))
 					break;
@@ -3262,6 +3289,16 @@ public partial class RCGI : Node
 			return new Color(1f - alpha, 1f - alpha, 1f - alpha);
 		var white = new Color(1, 1, 1);
 		return white.Lerp(new Color(c.R, c.G, c.B), alpha);
+	}
+
+	/// A transparent material's alpha (with its texture's average alpha): how much of its own colour covers
+	/// what's behind it in reflections (rcgi_reflect glass layer).
+	private float Coverage(BaseMaterial3D src)
+	{
+		float alpha = src.AlbedoColor.A;
+		if (src.AlbedoTexture != null)
+			alpha *= TextureAverage(src.AlbedoTexture).A;
+		return Mathf.Clamp(alpha, 0f, 1f);
 	}
 
 	private Color TracedAlbedo(BaseMaterial3D src)
@@ -3744,7 +3781,7 @@ public partial class RCGI : Node
 				lastVisible = visible;
 			}
 			_primVisible[boxes + i] = visible;
-			if (m.Transparent)
+			if (m.Transparent && !TracedAlphaTest(m))
 			{
 				_primAlbedo[boxes + i] = visible ? m.Transmit : new Color(1, 1, 1);
 				_primEmission[boxes + i] = new Color(0, 0, 0);
@@ -4022,7 +4059,8 @@ public partial class RCGI : Node
 					else
 					{
 						WriteRowsAndColors(dst, _primXf[i].AffineInverse(), _primAlbedo[i], _primEmission[i]);
-						BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(60), _boxes[i].Spec); // colors.w
+						uint glass = _boxes[i].Transparent ? WriteGlass(dst, _boxes[i].Albedo, _boxes[i].Coverage, _primVisible[i]) : 0u;
+						BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(60), _boxes[i].Spec | glass); // colors.w
 					}
 					continue;
 				}
@@ -4036,11 +4074,15 @@ public partial class RCGI : Node
 				WriteRowsAndColors(inst, _primXf[i].AffineInverse(), _primAlbedo[i], _primEmission[i]);
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(64), _meshes[m].Blas.NodeBase);
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(68), _meshes[m].Blas.TriBase);
-				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(72), // MESH_TWO_SIDED | MESH_DYNAMIC | MESH_REFLECT_ONLY
-					(_meshes[m].TwoSided ? 1 : 0) | (_meshes[m].Skeleton != null ? 2 : 0) | (_meshes[m].ReflectOnly ? 8 : 0));
+				bool alphaTest = TracedAlphaTest(_meshes[m]);
+				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(72), // MESH_TWO_SIDED | MESH_DYNAMIC | MESH_REFLECT_ONLY | MESH_ALPHA_TEST
+					(_meshes[m].TwoSided || alphaTest ? 1 : 0) | (_meshes[m].Skeleton != null ? 2 : 0) | (_meshes[m].ReflectOnly ? 8 : 0)
+					| (alphaTest ? 16 : 0));
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(76), _meshes[m].HitBase);
 				PackTexture(inst.Slice(80), _meshes[m].Tex);
-				BinaryPrimitives.WriteUInt32LittleEndian(inst.Slice(60), SurfaceFlags() | _meshes[m].Spec); // colors.w
+				uint alphaBits = alphaTest ? AlphaBits(_meshes[m].AlphaCut)
+					: _meshes[m].Transparent ? WriteGlass(inst, _meshes[m].Albedo, _meshes[m].Coverage, _primVisible[i]) : 0u;
+				BinaryPrimitives.WriteUInt32LittleEndian(inst.Slice(60), SurfaceFlags() | _meshes[m].Spec | alphaBits); // colors.w
 			}
 			_boxData = boxBytes;
 			_instanceData = instBytes;
@@ -4087,7 +4129,8 @@ public partial class RCGI : Node
 		(_tbvhNodes, _tbvhPrims, _transparentCount) = BuildBvh(prims, boxes, transparent: true);
 	}
 
-	private bool PrimTransparent(int i, int boxes) => i < boxes ? _boxes[i].Transparent : _meshes[i - boxes].Transparent;
+	private bool PrimTransparent(int i, int boxes) =>
+		i < boxes ? _boxes[i].Transparent : _meshes[i - boxes].Transparent && !TracedAlphaTest(_meshes[i - boxes]);
 
 	private (byte[] Nodes, byte[] Prims, int Count) BuildBvh(int prims, int boxes, bool transparent)
 	{
@@ -4150,6 +4193,21 @@ public partial class RCGI : Node
 	}
 
 	/// 3 vec4 rows of the affine world_to_local, then 8 halves: albedo rgb, emission rgb, 2 padding.
+	private static uint AlphaBits(float alpha) => ((uint)Mathf.RoundToInt(Mathf.Clamp(alpha, 0f, 1f) * 127f)) << 1;
+
+	/// A transparent box / instance (after WriteRowsAndColors): its colour in the emission halves (glass
+	/// doesn't glow; the albedo halves hold its transmittance) for reflections to shade it; returns its
+	/// coverage for colors.w bits 1-7 (rcgi_geometry hit_glass). Hidden: nothing to see.
+	private static uint WriteGlass(Span<byte> dst, Color albedo, float coverage, bool visible)
+	{
+		if (!visible)
+			return 0u;
+		BinaryPrimitives.WriteHalfLittleEndian(dst.Slice(54), (Half)albedo.R);
+		BinaryPrimitives.WriteHalfLittleEndian(dst.Slice(56), (Half)albedo.G);
+		BinaryPrimitives.WriteHalfLittleEndian(dst.Slice(58), (Half)albedo.B);
+		return AlphaBits(coverage);
+	}
+
 	private static void WriteRowsAndColors(Span<byte> dst, Transform3D w2l, Color albedo, Color emission)
 	{
 		for (int row = 0; row < 3; row++)

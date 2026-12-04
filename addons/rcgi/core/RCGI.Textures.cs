@@ -73,13 +73,13 @@ public partial class RCGI
 		int size = PowerOfTwoSize(TracedTextureSize);
 		bool atlasChanged = false;
 		bool on = mode != TracedTextureMode.Average;
-		if (mode != _texMode || (on && size != _texSize))
+		if (mode != _texMode || size != _texSize)
 		{
-			bool drop = !on || size != _texSize;
+			// Average: free the textures (alpha-tested meshes' come back); other size: rebuild every layer.
+			bool drop = (!on && _texMode != TracedTextureMode.Average) || size != _texSize;
 			_texMode = mode;
 			if (drop)
 			{
-				// Average: free the textures; other size: rebuild every layer.
 				_texLayers.Clear();
 				_texLayerOf.Clear();
 				_texSize = size;
@@ -95,24 +95,21 @@ public partial class RCGI
 			_structureChanged = true; // repack every instance with the new mode
 			_snapFrame = ulong.MaxValue;
 		}
-		if (!on)
-		{
-			if (atlasChanged)
-				PublishTextureAtlas();
-			return;
-		}
 		long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
 		int added = 0;
 		for (int i = 0; i < _meshes.Count; i++)
 		{
 			MeshSource m = _meshes[i];
-			if (!m.Alive || m.Tex.Layer != 0)
+			// Average: only alpha-tested meshes need their texture (its holes).
+			if (!m.Alive || m.Tex.Layer != 0 || !(on || m.AlphaTest))
 				continue;
 			m.Tex.Layer = m.Tex.Texture == null ? -1 : TextureLayer(m.Tex.Texture, ref added) + 1;
 			if (m.Tex.Layer == 0)
 				m.Tex.Layer = -1;
 			_meshes[i] = m;
 			_structureChanged = true;
+			if (m.AlphaTest)
+				_snapFrame = ulong.MaxValue; // from glass to cut-out: other colours, other BVH
 		}
 		if (added > 0)
 		{
@@ -152,9 +149,9 @@ public partial class RCGI
 		return layer;
 	}
 
-	/// The texture at size x size (RGBA8, sRGB) with all its mipmaps. See-through texels are filled with the
-	/// texture's average colour (alpha-weighted, as TextureAverage), so cut-out cards and their mips don't
-	/// pick up the colour hidden under alpha 0.
+	/// The texture at size x size (RGBA8, sRGB) with all its mipmaps. See-through texels' colour is blended
+	/// towards the texture's average colour (alpha-weighted, as TextureAverage), so cut-out cards and their
+	/// mips don't pick up the colour hidden under alpha 0; alpha is kept (MESH_ALPHA_TEST).
 	private byte[] BuildTextureLayer(Texture2D tex, int size, out int mips)
 	{
 		mips = 1;
@@ -182,7 +179,6 @@ public partial class RCGI
 				d[i + 1] = (byte)Mathf.RoundToInt(Mathf.Lerp(fill.G * 255f, d[i + 1], a));
 				d[i + 2] = (byte)Mathf.RoundToInt(Mathf.Lerp(fill.B * 255f, d[i + 2], a));
 			}
-			d[i + 3] = 255;
 		}
 		img = Image.CreateFromData(size, size, false, Image.Format.Rgba8, d);
 		img.GenerateMipmaps();
@@ -190,7 +186,8 @@ public partial class RCGI
 		return img.GetData();
 	}
 
-	/// An instance's colors.w (rcgi_geometry MeshInstance): bit 0 smooth normals, bits 8-15 texture mip bias x 16.
+	/// An instance's colors.w (rcgi_geometry MeshInstance): bit 0 smooth normals, bits 8-15 texture mip bias x 16
+	/// (bits 1-7: alpha, AlphaBits; 16-31: SurfaceSpec).
 	private uint SurfaceFlags() => (_packedSmooth ? 1u : 0u) | ((uint)Mathf.RoundToInt(_packedBlur * 16f) & 0xFFu) << 8;
 
 	/// An instance's texture fields (rcgi_geometry MeshInstance.tex), 16 bytes.
@@ -204,7 +201,8 @@ public partial class RCGI
 		BinaryPrimitives.WriteHalfLittleEndian(dst.Slice(8), (Half)t.Tint.R);
 		BinaryPrimitives.WriteHalfLittleEndian(dst.Slice(10), (Half)t.Tint.G);
 		BinaryPrimitives.WriteHalfLittleEndian(dst.Slice(12), (Half)t.Tint.B);
-		uint high = mode == 0u ? 0u : ((uint)(t.Layer - 1) & 0x3FFFu) | (mode << 14);
+		// The layer even with TEX_AVERAGE: alpha-tested meshes read their holes from it.
+		uint high = (t.Layer > 0 ? (uint)(t.Layer - 1) & 0x3FFFu : 0u) | (mode << 14);
 		BinaryPrimitives.WriteUInt16LittleEndian(dst.Slice(14), (ushort)high);
 	}
 }
