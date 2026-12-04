@@ -105,7 +105,7 @@ public partial class RCGI : Node
 	///   room). With none placed there is no GI (unless Level Volume is on).
 	///   Best for indoor levels.
 	/// - Camera Volumes: nested volumes around the camera, for open areas and big worlds - fine probes
-	///   close by, each next one twice the size and spacing (CameraVolumeLevels): detail near the camera,
+	///   close by, each next one twice the size and CameraVolumeSpacingScale x the spacing (CameraVolumeLevels): detail near the camera,
 	///   light from far away, at a fixed cost however big the world. They scroll with the camera in place
 	///   (only the strip of new ground is traced). Placed RCGIVolumes still add their detail where they
 	///   exist (they win over them).
@@ -129,10 +129,14 @@ public partial class RCGI : Node
 	[Export] public Vector3 CameraVolumeSize = new(48, 16, 48);
 	/// Level-0 probe spacing (m) of the innermost camera volume.
 	[Export(PropertyHint.Range, "0.25,8,0.05,or_greater,suffix:m")] public float CameraVolumeSpacing = 0.75f;
-	/// Nested camera volumes: each next one twice the size and twice the probe spacing of the one inside
-	/// it (so about the same probe count each), lower in priority; their faces blend into each other.
+	/// Nested camera volumes: each next one twice the size and CameraVolumeSpacingScale x the probe spacing
+	/// of the one inside it, lower in priority; their faces blend into each other.
 	/// 3 with the defaults: 0.75 m probes out to 24 m, 1.5 m out to 48 m, 3 m out to 96 m.
 	[Export(PropertyHint.Range, "1,6")] public int CameraVolumeLevels = 3;
+	/// How much coarser each next camera volume's probes are than the one inside it (its size always doubles).
+	/// 2 = about the same probe count per level; lower = finer probes farther out (more probes, more cost:
+	/// 1.5 about 2.4x as many in the second level, 1 = 8x); higher = fewer, coarser ones.
+	[Export(PropertyHint.Range, "1,4,0.05")] public float CameraVolumeSpacingScale = 2f;
 	/// Placed RCGIVolumes only: just those within this distance (m) of the camera are built and kept in
 	/// GPU memory; the others cost nothing. Where a placed volume isn't loaded, whatever lies under it
 	/// lights the area (Camera Volume, Level Volume, or an AlwaysLoaded volume). When the nearby set
@@ -976,7 +980,7 @@ public partial class RCGI : Node
 		string name = property["name"].AsString();
 		bool hide = name switch
 		{
-			nameof(CameraVolumeSize) or nameof(CameraVolumeSpacing) or nameof(CameraVolumeLevels) => VolumeSetup != VolumeSetupMode.CameraVolume,
+			nameof(CameraVolumeSize) or nameof(CameraVolumeSpacing) or nameof(CameraVolumeLevels) or nameof(CameraVolumeSpacingScale) => VolumeSetup != VolumeSetupMode.CameraVolume,
 			nameof(LevelVolumeSpacing) => !LevelVolume,
 			_ => false,
 		};
@@ -1054,14 +1058,15 @@ public partial class RCGI : Node
 			for (int k = 0; k < Mathf.Clamp(CameraVolumeLevels, 1, 6); k++)
 			{
 				float scale = 1 << k;
+				float spacing = CameraVolumeSpacing * Mathf.Pow(Mathf.Clamp(CameraVolumeSpacingScale, 1f, 4f), k);
 				AddChild(new RCGIVolume
 				{
 					Name = $"CameraVolume{k}",
 					Generated = true,
 					Size = CameraVolumeSize * scale,
-					ProbeSpacing = CameraVolumeSpacing * scale,
+					ProbeSpacing = spacing,
 					// Blend into the next one over its own probe spacing x 2 (inside its faces).
-					BlendDistance = CameraVolumeSpacing * scale * 2f,
+					BlendDistance = spacing * 2f,
 					FollowCamera = true,
 					Priority = -100 - k, // finer wins
 				});
@@ -1962,7 +1967,7 @@ public partial class RCGI : Node
 			.Append(VisibilityResolution).Append(Clearance).Append(MaxRelocation).Append(ProbesInGeometry).Append(FarFromSurface)
 			.Append(KeepAboveFloor).Append(EmissiveClearance).Append(AutoProbeBudget).Append(TriangleCapacity)
 			.Append(MinBonePieceSize).Append(MergeLeafBones).Append(LevelPath).Append(SunPath).Append(WorldEnvironmentPath)
-			.Append(VolumeSetup).Append(CameraVolumeSize).Append(CameraVolumeSpacing).Append(CameraVolumeLevels)
+			.Append(VolumeSetup).Append(CameraVolumeSize).Append(CameraVolumeSpacing).Append(CameraVolumeLevels).Append(CameraVolumeSpacingScale)
 			.Append(LevelVolume).Append(LevelVolumeSpacing).Append(string.Join(",", TerrainMeshes));
 		foreach (Node n in root.FindChildren("*", "", true, false))
 			if (n is RCGIVolume v && v.IsVisibleInTree())
