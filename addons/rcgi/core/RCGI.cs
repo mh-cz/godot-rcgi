@@ -128,10 +128,10 @@ public partial class RCGI : Node
 	/// Extent (m) of the innermost camera volume, centred on the camera.
 	[Export] public Vector3 CameraVolumeSize = new(48, 16, 48);
 	/// Level-0 probe spacing (m) of the innermost camera volume.
-	[Export(PropertyHint.Range, "0.25,8,0.05,or_greater,suffix:m")] public float CameraVolumeSpacing = 0.75f;
+	[Export(PropertyHint.Range, "0.25,8,0.05,or_greater,suffix:m")] public float CameraVolumeSpacing = 0.5f;
 	/// Nested camera volumes: each next one twice the size and CameraVolumeSpacingScale x the probe spacing
 	/// of the one inside it, lower in priority; their faces blend into each other.
-	/// 3 with the defaults: 0.75 m probes out to 24 m, 1.5 m out to 48 m, 3 m out to 96 m.
+	/// 3 with the defaults: 0.5 m probes out to 24 m, 1 m out to 48 m, 2 m out to 96 m.
 	[Export(PropertyHint.Range, "1,6")] public int CameraVolumeLevels = 3;
 	/// How much coarser each next camera volume's probes are than the one inside it (its size always doubles).
 	/// 2 = about the same probe count per level; lower = finer probes farther out (more probes, more cost:
