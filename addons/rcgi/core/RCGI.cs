@@ -173,6 +173,13 @@ public partial class RCGI : Node
 	/// Static, height-map-shaped ground only.
 	[Export] public Godot.Collections.Array<NodePath> TerrainMeshes = [];
 	[ExportGroup("Look")]
+	/// How finely the GI is looked up on screen: once per N x N pixels - 1 = every pixel, 2 = half
+	/// resolution, 3 = a third, 4 = a quarter... Each pixel upsamples it from samples on its own surface
+	/// (same depth and facing); where none matches - edges, thin things - the pixel's own lookup is done
+	/// (all in a compute pass, RCGIScreenGi; glass looks it up in its material). Indirect light changes slowly across a surface, so even 4 is hard to tell from 1, while the
+	/// lookup was the biggest per-frame cost of the GI. Higher values soften GI detail on small objects.
+	[Export(PropertyHint.Range, "1,4,1")] public int GiResolution = 2;
+	[ExportSubgroup("Blur")]
 	/// Smooths the GI everywhere: the materials see each probe blended with the probes around it, out to
 	/// Blur Radius, through open space only (no light through walls). Hides the probe grid where light or
 	/// shadows change faster than the probe spacing (e.g. the shadows around a big glowing object).
@@ -186,12 +193,7 @@ public partial class RCGI : Node
 	/// relative to the brighter of the two: 0.5 = up to 2x, 0.75 = up to 4x. Keeps shadow edges and
 	/// light boundaries sharp while still smoothing the probe grid's steps. 1 = no limit.
 	[Export(PropertyHint.Range, "0.05,1,0.05")] public float BlurMaxDifference = 0.8f;
-	/// How finely the GI is looked up on screen: once per N x N pixels - 1 = every pixel, 2 = half
-	/// resolution, 3 = a third, 4 = a quarter... Each pixel upsamples it from samples on its own surface
-	/// (same depth and facing); where none matches - edges, thin things - the pixel's own lookup is done
-	/// (all in a compute pass, RCGIScreenGi; glass looks it up in its material). Indirect light changes slowly across a surface, so even 4 is hard to tell from 1, while the
-	/// lookup was the biggest per-frame cost of the GI. Higher values soften GI detail on small objects.
-	[Export(PropertyHint.Range, "1,4,1")] public int GiResolution = 2;
+	[ExportSubgroup("Contact shadows")]
 	/// Contact shadows: short shadows where objects meet (a box on the floor, feet, a shelf on a wall) that
 	/// the lights' shadow maps are too coarse or too biased to show. Screen-space, from the depth buffer,
 	/// for the 4 strongest shadow-casting lights at the camera (in the game and the RCGI preview).
@@ -205,6 +207,7 @@ public partial class RCGI : Node
 	[Export(PropertyHint.Range, "1,4,1")] public int ContactShadowResolution = 2;
 	/// Steps marched towards each light per pixel. Fewer = cheaper; too few can step over thin occluders.
 	[Export(PropertyHint.Range, "2,32,1")] public int ContactShadowSteps = 8;
+	[ExportSubgroup("Reflections")]
 	/// Traced reflections on smooth surfaces (roughness up to ReflectionMaxRoughness): per pixel one ray
 	/// along the mirror direction through the GI's traced scene, its hit lit by the same lights and GI.
 	/// Sharp and stable, but a simplified scene: one colour per object (no textures), flat-shaded
@@ -239,6 +242,7 @@ public partial class RCGI : Node
 	/// 4 = a sixteenth (16 frames). Higher: cheaper, but moving reflections lag and smear longer, and
 	/// reflections just come into view start blockier.
 	[Export(PropertyHint.Range, "2,4,1")] public int ReflectionTemporalSpread = 2;
+	[ExportSubgroup("Shading")]
 	/// Shading offsets along the normal / towards the viewer, in units of the region's level-0 spacing.
 	/// Keep them below half the thinnest wall's thickness.
 	[Export(PropertyHint.Range, "0,0.5,0.01")] public float NormalBias = 0.13f;
