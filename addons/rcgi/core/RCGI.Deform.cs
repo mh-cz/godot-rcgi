@@ -9,7 +9,7 @@ using System.Collections.Generic;
 /// instance, which the GI managers deform every frame on the GPU (RCGIManager.Deform.cs,
 /// rcgi_deform.comp) to the pose the engine draws. Only reflection rays see it (MESH_REFLECT_ONLY), and
 /// they skip the rigid pieces it stands for (MESH_NO_REFLECT). Hair cards get the same, instead of pieces.
-public partial class RCGI
+public partial class RCGI : ISerializationListener
 {
 	/// A deformed instance's skinning setup and its place in the packed data.
 	public sealed class DeformInfo
@@ -202,35 +202,34 @@ public partial class RCGI
 	/// a head) change the poses only while the skeleton updates: the engine puts the animated poses back
 	/// afterwards, so reading them later in the frame misses the modifiers. They are read in the skeleton's
 	/// skeleton_updated signal instead, where the modified poses are still in place.
-	private sealed class SkeletonPoses
+	private readonly Dictionary<Skeleton3D, RCGISkeletonPoses> _skeletonPoses = [];
+
+	/// Disconnects this node's skeleton_updated hooks (leaving the tree, before a C# reload).
+	private void UnhookSkeletons()
 	{
-		public Transform3D[] Poses = [];
-		public bool Fresh; // updated at least once (else read directly)
+		foreach ((Skeleton3D sk, RCGISkeletonPoses p) in _skeletonPoses)
+			if (IsInstanceValid(sk) && sk.IsConnected(Skeleton3D.SignalName.SkeletonUpdated, p.Hook))
+				sk.Disconnect(Skeleton3D.SignalName.SkeletonUpdated, p.Hook);
+		_skeletonPoses.Clear();
 	}
 
-	private readonly Dictionary<Skeleton3D, SkeletonPoses> _skeletonPoses = [];
+	/// The editor reloads C#: the hooks go now, while they are valid (BonePose connects new ones after).
+	public void OnBeforeSerialize() => UnhookSkeletons();
+
+	public void OnAfterDeserialize() { }
 
 	/// Bone `bone` of `skeleton`'s global pose (skeleton space) as drawn, modifiers included. Main thread.
 	private Transform3D BonePose(Skeleton3D skeleton, int bone)
 	{
-		if (!_skeletonPoses.TryGetValue(skeleton, out SkeletonPoses p))
+		if (!_skeletonPoses.TryGetValue(skeleton, out RCGISkeletonPoses p))
 		{
 			if (_skeletonPoses.Count > 0 && _skeletonPoses.Count % 32 == 0) // drop freed skeletons now and then
 				foreach (Skeleton3D gone in new List<Skeleton3D>(_skeletonPoses.Keys))
 					if (!IsInstanceValid(gone))
-						_skeletonPoses.Remove(gone);
-			p = new SkeletonPoses();
+						_skeletonPoses.Remove(gone); // its connection went with it
+			p = new RCGISkeletonPoses { Skeleton = skeleton };
 			_skeletonPoses[skeleton] = p;
-			Skeleton3D sk = skeleton;
-			sk.SkeletonUpdated += () =>
-			{
-				int n = sk.GetBoneCount();
-				if (p.Poses.Length != n)
-					p.Poses = new Transform3D[n];
-				for (int i = 0; i < n; i++)
-					p.Poses[i] = sk.GetBoneGlobalPose(i);
-				p.Fresh = true;
-			};
+			skeleton.Connect(Skeleton3D.SignalName.SkeletonUpdated, p.Hook);
 		}
 		return p.Fresh && bone < p.Poses.Length ? p.Poses[bone] : skeleton.GetBoneGlobalPose(bone);
 	}

@@ -73,6 +73,8 @@ public partial class RCGI
 		int size = PowerOfTwoSize(TracedTextureSize);
 		bool atlasChanged = false;
 		bool on = mode != TracedTextureMode.Average;
+		if (on != (_texMode != TracedTextureMode.Average))
+			RetraceTexturedBoxes(); // textured boxes: meshes while textures show, else boxes
 		if (mode != _texMode || size != _texSize)
 		{
 			// Average: free the textures (alpha-tested meshes' come back); other size: rebuild every layer.

@@ -104,10 +104,12 @@ vec3 reflect_direct(uint hit, vec3 p, vec3 n, vec3 albedo, bool emission, int sh
 	vec3 top_light[RV_MAX_SHADOWED];
 	vec4 top_dir[RV_MAX_SHADOWED];
 	float top_score[RV_MAX_SHADOWED];
+	uint top_mask[RV_MAX_SHADOWED]; // the light's shadow_caster_mask
 	for (int k = 0; k < RV_MAX_SHADOWED; k++) {
 		top_light[k] = vec3(0.0);
 		top_dir[k] = vec4(0.0);
 		top_score[k] = 0.0;
+		top_mask[k] = 0xFFFFFu;
 	}
 	int light_n = light_count();
 	for (int l = 0; l < light_n; l++) {
@@ -135,26 +137,32 @@ vec3 reflect_direct(uint hit, vec3 p, vec3 n, vec3 albedo, bool emission, int sh
 		vec3 c = albedo * lights[l].color_decay.rgb * ndl * att;
 		float score = max(dot(c, vec3(0.3, 0.6, 0.1)), 1e-8);
 		vec4 d = vec4(ldir, dist);
+		uint mask = uint(lights[l].spot.y);
 		// Into the top list; whatever drops out of it (or never gets in) is added unshadowed.
 		for (int k = 0; k < RV_MAX_SHADOWED; k++) {
 			if (k < shadowed && score > top_score[k]) {
 				vec3 tc = top_light[k];
 				vec4 td = top_dir[k];
 				float ts = top_score[k];
+				uint tm = top_mask[k];
 				top_light[k] = c;
 				top_dir[k] = d;
 				top_score[k] = score;
+				top_mask[k] = mask;
 				c = tc;
 				d = td;
 				score = ts;
+				mask = tm;
 			}
 		}
 		radiance += c; // zero if nothing dropped out
 	}
 	for (int k = 0; k < RV_MAX_SHADOWED; k++) {
+		geo_caster_mask = top_mask[k];
 		if (top_score[k] > 0.0 && !occluded(surface, top_dir[k].xyz, top_dir[k].w - 0.02)) {
 			radiance += top_light[k];
 		}
+		geo_caster_mask = 0xFFFFFu;
 	}
 	return radiance;
 }

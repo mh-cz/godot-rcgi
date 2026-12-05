@@ -354,6 +354,16 @@ public partial class RCGI : Node
 	/// the whole region relighting every frame. Switching one on / off or changing its colour or energy
 	/// still updates everything it reaches. Spot lights (flagged or not) only update around their cone.
 	[Export(PropertyHint.Range, "0.5,30,0.5,or_greater")] public float DynamicLightReach = 6f;
+	/// Moving lights as the GI sees them are held still and moved in steps: once a light has moved this far
+	/// (m) or turned DynamicLightTurn from where the GI last had it, and the relight for the last step is
+	/// done. Every probe then shows the same light position - a light moving every frame (a headlamp on a
+	/// walking body) otherwise leaves a patchwork of bricks relit for different positions. Larger = fewer,
+	/// bigger steps in the bounce light. 0 = follow every frame.
+	[Export(PropertyHint.Range, "0,2,0.05,or_greater,suffix:m")] public float DynamicLightStep = 0.25f;
+	[Export(PropertyHint.Range, "0,45,0.5,or_greater,suffix:°")] public float DynamicLightTurn = 5f;
+	/// Longest a step waits (s) for the previous relight to finish (it never does while something else
+	/// keeps moving: a door, another moving light).
+	[Export(PropertyHint.Range, "0,2,0.05,or_greater,suffix:s")] public float DynamicLightMaxWait = 0.5f;
 	/// Moving objects smaller than this (m, longest side of the area they moved through) only wake bricks
 	/// within SmallObjectReach x their size, for their own change and their shadows. A person barely
 	/// changes what a probe 30 m away sees, and the coarse levels' unlimited reach would otherwise wake
@@ -1679,6 +1689,7 @@ public partial class RCGI : Node
 
 	public override void _ExitTree()
 	{
+		UnhookSkeletons();
 		if (!_isPreview)
 		{
 			ReleaseShadows();
@@ -2696,6 +2707,7 @@ public partial class RCGI : Node
 				}
 		}
 		_snapFrame = ulong.MaxValue; // re-read colours this frame
+		RetraceTexturedBoxes(); // a box's texture set or removed
 	}
 
 	/// Starts tracking a mesh instance: converts its materials and adds its box / mesh pieces.
@@ -2708,9 +2720,11 @@ public partial class RCGI : Node
 		_snapFrame = ulong.MaxValue;
 		_pollAll = true;
 		BaseMaterial3D whole = SourceMaterial(mi.MaterialOverride);
-		if (mi.Mesh is BoxMesh box)
+		BaseMaterial3D boxSrc = mi.Mesh is BoxMesh boxMesh
+			? whole ?? SourceMaterial(OwnSurfaceMaterial(mi, 0)) ?? SourceMaterial(boxMesh.Material) : null;
+		if (mi.Mesh is BoxMesh box && !TexturedBox(boxSrc)) // textured: traced as a mesh below (its UVs)
 		{
-			BaseMaterial3D src = whole ?? SourceMaterial(OwnSurfaceMaterial(mi, 0)) ?? SourceMaterial(box.Material);
+			BaseMaterial3D src = boxSrc;
 			if (src == null)
 				return;
 			ShaderMaterial sm = Convert(src);
@@ -2884,6 +2898,35 @@ public partial class RCGI : Node
 				if (--_meshes[i].Blas.Users == 0)
 					_noRoom.Clear(); // its space can be reclaimed: what didn't fit before may now
 			}
+	}
+
+	/// A BoxMesh traced as a mesh instead of an oriented box: one with an albedo texture while TracedTextures
+	/// shows textures (an oriented box has a single colour).
+	private bool TexturedBox(BaseMaterial3D src)
+		=> src?.AlbedoTexture != null && !src.Uv1Triplanar && TracedTextures != TracedTextureMode.Average;
+
+	/// BoxMeshes whose texture now decides otherwise (TracedTextures switched on / off, a texture set or
+	/// removed) are registered again, as boxes or as meshes.
+	private void RetraceTexturedBoxes()
+	{
+		var traced = new Dictionary<MeshInstance3D, (bool AsBox, ShaderMaterial Material)>();
+		foreach (BoxSource b in _boxes)
+			if (b.Alive && b.Node != null)
+				traced[b.Node] = (true, b.Material);
+		foreach (MeshSource m in _meshes)
+			if (m.Alive && m.Node is MeshInstance3D mi && mi.Mesh is BoxMesh)
+				traced.TryAdd(mi, (false, m.Material));
+		List<MeshInstance3D> redo = null;
+		foreach (var (mi, (asBox, sm)) in traced)
+			if (IsInstanceValid(mi) && mi.Mesh is BoxMesh && sm != null && asBox == TexturedBox(SourceMaterial(sm)))
+				(redo ??= []).Add(mi);
+		if (redo == null)
+			return;
+		foreach (MeshInstance3D mi in redo)
+		{
+			Unregister(mi);
+			Register(mi);
+		}
 	}
 
 	/// Runs a BVH build that appends to the shared node / triangle lists; rolls it back if the result
@@ -3785,6 +3828,7 @@ public partial class RCGI : Node
 	private const int BoxHotFrames = 300, ColdPollEvery = 4;
 	private bool[] _primVisible = [];
 	private Color[] _primAlbedo = [], _primEmission = [];
+	private uint[] _primLayers = []; // meshes' render layers (CasterLayers): lights' shadow_caster_mask picks the GI shadow casters
 	private float[] _lightSig = [];
 	private int[] _lightIdle = [], _meshIdle = [];
 
@@ -3804,6 +3848,7 @@ public partial class RCGI : Node
 			_primVisible = new bool[prims];
 			_primAlbedo = new Color[prims];
 			_primEmission = new Color[prims];
+			_primLayers = new uint[prims];
 		}
 		if (_boxXf.Length != boxes)
 		{
@@ -3848,6 +3893,7 @@ public partial class RCGI : Node
 		}
 		Node lastNode = null;
 		bool lastVisible = false;
+		uint lastLayers = 0;
 		for (int i = 0; i < _meshes.Count; i++)
 		{
 			MeshSource m = _meshes[i];
@@ -3855,13 +3901,18 @@ public partial class RCGI : Node
 			if (m.Alive && IsInstanceValid(m.Node))
 			{
 				if (m.Node == lastNode) // a skinned mesh's bone pieces share their node
+				{
 					visible = lastVisible;
+					_primLayers[boxes + i] = lastLayers;
+				}
 				else if (all || i >= _meshIdle.Length || _meshIdle[i] < BoxHotFrames || i % ColdPollEvery == _pollPhase
 					|| boxes + i >= _primVisible.Length)
 				{
 					visible = m.Node.IsVisibleInTree();
-					if (i < _meshIdle.Length && visible != _primVisible[boxes + i])
+					uint layers = m.Node.Layers & CasterLayers;
+					if (i < _meshIdle.Length && (visible != _primVisible[boxes + i] || layers != _primLayers[boxes + i]))
 						_meshIdle[i] = 0;
+					_primLayers[boxes + i] = layers;
 				}
 				else
 				{
@@ -3869,6 +3920,7 @@ public partial class RCGI : Node
 				}
 				lastNode = m.Node;
 				lastVisible = visible;
+				lastLayers = _primLayers[boxes + i];
 			}
 			_primVisible[boxes + i] = visible;
 			if (m.Transparent && !TracedAlphaTest(m))
@@ -4094,6 +4146,7 @@ public partial class RCGI : Node
 			_primAlive = new bool[prims];
 			_packedAlbedo = new Color[prims];
 			_packedEmission = new Color[prims];
+			_packedLayers = new uint[prims];
 		}
 
 		// What changed since the last pack: only those primitives are re-packed, and the top-level BVH is
@@ -4134,7 +4187,8 @@ public partial class RCGI : Node
 			{
 				moved = deformMoved = true; // its pose left its bounds: the top level is refitted (and uploaded)
 			}
-			else if (alive && (_primAlbedo[i] != _packedAlbedo[i] || _primEmission[i] != _packedEmission[i]))
+			else if (alive && (_primAlbedo[i] != _packedAlbedo[i] || _primEmission[i] != _packedEmission[i]
+				|| _primLayers[i] != _packedLayers[i]))
 			{
 				dirty = true;
 			}
@@ -4157,6 +4211,7 @@ public partial class RCGI : Node
 			{
 				_packedAlbedo[i] = _primAlbedo[i];
 				_packedEmission[i] = _primEmission[i];
+				_packedLayers[i] = _primLayers[i];
 				if (i < boxes)
 				{
 					Span<byte> dst = boxBytes.AsSpan(i * BoxStride, BoxStride);
@@ -4181,9 +4236,9 @@ public partial class RCGI : Node
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(64), _meshes[m].Blas.NodeBase);
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(68), _meshes[m].Blas.TriBase);
 				bool alphaTest = TracedAlphaTest(_meshes[m]);
-				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(72), // MESH_TWO_SIDED | DYNAMIC | REFLECT_ONLY | ALPHA_TEST | NO_REFLECT
+				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(72), // MESH_TWO_SIDED | DYNAMIC | REFLECT_ONLY | ALPHA_TEST | NO_REFLECT, render layers << 8
 					(_meshes[m].TwoSided || alphaTest ? 1 : 0) | (_meshes[m].Skeleton != null ? 2 : 0) | (_meshes[m].ReflectOnly ? 8 : 0)
-					| (alphaTest ? 16 : 0) | (_meshes[m].NoReflect ? 32 : 0));
+					| (alphaTest ? 16 : 0) | (_meshes[m].NoReflect ? 32 : 0) | (int)(_primLayers[i] << 8));
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(76), _meshes[m].HitBase);
 				PackTexture(inst.Slice(80), _meshes[m].Tex);
 				uint alphaBits = alphaTest ? AlphaBits(_meshes[m].AlphaCut)
@@ -4275,6 +4330,7 @@ public partial class RCGI : Node
 	private bool[] _primAlive = [];
 	private Transform3D[] _boxRaw = []; // box node transforms the packed _primXf were built from
 	private Color[] _packedAlbedo = [], _packedEmission = [];
+	private uint[] _packedLayers = [];
 	private Vector3[] _primLo = [], _primHi = [];
 	private readonly List<int> _dirtyPrims = [];
 
@@ -4332,14 +4388,19 @@ public partial class RCGI : Node
 			BinaryPrimitives.WriteHalfLittleEndian(c.Slice(k * 2), (Half)Mathf.Min(halves[k], 65000f));
 	}
 
+	/// The 20 render layers: a mesh's Layers and a light's ShadowCasterMask, compared on the GPU for GI shadow rays.
+	private const uint CasterLayers = 0xFFFFF;
+
 	/// Writes one light's GPU data (4 vec4) at f[o..o+15]; all zero if it doesn't feed GI.
-	/// Layout: position+range, colour+decay, spot direction+cos(angle) (w < -1.5 = omni), x cone exponent.
+	/// Layout: position+range, colour+decay, spot direction+cos(angle) (w < -1.5 = omni), x cone exponent,
+	/// y shadow_caster_mask (meshes on none of its layers don't shadow it in the GI, like in Godot).
 	/// f[o+15] = 1 marks a contributing light (ignored by the GPU).
 	public bool WriteLight(Light3D light, float[] f, int o)
 	{
 		Array.Clear(f, o, LightFloats);
 		if (!IncludeLocalLights || !IsInstanceValid(light) || !light.IsVisibleInTree() || light.LightBakeMode == Light3D.BakeMode.Disabled)
 			return false;
+		Transform3D xf = GiTransform(light);
 
 		float range, decay, cosCone = -2f, coneExp = 1f;
 		Vector3 dir = Vector3.Zero;
@@ -4349,7 +4410,7 @@ public partial class RCGI : Node
 			decay = spot.SpotAttenuation;
 			cosCone = Mathf.Cos(Mathf.DegToRad(spot.SpotAngle));
 			coneExp = 1f / Mathf.Max(spot.SpotAngleAttenuation, 1e-4f);
-			dir = -spot.GlobalBasis.Z.Normalized(); // spots shine along -Z
+			dir = -xf.Basis.Z.Normalized(); // spots shine along -Z
 		}
 		else
 		{
@@ -4360,12 +4421,47 @@ public partial class RCGI : Node
 
 		// Godot multiplies non-physical light energy by PI (the diffuse BRDF divides it back out).
 		Color c = light.LightColor.SrgbToLinear() * (light.LightEnergy * Mathf.Pi * light.LightIndirectEnergy);
-		PutVec4(f, o + 0, light.GlobalPosition, range);
+		PutVec4(f, o + 0, xf.Origin, range);
 		f[o + 4] = c.R; f[o + 5] = c.G; f[o + 6] = c.B; f[o + 7] = decay;
 		PutVec4(f, o + 8, dir, cosCone);
 		f[o + 12] = coneExp;
+		f[o + 13] = light.ShadowCasterMask & CasterLayers; // exact in a float (20 bits)
 		f[o + 15] = 1f;
 		return true;
+	}
+
+	// Moving lights where the GI has them (DynamicLightStep): held transform, and since when a step waits.
+	private readonly Dictionary<Light3D, (Transform3D Xf, ulong WaitingSince)> _heldLights = [];
+
+	/// Where the GI has the light: its transform, or for a moving light the one it was last stepped to.
+	private Transform3D GiTransform(Light3D light)
+	{
+		Transform3D now = light.GlobalTransform;
+		if (!RCGIManager.IsDynamicLight(light))
+			return now;
+		if (!_heldLights.TryGetValue(light, out var held))
+		{
+			_heldLights[light] = (now, 0);
+			return now;
+		}
+		bool moved = now.Origin.DistanceTo(held.Xf.Origin) > DynamicLightStep
+			|| (light is not OmniLight3D && held.Xf.Basis.Z.Normalized().AngleTo(now.Basis.Z.Normalized()) > Mathf.DegToRad(DynamicLightTurn));
+		if (!moved)
+		{
+			if (held.WaitingSince != 0)
+				_heldLights[light] = (held.Xf, 0);
+			return held.Xf;
+		}
+		ulong t = Time.GetTicksMsec();
+		ulong since = held.WaitingSince != 0 ? held.WaitingSince : t;
+		bool waited = (t - since) / 1000f >= DynamicLightMaxWait;
+		if (Rc != null && Rc.MoverWorkPending && !waited)
+		{
+			_heldLights[light] = (held.Xf, since); // the last step's relight is still going
+			return held.Xf;
+		}
+		_heldLights[light] = (now, 0);
+		return now;
 	}
 
 	private float[] _packedLightSig;

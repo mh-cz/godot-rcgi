@@ -46,6 +46,11 @@
 // skin and spread that colour over its whole cell, blinking as the hand moves from probe to probe.
 float geo_dynamic_min_t = 0.0;
 
+// Render layers that cast shadows in occluded() / transmittance(): a pass sets a light's shadow_caster_mask
+// around its shadow ray, so meshes on none of those layers don't shadow that light (e.g. a head lamp
+// inside the player's head). Mesh layers are in blas.z >> 8; boxes always cast.
+uint geo_caster_mask = 0xFFFFFu;
+
 // 64 bytes. world_to_local maps the box to the unit cube [-0.5, 0.5]^3, stored as the 3 rows of the
 // affine matrix: local[k] = dot(rows[k].xyz, p) + rows[k].w. Colours are halves:
 // x = albedo.rg, y = (albedo.b, emission.r), z = emission.gb (albedo linear, emission linear rgb * energy).
@@ -77,7 +82,7 @@ layout(set = 0, binding = 16, std430) restrict readonly buffer BvhPrims {
 
 // 96 bytes. rows = world_to_local (mesh space), colours packed as for boxes,
 // blas.x = first node of its surface's BVH in blas_nodes, blas.y = first triangle in tris,
-// blas.z = flags (MESH_TWO_SIDED, MESH_DYNAMIC, MESH_REFLECT_ONLY, MESH_ALPHA_TEST, MESH_NO_REFLECT).
+// blas.z = flags (MESH_TWO_SIDED, MESH_DYNAMIC, MESH_REFLECT_ONLY, MESH_ALPHA_TEST, MESH_NO_REFLECT), render layers << 8.
 // colors.w: bit 0 = smooth normals (RCGI.SmoothTracedNormals), bits 1-7 = alpha x 127 (MESH_ALPHA_TEST: the cut
 // threshold; transparent: its coverage, see hit_glass), bits 8-15 = mip bias x 16 (TracedTextureBlur),
 // 16-23 / 24-31 = roughness / metallic x 255 (hit_spec; boxes and terrains carry them in colors.w too).
@@ -494,6 +499,9 @@ void consider_mesh(inout Query q, int inst, vec3 o, vec3 d) {
 		return;
 	}
 #endif
+	if (q.kind == Q_ANY && ((uint(m.blas.z) >> 8u) & geo_caster_mask) == 0u) {
+		return;
+	}
 #ifdef GEO_STATIC_ONLY
 	// Merge masks and visibility maps guard against light leaking through walls; moving skeleton meshes
 	// shouldn't block them (and a cached mask would keep whatever pose they had).

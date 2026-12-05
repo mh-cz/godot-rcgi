@@ -1932,8 +1932,12 @@ public partial class RCGIManager : Node
 					_markingScroll = IsScrollNew(b, now) && !near; // new ground's probes coming on
 					if (_markingScroll)
 						b.ScrollTicks = now;
+					// Probes moved only because a skeleton mesh zone moved or ground scrolled in: the world
+					// didn't change. Paced and settling like a skeleton mesh change - as a static change its
+					// SettleUpdates bounce generations spread over the whole scene every time the player walked.
+					_markingSkeletonMesh = !near && !_markingScroll && !GeometryChangeAt(changed, b.Bounds);
 					MarkBrick(b, ModeFull, near);
-					_markingScroll = false;
+					_markingScroll = _markingSkeletonMesh = false;
 				}
 			_rpMoved += movedCount;
 			_rpOn += onCount;
@@ -2296,6 +2300,15 @@ public partial class RCGIManager : Node
 	}
 
 	/// Whether a re-place only follows things still moving (every geometry change it covers touches one).
+	/// Whether a re-placement's geometry change (not a skeleton mesh zone or scrolled ground) covers area.
+	private static bool GeometryChangeAt(List<(Aabb Box, bool Geometry)> changed, Aabb area)
+	{
+		foreach (var (box, geometry) in changed)
+			if (geometry && box.Intersects(area))
+				return true;
+		return false;
+	}
+
 	private bool MovingRePlace(List<(Aabb Box, bool Geometry)> changed)
 	{
 		if (_moving.Count == 0)
@@ -2602,7 +2615,7 @@ public partial class RCGIManager : Node
 	}
 
 	/// A light flagged as moving: metadata rcgi_dynamic = true, or in the "rcgi_dynamic" group.
-	private static bool IsDynamicLight(Light3D light)
+	internal static bool IsDynamicLight(Light3D light)
 	{
 		return IsInstanceValid(light) && (light.IsInGroup(RCGISN.rcgi_dynamic)
 			|| (light.HasMeta(RCGISN.rcgi_dynamic) && light.GetMeta(RCGISN.rcgi_dynamic).AsBool()));
@@ -3117,7 +3130,11 @@ public partial class RCGIManager : Node
 				{
 					if (b.TracedFrame == _frame)
 					{
-						int gen = Math.Max(b.UpdateGen, b.MergeGen);
+						// Level 0: its own trace's generation only. A MergeGen handed down from above in the same
+						// frame is far light changing (no bounce wake when merged alone, see Propagate); taking it
+						// here started scene-wide bounce waves whenever a scroll's upper-level traces met level-0
+						// traces of a moving light.
+						int gen = level == 0 ? b.UpdateGen : Math.Max(b.UpdateGen, b.MergeGen);
 						b.MergeGen = 0;
 						b.MergeWait = 0;
 						merged[b.Entry].Add(b);

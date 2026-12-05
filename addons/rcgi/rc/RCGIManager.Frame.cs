@@ -80,6 +80,18 @@ public partial class RCGIManager
 
 	private long _mainWaitTicks;
 
+	/// After the last frame's scheduling: some relight for moving objects / lights is still waiting (budget,
+	/// MovingUpdateRate). Read on the main thread between frames (RCGI.DynamicLightStep).
+	public bool MoverWorkPending { get; private set; }
+
+	private bool AnyMoverWork()
+	{
+		foreach (Brick b in _bricks)
+			if (b.Changed && b.MoverWork)
+				return true;
+		return false;
+	}
+
 	/// Its frame is still running on the worker.
 	public bool Busy => _frameTask != null && !_frameTask.IsCompleted;
 
@@ -255,6 +267,7 @@ public partial class RCGIManager
 		byte[] workList = BuildWorkList(out int workLength, out int[] traceOffsets, out int[] traceCounts, out int[] mergeOffsets, out int[] mergeCounts,
 			out int[][] blurOffsets, out int[][] blurCounts);
 		long tSchedule = Stopwatch.GetTimestamp();
+		MoverWorkPending = AnyMoverWork();
 		// Lights: repacked by the scene only when one changed (CaptureInputs).
 		byte[] lightData = _inLightData;
 		int lightCount = _inLightCount;

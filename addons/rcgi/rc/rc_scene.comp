@@ -5,7 +5,7 @@ struct Light {
 	vec4 position_range; // xyz position, w range
 	vec4 color_decay; // rgb colour (energy * PI * indirect energy), a distance attenuation exponent
 	vec4 direction_cone; // xyz spot direction, w cos(spot angle); w < -1.5 = omni
-	vec4 spot; // x cone attenuation exponent
+	vec4 spot; // x cone attenuation exponent, y shadow_caster_mask (render layers whose meshes shadow it)
 };
 
 layout(set = 0, binding = 8, std430) restrict readonly buffer Lights {
@@ -207,10 +207,14 @@ vec3 direct_light(uint hit, vec3 p, vec3 n, float footprint) {
 			float rim = max(1e-4, (1.0 - scos) / (1.0 - cone));
 			att *= 1.0 - pow(rim, lights[l].spot.x);
 		}
-		if (att <= 1e-5 || occluded(surface, ldir, dist - 0.02)) {
+		if (att <= 1e-5) {
 			continue;
 		}
-		radiance += albedo * lights[l].color_decay.rgb * ndl * att * transmittance(surface, ldir, 0.0, dist - 0.02);
+		geo_caster_mask = uint(lights[l].spot.y);
+		bool shadowed = occluded(surface, ldir, dist - 0.02);
+		vec3 through = shadowed ? vec3(0.0) : transmittance(surface, ldir, 0.0, dist - 0.02);
+		geo_caster_mask = 0xFFFFFu;
+		radiance += albedo * lights[l].color_decay.rgb * ndl * att * through;
 	}
 	return radiance;
 }

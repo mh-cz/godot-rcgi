@@ -88,14 +88,14 @@ public partial class RCGIVolume : Node3D
 	}
 
 	/// Editor: whether volumes are drawn and clickable (RCGIPlugin's "RCGI Volumes" toggle). When off, only
-	/// the selected volume shows (outline, probe dots, handles). Kept on the main loop object so it
+	/// the selected volume shows (outline, probe dots, handles); off by default. Kept on the main loop object so it
 	/// survives the C# reload after a build.
 	public static bool EditorShowVolumes
 	{
 		get
 		{
 			GodotObject loop = Engine.GetMainLoop();
-			return loop == null || !loop.HasMeta(RCGISN.rcgi_show_volumes) || loop.GetMeta(RCGISN.rcgi_show_volumes).AsBool();
+			return loop != null && loop.HasMeta(RCGISN.rcgi_show_volumes) && loop.GetMeta(RCGISN.rcgi_show_volumes).AsBool();
 		}
 		set => Engine.GetMainLoop()?.SetMeta(RCGISN.rcgi_show_volumes, value);
 	}
