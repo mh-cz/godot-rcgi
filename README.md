@@ -10,7 +10,7 @@ RCGI uses **volumes** and light probes in your level. Either place the volumes b
 
 ## Requirements
 
-- Godot 4 or Redot, the **.NET / C#** version
+- Godot 4 or Redot, the **.NET / C#** MONO version
 - **.NET 8** or newer (the code uses C# 12)
 - The **Forward+** renderer. Mobile and Compatibility are not supported.
 
