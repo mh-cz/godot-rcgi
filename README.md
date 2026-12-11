@@ -6,7 +6,7 @@ This addon evolves as I keep working with it
 
 ### How it works
 
-RCGI uses volumes and light probes in your level. Either place the volumes by hand or switch to a Camera Volume. Each probe looks around and records how much light reaches it from every direction. The probes are arranged in layers called **cascades**: close detail is captured finely and far-away light more coarsely. That is what keeps it fast. Surfaces then read the light from the nearest probes.
+RCGI uses **volumes** and light probes in your level. Either place the volumes by hand or switch to a **Camera Volume** that will create a shifting volume around your camera automatically. Each probe looks around and records how much light reaches it from every direction. The probes are arranged in layers called **cascades**: close detail is captured finely and far-away light more coarsely. That is what keeps it fast. Surfaces then read the light from the nearest probes.
 
 ## Requirements
 
