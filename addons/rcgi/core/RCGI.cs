@@ -496,7 +496,7 @@ public partial class RCGI : Node
 	/// Refresh period in frames per level near the camera (index = level; missing entries double the last).
 	/// With SleepWhenSettled it only applies to awake bricks: a brick woken after sleeping is usually
 	/// overdue already, so bounce generations run as fast as RayBudget allows.
-	[Export(PropertyHint.TypeString, "2/1:1,64,1,or_greater")] public int[] UpdateIntervals = { 1, 2, 4, 8 }; // each entry a slider (int / range)
+	[Export(PropertyHint.TypeString, "2/1:1,64,1,or_greater")] public int[] UpdateIntervals = [1, 2, 4, 8]; // each entry a slider (int / range)
 	/// A brick's target refresh period grows by its level's interval for every DistanceFalloff metres from
 	/// the camera (with SleepWhenSettled: awake bricks only).
 	[Export(PropertyHint.Range, "2,64,1,or_greater")] public float DistanceFalloff = 16f;

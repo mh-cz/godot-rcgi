@@ -81,7 +81,7 @@ public partial class RCGIManager : Node
 	public float DynamicLightReach { get => Scene?.DynamicLightReach ?? 6f; set { if (Scene != null) Scene.DynamicLightReach = value; } }
 	public float VisibilityRange { get => Scene?.VisibilityRange ?? 2f; set { if (Scene != null) Scene.VisibilityRange = value; } }
 	public int VisibilityProbesPerFrame { get => Scene?.VisibilityProbesPerFrame ?? 8192; set { if (Scene != null) Scene.VisibilityProbesPerFrame = value; } }
-	public int[] UpdateIntervals { get => Scene?.UpdateIntervals ?? new[] { 1, 2, 4, 8 }; set { if (Scene != null) Scene.UpdateIntervals = value; } }
+	public int[] UpdateIntervals { get => Scene?.UpdateIntervals ?? [1, 2, 4, 8]; set { if (Scene != null) Scene.UpdateIntervals = value; } }
 	public int MaskRaysPerFrame { get => Scene?.MaskRaysPerFrame ?? 262144; set { if (Scene != null) Scene.MaskRaysPerFrame = value; } }
 	public float BounceWakeDistance { get => Scene?.BounceWakeDistance ?? 8f; set { if (Scene != null) Scene.BounceWakeDistance = value; } }
 	public float SmallObjectSize { get => Scene?.SmallObjectSize ?? 2.5f; set { if (Scene != null) Scene.SmallObjectSize = value; } }
@@ -2457,12 +2457,12 @@ public partial class RCGIManager : Node
 	{
 		_scene.GetSky(out Color top, out Color horizon, out Color ground);
 		float[] sig =
-		{
+		[
 			top.R, top.G, top.B, horizon.R, horizon.G, horizon.B, ground.R, ground.G, ground.B,
 			NormalBias, ViewBias, BounceEnergy, BackfaceThreshold, VisibilityRange,
 			UseVisibility ? 1 : 0, UseMergeLinks ? 1 : 0, UseMergeParallax ? MergeParallaxCascades : 0,
 			BounceFromBaseRegion ? 1 : 0,
-		};
+		];
 		const int visibilityRangeIndex = 13;
 		if (_prevSettingsSig != null && !SameFloats(sig, _prevSettingsSig))
 		{
@@ -2901,7 +2901,7 @@ public partial class RCGIManager : Node
 			l.Clear();
 		foreach (List<Brick> l in merged)
 			l.Clear();
-		float[] modeCost = { 1f, Mathf.Clamp(RelightCost, 0.05f, 1f), Mathf.Clamp(BounceCost, 0.05f, 1f) };
+		float[] modeCost = [1f, Mathf.Clamp(RelightCost, 0.05f, 1f), Mathf.Clamp(BounceCost, 0.05f, 1f)];
 		var modeRays = new long[ModeCount];
 		double budget = Math.Max(RayBudget, 1), spent = 0;
 		_movingTurn = MovingTurn();

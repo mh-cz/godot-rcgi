@@ -11,7 +11,7 @@ using System.Collections.Generic;
 [Tool]
 public partial class RCGIVolumeGizmoPlugin : EditorNode3DGizmoPlugin
 {
-	private static readonly string[] HandleNames = { "+X", "-X", "+Y", "-Y", "+Z", "-Z" };
+	private static readonly string[] HandleNames = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"];
 
 	public EditorUndoRedoManager UndoRedo { get; set; }
 
