@@ -60,6 +60,3 @@ RCGI places many small **light probes** around your level. Each probe looks arou
 
 If you want to put the addon somewhere other than `addons/rcgi`, change `RCGIPaths.Root` and the `#include` lines in `core/rcgi_surface.gdshader` and `core/rcgi_surface.gdshaderinc`.
 
----
-
-You can find more details in [`addons/rcgi/README.md`](addons/rcgi/README.md).
