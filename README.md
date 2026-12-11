@@ -1,5 +1,5 @@
 # Godot/Redot 3D Radiance Cascades Global Illumination  
-Almost instant & noise free global illuminaion  
+Fast & noise free global illuminaion  
 Ported and optimized by Claude  
 This addon evolves as I keep working with it  
 
