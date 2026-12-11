@@ -3,7 +3,10 @@ Fast & noise free global illuminaion
 Built and optimized by Claude Opus 5.5  
   
 This addon evolves as I keep working with it  
-
+  
+<img width="1748" height="1178" alt="Snímek obrazovky_20261211_230003" src="https://github.com/user-attachments/assets/392f4fb5-a9a3-4eb6-b941-f2296f3edec9" />  
+<img width="1748" height="1178" alt="Snímek obrazovky_20261211_225940" src="https://github.com/user-attachments/assets/f9272746-7d22-427d-b2b2-9d817b62974c" />  
+  
 ### How it works
 
 RCGI uses **volumes** and light probes in your level. Either place the volumes by hand or switch to a **Camera Volume** that will create a shifting volume around your camera automatically. Each probe looks around and records how much light reaches it from every direction. The probes are arranged in layers called **cascades**: close detail is captured finely and far-away light more coarsely. That is what keeps it fast. Surfaces then read the light from the nearest probes.
