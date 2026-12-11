@@ -19,7 +19,7 @@ RCGI uses **volumes** and light probes in your level. Either place the volumes b
 1. Download this repository (**Code → Download ZIP**) or clone it with git.
 2. Copy the `addons/rcgi` folder into your own project, so that you end up with:
    ```
-   your_project/addons/rcgi/
+   res://addons/rcgi/
    ```
 3. If your project has no C# solution yet, create one: **Project → Tools → C# → Create C# solution**.
 4. Build the project (the hammer icon at the top right of the editor).
