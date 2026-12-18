@@ -185,6 +185,7 @@ public partial class RCGISound : Node
 	{
 		_now += delta;
 		_frameTime += (delta - _frameTime) * 0.05;
+		RCGIRoomEcho.Strength = IsInstanceValid(RCGI.SoundScene) ? RCGI.SoundScene.AudioEchoStrength : 1f;
 		bool fresh = TakeAnswers();
 		if (Ear(this) is not Vector3 ear)
 			return;

@@ -473,10 +473,15 @@ public partial class RCGI : Node
 	[Export(PropertyHint.Range, "2000,256000,1000,or_greater")] public int AudioRayBudget = 80000;
 	/// Sounds traced a frame: one, in turn (3 sounds playing: each every 3rd frame), as long as every playing sound
 	/// gets its turn within this many frames; more when there are more sounds than frames (25 sounds over 10
-	/// frames: 3 a frame). Never more than Sound Ray
+	/// frames: 3 a frame). Never more than Audio Ray
 	/// Budget allows. A sound that starts is traced at once. Higher = cheaper with many sounds, but a change (a door,
 	/// walking past a corner) is heard later and eased over longer. 1 = as many every frame as the budget allows.
 	[Export(PropertyHint.Range, "1,30")] public int AudioRaySpreadFrames = 1;
+	/// How loud every room's echo is, times this: 1 = as the room's size and walls make it, 0 = no echo. The
+	/// engine's reverb can't ring shorter than about 0.6 s, so short echoes (small or open places) are made
+	/// quieter instead; raise this to hear more of them. Can be changed while the game runs (heard as the next
+	/// answers come in).
+	[Export(PropertyHint.Range, "0,10,0.05,or_greater")] public float AudioEchoStrength = 1f;
 	[ExportGroup("Upscaling")]
 	/// Renders the 3D below the window's resolution and scales it up (the UI stays sharp). Almost all of a
 	/// frame's cost is per pixel, so this is the biggest single fps lever. Game only (not the editor's

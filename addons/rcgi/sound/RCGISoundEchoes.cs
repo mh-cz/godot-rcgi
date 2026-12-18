@@ -16,6 +16,9 @@ public struct RCGIRoomEcho
 	const float COMB_LEAST = 0.7f;
 	const float COMB_RANGE = 0.28f;
 
+	// RCGI.AudioEchoStrength: every echo's loudness times this (at most 1), set every frame (RCGISound).
+	public static float Strength = 1f;
+
 	public float Time;   // seconds it takes to die away (by 60 dB)
 	public float Wet;    // how loud it is, 0..1
 	public float Damp;   // how much quicker the high frequencies go, 0..1
@@ -35,6 +38,7 @@ public struct RCGIRoomEcho
 		float shortest = -3f * COMB_DELAY / (Mathf.Log(COMB_LEAST) / Mathf.Log(10f));
 		float too_short = Mathf.Min(1f, echo.Time / shortest);
 		echo.Wet *= too_short * too_short;
+		echo.Wet = Mathf.Min(1f, echo.Wet * Strength);
 		echo.Damp = Mathf.Clamp(1f - (Mathf.Log(1f - loss_low) / Mathf.Log(1f - loss_high)), 0.1f, 0.9f);
 		return echo;
 	}
