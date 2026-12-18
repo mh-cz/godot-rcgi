@@ -47,6 +47,9 @@ public partial class RCGISound : Node
 		public int EarSet;
 		public byte[] Points;
 		public byte[] Results;
+		/// Render thread: the listener's paths were kept from a few steps away (RCGIManager.Sound): the answers are
+		/// asked for again once they are traced from where it is.
+		public bool Rough;
 		/// A hearing query (RCGISound.Hear): its ear is who hears, the points are its sound in as many sets, of the
 		/// ear's too (all of them traced anew).
 		internal Query Query;
@@ -350,7 +353,7 @@ public partial class RCGISound : Node
 			_heard = true;
 			for (int i = 0; i < b.Sounds.Length; i++)
 				if (IsInstanceValid(b.Sounds[i]))
-					b.Sounds[i].Path.Take(answers[i + 1], b.At[i], b.Ear, _now, b.Sets, b.Set[i], b.Version);
+					b.Sounds[i].Path.Take(answers[i + 1], b.At[i], b.Ear, _now, b.Sets, b.Set[i], b.Version, b.Rough);
 		}
 		return elsewhere;
 	}
@@ -456,6 +459,7 @@ public partial class RCGISound : Node
 		private readonly Vector3[] _setAt = new Vector3[RCGIManager.SoundSetsMost], _setEar = new Vector3[RCGIManager.SoundSetsMost];
 		private readonly RCGI.SoundVersion[] _setVersion = new RCGI.SoundVersion[RCGIManager.SoundSetsMost];
 		private uint _have, _seen; // which sets' answers count, which have one from here at all
+		private uint _rough; // which sets' answers were found with the listener's paths from a few steps away (Batch.Rough)
 		private int _sets;
 		private Answer _to = new() { Low = 1f, High = 1f, Focus = 1f, Clear = 1f, Together = 1f };
 		private Vector3 _toShift;
@@ -488,7 +492,7 @@ public partial class RCGISound : Node
 				int s = (from + k) % sets;
 				if ((except & (1u << s)) != 0)
 					continue;
-				if (none || (_have & (1u << s)) == 0 || _setVersion[s] != version || _setAt[s].DistanceSquaredTo(at) > still || _setEar[s].DistanceSquaredTo(ear) > still)
+				if (none || (_have & (1u << s)) == 0 || (_rough & (1u << s)) != 0 || _setVersion[s] != version || _setAt[s].DistanceSquaredTo(at) > still || _setEar[s].DistanceSquaredTo(ear) > still)
 				{
 					bool onItsWay = now - _askWhen[s] < OnItsWay && _askVersion[s] == version
 						&& _askAt[s].DistanceSquaredTo(at) <= still && _askEar[s].DistanceSquaredTo(ear) <= still;
@@ -499,8 +503,12 @@ public partial class RCGISound : Node
 			return -1;
 		}
 
-		internal void Take(in Answer a, Vector3 at, Vector3 ear, double now, int sets, int set, in RCGI.SoundVersion version)
+		internal void Take(in Answer a, Vector3 at, Vector3 ear, double now, int sets, int set, in RCGI.SoundVersion version, bool rough)
 		{
+			if (rough)
+				_rough |= 1u << set;
+			else
+				_rough &= ~(1u << set);
 			bool jump = !Measured || At.DistanceTo(at) > Jump || Ear.DistanceTo(ear) > Jump;
 			uint bit = 1u << set;
 			if (jump || sets != _sets)

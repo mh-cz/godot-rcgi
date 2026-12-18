@@ -1,5 +1,7 @@
 using Godot;
 using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
 
 /// Raytraced audio on the GPU (sound/rcgi_sound.comp): through the same geometry buffers the GI traces, right
 /// after a frame's changes to them were uploaded. RCGISound says from where, and gets the answers a few frames
@@ -65,12 +67,44 @@ public partial class RCGIManager
 	/// one run, alongside. Nothing is shared between them, so the GPU can run them side by side.
 	private sealed class SoundSlot
 	{
-		public Rid Points, Spots, Ways, Results, PathSet, ConnectSet, SumSet;
+		public Rid Points, Spots, Ways, Results, Plan, PathSet, ConnectSet, SumSet;
 		/// Render thread: its paths are traced, the rest waits for the next run.
 		public RCGISound.Batch Pending;
 	}
 	private readonly SoundSlot[] _soundSlots = [new(), new(), new()];
 	private int _soundTurn; // render thread: the slot the next batch goes to (0 or 1)
+	private long _soundRun; // render thread: runs so far
+
+	// The sounds' paths kept on the GPU (rcgi_sound.comp sound_spots): an entry per sound (where it is, what it sits
+	// on) and set, through the scene it was traced through. Render thread: which is whose, when it was last asked
+	// for, and the run till which one is read (not to be handed out again before).
+	private const int SoundCacheBytes = 16 << 20;
+	private Rid _soundCache;
+	private readonly Dictionary<(Vector3 At, uint Owner, int Set), int> _cacheOf = new();
+	private (Vector3 At, uint Owner, int Set)[] _cacheKey = [];
+	private bool[] _cacheHas = [];
+	private long[] _cacheUsed = [], _cacheBusy = [];
+	private RCGI.SoundVersion _cacheVersion;
+
+	// The listener's paths kept on the GPU (rcgi_sound.comp ear_store), two of each set: the ones done, traced from
+	// `_earFrom`, and the ones being traced anew from `_buildFrom`, SoundBuildStep bounces a run. Render thread.
+	private const int SoundBuildStep = 2;
+	/// Kept paths are traced anew once the listener is this far from where they were traced from (metres); the
+	/// answers found with them farther than that are asked for again (RCGISound.Batch.Rough).
+	private const float EarRebuildAfter = RCGISound.StillWithin;
+	/// Farther than this, or through another scene, they are traced in full right away (metres).
+	private const float EarKeepWithin = 2f;
+	private Rid _earStore;
+	private bool _earKept;
+	private int _earDone; // which of the two
+	private Vector3 _earFrom, _buildFrom;
+	private RCGI.SoundVersion _earVersion;
+	private int _buildNext = -1; // the bounce the new ones go on from (-1: none being traced)
+	// Main thread reads: new ones are being traced (runs go on without sounds till they're done).
+	private volatile bool _earBuilding;
+	private readonly byte[] _earPoint = new byte[SoundPointStride]; // the listener's SoundPoint in the last batch
+	private Vector3 _earLast;
+	private readonly byte[] _plan = new byte[32];
 	// Main thread: a batch is waiting to be finished on the GPU (a run is due even with nothing new).
 	private bool _soundInFlight;
 	private volatile float _gpuSoundMs;
@@ -126,7 +160,7 @@ public partial class RCGIManager
 		_soundLastRun = drawn;
 		_soundLastRunTime = time;
 		// (as long as one run takes, on the frames that run one)
-		bool run = batch != null || query != null || _soundInFlight;
+		bool run = batch != null || query != null || _soundInFlight || _earBuilding;
 		_gpuSoundMsFrame = Mathf.Lerp(_gpuSoundMsFrame, run ? _gpuSoundMs : 0f, TimingSmoothing);
 		if (!run)
 			return;
@@ -134,11 +168,12 @@ public partial class RCGIManager
 		byte[] upload = ReferenceEquals(prims, _sentSoundPrims) ? null : prims;
 		_sentSoundPrims = prims;
 		int terrains = _soundFirstTerrain;
-		RenderThread(() => TraceSound(batch, query, upload, terrains, sizes));
+		RCGI.SoundVersion version = _gpuSoundVersion;
+		RenderThread(() => TraceSound(batch, query, upload, terrains, sizes, version));
 	}
 
 
-	private void TraceSound(RCGISound.Batch batch, RCGISound.Batch query, byte[] prims, int firstTerrain, SoundSizes sizes)
+	private void TraceSound(RCGISound.Batch batch, RCGISound.Batch query, byte[] prims, int firstTerrain, SoundSizes sizes, RCGI.SoundVersion version)
 	{
 		if (!_gpuReady || _soundFailed)
 			return;
@@ -158,21 +193,53 @@ public partial class RCGIManager
 		ReadSoundTimestamps();
 		_rd.CaptureTimestamp("sound_begin");
 		SoundSlot now = _soundSlots[_soundTurn], before = _soundSlots[1 - _soundTurn], hear = _soundSlots[2];
+		_soundRun++;
+		if (version != _cacheVersion)
+		{
+			_cacheOf.Clear(); // (all traced anew; what is still read stays till it's done)
+			Array.Clear(_cacheHas);
+			_cacheVersion = version;
+		}
+		int builds = 0;
 		if (batch != null)
+		{
+			Cached(batch.Points, 1);
 			_rd.BufferUpdate(now.Points, 0, (uint)batch.Points.Length, batch.Points);
+			builds = PlanEar(batch.Ear, version, sizes);
+			batch.Rough = _earFrom.DistanceTo(batch.Ear) > EarRebuildAfter;
+			_rd.BufferUpdate(now.Plan, 0, (uint)_plan.Length, _plan);
+			Array.Copy(batch.Points, _earPoint, SoundPointStride);
+			_earLast = batch.Ear;
+		}
+		else if (_buildNext >= 0 && _earVersion == version)
+		{
+			// nothing to trace, but the listener's new paths go on (where it was in the last batch): until they are
+			// done, the answers found with the kept ones are rough (RCGISound asks for them again)
+			builds = PlanEar(_earLast, version, sizes);
+			_rd.BufferUpdate(now.Points, 0, SoundPointStride, _earPoint);
+			_rd.BufferUpdate(now.Plan, 0, (uint)_plan.Length, _plan);
+		}
+		else
+			_buildNext = -1;
 		if (query != null)
+		{
+			Cached(query.Points, 0);
 			_rd.BufferUpdate(hear.Points, 0, (uint)query.Points.Length, query.Points);
+			Array.Clear(_plan); // (its ear is someone's: traced in full, not kept)
+			BitConverter.TryWriteBytes(_plan.AsSpan(8, 4), -1);
+			_rd.BufferUpdate(hear.Plan, 0, (uint)_plan.Length, _plan);
+		}
 		// Dispatches in one list run side by side unless a barrier is between them (it waits for all before it),
 		// so: the paths and the batch before's connect at once, then the sums (and a query's connect), then its sum.
 		// The listener's paths of every set, in each batch's own buffers (they cost next to nothing more: the GPU
 		// waits on the paths' bounces either way). A query's ear is somewhere else every time: all of its sets.
 		long list = _rd.ComputeListBegin();
-		if (batch != null)
-			Paths(list, now, batch, firstTerrain, sizes.Sets, sizes);
+		if (batch != null || builds > 0)
+			Paths(list, now, batch?.Count ?? 0, firstTerrain, batch != null ? sizes.Sets : 0, builds, sizes);
 		if (before.Pending != null)
 			Connect(list, before, before.Pending, firstTerrain, sizes);
 		if (query != null)
-			Paths(list, hear, query, firstTerrain, query.EarSets, sizes);
+			Paths(list, hear, query.Count, firstTerrain, query.EarSets, 0, sizes);
 		_rd.ComputeListAddBarrier(list);
 		if (before.Pending != null)
 			Sum(list, before, before.Pending);
@@ -194,15 +261,93 @@ public partial class RCGIManager
 			now.Pending = batch;
 			_soundTurn = 1 - _soundTurn;
 		}
+		if (builds > 0 && _buildNext >= sizes.Bounces)
+		{
+			// the new ones are done (after this run): they are the kept ones from now on
+			_buildNext = -1;
+			_earDone = 1 - _earDone;
+			_earFrom = _buildFrom;
+		}
+		_earBuilding = _buildNext >= 0;
 	}
 
-	/// The paths of a batch (and every sound's straight lines, after them), into its slot.
-	private void Paths(long list, SoundSlot slot, RCGISound.Batch batch, int firstTerrain, int earSets, SoundSizes sizes)
+	/// The sounds' entries in the paths kept on the GPU (SoundPoint cache, trace: whether it's to be traced into it).
+	/// `later`: runs after this one that read them (a batch's are connected in the next).
+	private void Cached(byte[] points, int later)
 	{
-		int sounds = batch.Count;
+		Span<float> f = MemoryMarshal.Cast<byte, float>(points.AsSpan());
+		const int each = SoundPointStride / 4;
+		for (int at = each; at + each <= f.Length; at += each)
+		{
+			var key = (new Vector3(f[at], f[at + 1], f[at + 2]), BitConverter.SingleToUInt32Bits(f[at + 3]), BitConverter.SingleToInt32Bits(f[at + 4]));
+			bool trace = !_cacheOf.TryGetValue(key, out int e);
+			if (trace)
+			{
+				e = FreeEntry();
+				if (_cacheHas[e])
+					_cacheOf.Remove(_cacheKey[e]);
+				_cacheKey[e] = key;
+				_cacheHas[e] = true;
+				_cacheOf[key] = e;
+			}
+			_cacheUsed[e] = _soundRun;
+			_cacheBusy[e] = Math.Max(_cacheBusy[e], _soundRun + later);
+			f[at + 5] = BitConverter.Int32BitsToSingle(e);
+			f[at + 6] = BitConverter.Int32BitsToSingle(trace ? 1 : 0);
+		}
+	}
+
+	/// The entry asked for the longest ago that nothing reads now.
+	private int FreeEntry()
+	{
+		int best = -1;
+		for (int e = 0; e < _cacheUsed.Length; e++)
+			if (_cacheBusy[e] < _soundRun && (best < 0 || _cacheUsed[e] < _cacheUsed[best]))
+				best = e;
+		return best; // (there are many more than three runs' worth: SoundCacheEntries)
+	}
+
+	/// How the listener's paths are traced in a run (`_plan`, rcgi_sound.comp EarPlan): kept, and as many of them
+	/// traced anew as returned (paths); or in full, from where it is.
+	private int PlanEar(Vector3 ear, RCGI.SoundVersion version, SoundSizes sizes)
+	{
+		bool keep = _earKept && _earVersion == version && _earFrom.DistanceTo(ear) <= EarKeepWithin;
+		if (!keep)
+		{
+			_earKept = true;
+			_earFrom = ear;
+			_earVersion = version;
+			_buildNext = -1;
+		}
+		else if (_buildNext < 0 && _earFrom.DistanceTo(ear) > EarRebuildAfter)
+		{
+			_buildNext = 0;
+			_buildFrom = ear;
+		}
+		int from = keep ? _buildNext : -1;
+		if (from >= 0)
+			_buildNext += SoundBuildStep;
+		Span<int> plan = MemoryMarshal.Cast<byte, int>(_plan.AsSpan(0, 16));
+		plan[0] = keep ? 1 : 0;
+		plan[1] = _earDone;
+		plan[2] = from;
+		plan[3] = keep ? 0 : 1;
+		Span<float> at = MemoryMarshal.Cast<byte, float>(_plan.AsSpan(16, 16));
+		at[0] = _buildFrom.X;
+		at[1] = _buildFrom.Y;
+		at[2] = _buildFrom.Z;
+		at[3] = 0f;
+		return from >= 0 ? sizes.Sets * sizes.EarPaths : 0;
+	}
+
+	private static int SoundCacheEntries(SoundSizes s) => Math.Max(4 * SoundsPerFrame, SoundCacheBytes / (s.SourcePaths * s.Bounces * SpotStride));
+
+	/// The paths of a batch (and every sound's straight lines, after them), into its slot.
+	private void Paths(long list, SoundSlot slot, int sounds, int firstTerrain, int earSets, int builds, SoundSizes sizes)
+	{
 		_rd.ComputeListBindComputePipeline(list, _soundPathPipeline);
 		_rd.ComputeListBindUniformSet(list, slot.PathSet, 0);
-		DispatchIn(list, GroupsFor((long)earSets * sizes.EarPaths + (long)sounds * (sizes.SourcePaths + sizes.Direct), 64), sounds + 1, firstTerrain, earSets, 0);
+		DispatchIn(list, GroupsFor((long)earSets * sizes.EarPaths + builds + (long)sounds * (sizes.SourcePaths + sizes.Direct), 64), sounds + 1, firstTerrain, earSets, builds);
 	}
 
 	/// A batch whose paths were traced (after a barrier, or in an earlier list): its ways.
@@ -239,7 +384,8 @@ public partial class RCGIManager
 	{
 		_soundSizes = s;
 		string sizes = $"#define SOUND_EAR_PATHS {s.EarPaths}\n#define SOUND_SOURCE_PATHS {s.SourcePaths}\n#define SOUND_BOUNCES {s.Bounces}\n"
-			+ $"#define SOUND_PARTNERS {s.Partners}\n#define SOUND_DIRECT {s.Direct}\n#define SOUND_SETS {s.Sets}\n#define SOUND_CANDIDATES {s.Candidates}\n";
+			+ $"#define SOUND_PARTNERS {s.Partners}\n#define SOUND_DIRECT {s.Direct}\n#define SOUND_SETS {s.Sets}\n#define SOUND_CANDIDATES {s.Candidates}\n"
+			+ $"#define SOUND_BUILD_STEP {SoundBuildStep}\n";
 		_soundPathShader = CompileShader("rcgi_sound_paths", sizes + "#define SOUND_PATHS", "rc_common", "core/rcgi_geometry", "sound/rcgi_sound");
 		_soundConnectShader = CompileShader("rcgi_sound_connect", sizes + "#define SOUND_CONNECT", "rc_common", "core/rcgi_geometry", "sound/rcgi_sound");
 		_soundSumShader = CompileShader("rcgi_sound_sum", sizes + "#define SOUND_SUM", "sound/rcgi_sound");
@@ -249,15 +395,27 @@ public partial class RCGIManager
 		_soundConnectPipeline = _rd.ComputePipelineCreate(_soundConnectShader);
 		_soundSumPipeline = _rd.ComputePipelineCreate(_soundSumShader);
 		const int points = SoundsPerFrame + 1;
+		uint earSpots = (uint)(s.Sets * s.EarPaths * s.Bounces * SpotStride);
 		foreach (SoundSlot slot in _soundSlots)
 		{
 			slot.Points = _rd.StorageBufferCreate(points * SoundPointStride);
-			// the ear's paths of every set, then the sounds'
-			slot.Spots = _rd.StorageBufferCreate((uint)((s.Sets * s.EarPaths + SoundsPerFrame * s.SourcePaths) * s.Bounces * SpotStride));
+			slot.Spots = _rd.StorageBufferCreate(earSpots); // the ear's paths of every set
 			slot.Ways = _rd.StorageBufferCreate((uint)(SoundsPerFrame * s.Ways * WayStride));
 			slot.Results = _rd.StorageBufferCreate(points * SoundResultStride);
+			slot.Plan = _rd.StorageBufferCreate((uint)_plan.Length);
 			slot.Pending = null;
 		}
+		int entries = SoundCacheEntries(s);
+		_soundCache = _rd.StorageBufferCreate((uint)(entries * s.SourcePaths * s.Bounces * SpotStride));
+		_earStore = _rd.StorageBufferCreate(2 * earSpots);
+		_cacheOf.Clear();
+		_cacheKey = new (Vector3, uint, int)[entries];
+		_cacheHas = new bool[entries];
+		_cacheUsed = new long[entries];
+		_cacheBusy = new long[entries];
+		_earKept = false;
+		_buildNext = -1;
+		_earBuilding = false;
 		return true;
 	}
 
@@ -271,9 +429,13 @@ public partial class RCGIManager
 		_soundPathShader = _soundConnectShader = _soundSumShader = default;
 		foreach (SoundSlot slot in _soundSlots)
 		{
-			slot.Points = slot.Spots = slot.Ways = slot.Results = slot.PathSet = slot.ConnectSet = slot.SumSet = default;
+			slot.Points = slot.Spots = slot.Ways = slot.Results = slot.Plan = slot.PathSet = slot.ConnectSet = slot.SumSet = default;
 			slot.Pending = null; // (its answer never comes: the sounds trace it again)
 		}
+		_soundCache = _earStore = default;
+		_cacheOf.Clear();
+		_earKept = false;
+		_buildNext = -1;
 	}
 
 	/// Remade when a buffer they use was replaced (RD freed them with it).
@@ -282,10 +444,15 @@ public partial class RCGIManager
 		foreach (SoundSlot slot in _soundSlots)
 		{
 			if (!slot.SumSet.IsValid)
-				slot.SumSet = _rd.UniformSetCreate([Ssbo(40, slot.Points), Ssbo(41, slot.Spots), Ssbo(42, slot.Ways), Ssbo(43, slot.Results)],
+				slot.SumSet = _rd.UniformSetCreate([Ssbo(40, slot.Points), Ssbo(41, slot.Spots), Ssbo(42, slot.Ways), Ssbo(43, slot.Results), Ssbo(45, _soundCache)],
 					_soundSumShader, 0);
 			if (!slot.PathSet.IsValid || !_rd.UniformSetIsValid(slot.PathSet))
-				slot.PathSet = _rd.UniformSetCreate(Scene(slot), _soundPathShader, 0);
+			{
+				var all = Scene(slot);
+				all.Add(Ssbo(46, _earStore));
+				all.Add(Ssbo(47, slot.Plan));
+				slot.PathSet = _rd.UniformSetCreate(all, _soundPathShader, 0);
+			}
 			if (!slot.ConnectSet.IsValid || !_rd.UniformSetIsValid(slot.ConnectSet))
 				slot.ConnectSet = _rd.UniformSetCreate(Scene(slot), _soundConnectShader, 0);
 		}
@@ -301,7 +468,7 @@ public partial class RCGIManager
 				parameters, Ssbo(1, _boxBuffer), Ssbo(5, _cascadeBuffer), Ssbo(6, _probeDataBuffer), Ssbo(15, _bvhBuffer), Ssbo(16, _bvhPrimBuffer),
 				Ssbo(19, _instanceBuffer), Ssbo(20, _blasBuffer), Ssbo(21, _triBuffer), Ssbo(23, _hitPageBuffer), Ssbo(25, _terrainBuffer),
 				Ssbo(26, _terrainHeightBuffer), Ssbo(29, _tbvhBuffer), Ssbo(30, _tbvhPrimBuffer), textures,
-				Ssbo(40, slot.Points), Ssbo(41, slot.Spots), Ssbo(42, slot.Ways), Ssbo(44, _soundPrimBuffer),
+				Ssbo(40, slot.Points), Ssbo(41, slot.Spots), Ssbo(42, slot.Ways), Ssbo(44, _soundPrimBuffer), Ssbo(45, _soundCache),
 			];
 		}
 	}
@@ -331,7 +498,8 @@ public partial class RCGIManager
 	[
 		.. SlotRids(s => s.PathSet), .. SlotRids(s => s.ConnectSet), .. SlotRids(s => s.SumSet),
 		_soundPathPipeline, _soundConnectPipeline, _soundSumPipeline, _soundPathShader, _soundConnectShader, _soundSumShader,
-		.. SlotRids(s => s.Points), .. SlotRids(s => s.Spots), .. SlotRids(s => s.Ways), .. SlotRids(s => s.Results), _soundPrimBuffer,
+		.. SlotRids(s => s.Points), .. SlotRids(s => s.Spots), .. SlotRids(s => s.Ways), .. SlotRids(s => s.Results), .. SlotRids(s => s.Plan),
+		_soundCache, _earStore, _soundPrimBuffer,
 	];
 
 	private Rid[] SlotRids(Func<SoundSlot, Rid> rid) => [rid(_soundSlots[0]), rid(_soundSlots[1]), rid(_soundSlots[2])];
