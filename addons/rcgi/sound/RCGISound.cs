@@ -39,6 +39,13 @@ public partial class RCGISound : Node
 		public int Sets;
 		public byte[] Points;
 		public byte[] Results;
+		/// A hearing query (RCGISound.Hear): its ear is who hears, the points are its sound in as many sets, of the
+		/// ear's too (all of them traced anew).
+		internal Query Query;
+		public int EarSets;
+
+		/// Points after the ear.
+		public int Count => Points.Length / RCGIManager.SoundPointStride - 1;
 
 		/// Render thread.
 		public void Answered(byte[] results)
@@ -80,7 +87,7 @@ public partial class RCGISound : Node
 	public float Traced { get; private set; }
 
 	/// Something for the GI to do.
-	public static bool Wanted => IsInstanceValid(inst) && inst.Sounds.Count > 0;
+	public static bool Wanted => IsInstanceValid(inst) && (inst.Sounds.Count > 0 || inst._toTrace.Count > 0);
 
 	/// The one there is, made when there is none yet.
 	public static RCGISound Of(Node node)
@@ -168,15 +175,16 @@ public partial class RCGISound : Node
 		}
 		Traced += count * 0.05f;
 		return batch;
+	}
 
-		static void Put(Span<float> dst, Vector3 p, uint owner, int set)
-		{
-			dst[0] = p.X;
-			dst[1] = p.Y;
-			dst[2] = p.Z;
-			dst[3] = BitConverter.UInt32BitsToSingle(owner);
-			dst[4] = BitConverter.Int32BitsToSingle(set);
-		}
+	/// rcgi_sound.comp SoundPoint.
+	private static void Put(Span<float> dst, Vector3 p, uint owner, int set)
+	{
+		dst[0] = p.X;
+		dst[1] = p.Y;
+		dst[2] = p.Z;
+		dst[3] = BitConverter.UInt32BitsToSingle(owner);
+		dst[4] = BitConverter.Int32BitsToSingle(set);
 	}
 
 	// ---------------------------------------------------------------- and back
@@ -187,11 +195,12 @@ public partial class RCGISound : Node
 		_frameTime += (delta - _frameTime) * 0.05;
 		RCGIRoomEcho.Strength = IsInstanceValid(RCGI.SoundScene) ? RCGI.SoundScene.AudioEchoStrength : 1f;
 		bool fresh = TakeAnswers();
+		RCGI scene = IsInstanceValid(RCGI.SoundScene) ? RCGI.SoundScene : null;
+		bool possible = scene is { SoundPossible: true };
+		HearLate(possible);
 		if (Ear(this) is not Vector3 ear)
 			return;
 
-		RCGI scene = IsInstanceValid(RCGI.SoundScene) ? RCGI.SoundScene : null;
-		bool possible = scene is { SoundPossible: true };
 		bool running = possible && _now - _lastAnswer < Silence;
 		foreach (TracedSound s in Sounds)
 		{
@@ -224,6 +233,12 @@ public partial class RCGISound : Node
 		while (Answers.TryDequeue(out Batch b))
 		{
 			ReadOnlySpan<Answer> answers = MemoryMarshal.Cast<byte, Answer>(b.Results.AsSpan());
+			if (b.Query != null)
+			{
+				if (answers.Length > b.Count)
+					Reply(b.Query, answers.Slice(1, b.Count));
+				continue;
+			}
 			if (answers.Length <= b.Sounds.Length)
 				continue;
 			bool jumped = _lastEar.DistanceTo(b.Ear) > Jump || _now - _lastAnswer > Silence || b.Sets != _roomSets;
@@ -306,7 +321,7 @@ public partial class RCGISound : Node
 		/// Seconds between its last answers: traced only every few frames, a change is eased over that long.
 		private float _every;
 		/// Share of the sound's surroundings the ear sees: from the second up they are in the same room.
-		private const float Apart0 = 0.15f, Together = 0.55f;
+		internal const float Apart0 = 0.15f, Together = 0.55f;
 
 		public float Low = 1f, High = 1f;
 		/// Where it seems to come from, against the true direction (added to it), and whether from there (1) or from all

@@ -14,7 +14,7 @@ public partial class TracedSound : AudioStreamPlayer3D
 	// The muffling turns down the high frequencies from this one up: the more muffled, the lower it starts.
 	const float CUTOFF_CLEAR = 5000f;
 	const float CUTOFF_MUFFLED = 900f;
-	const float FULLY_MUFFLED_DB = -24f;
+	internal const float FULLY_MUFFLED_DB = -24f;
 	// a muffled sound is at most this loud: the engine's filter does nothing at full volume
 	const float MUFFLED_MAX_DB = -1f;
 	// a treble loss of this many dB already holds it to that (less does in part, or the volume would jump)

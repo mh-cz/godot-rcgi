@@ -76,15 +76,20 @@ public partial class RCGIManager
 			_soundFirstTerrain = prims.Length / RCGI.SoundPrimStride - _scene.TerrainCount;
 		SoundSizes sizes = SoundSizesFor(_scene.AudioRayQuality);
 		RCGISound.Batch batch = RCGISound.inst.NextBatch(Math.Clamp((_scene.AudioRayBudget - sizes.EarRays) / sizes.RaysPerSound, 1, SoundsPerFrame), sizes.Sets, _scene.AudioRaySpreadFrames);
-		if (batch == null)
+		// and one hearing query, in as many sets as the budget has room for
+		RCGISound.Batch query = RCGISound.inst.NextQuery(_scene.AudioRayBudget / (sizes.EarRays + sizes.RaysPerSound), sizes.Sets, QueryEar(sizes));
+		if (batch == null && query == null)
 			return;
 		byte[] upload = ReferenceEquals(prims, _sentSoundPrims) ? null : prims;
 		_sentSoundPrims = prims;
 		int terrains = _soundFirstTerrain;
-		RenderThread(() => TraceSound(batch, upload, terrains, sizes));
+		RenderThread(() => TraceSound(batch, query, upload, terrains, sizes));
 	}
 
-	private void TraceSound(RCGISound.Batch batch, byte[] prims, int firstTerrain, SoundSizes sizes)
+	/// Where a hearing query's ear has its paths (rcgi_sound.comp pc.info.w): after the listener's and the sounds'.
+	private static int QueryEar(SoundSizes s) => s.Sets * s.EarPaths + SoundsPerFrame * s.SourcePaths;
+
+	private void TraceSound(RCGISound.Batch batch, RCGISound.Batch query, byte[] prims, int firstTerrain, SoundSizes sizes)
 	{
 		if (!_gpuReady || _soundFailed)
 			return;
@@ -100,17 +105,30 @@ public partial class RCGIManager
 			Grow(ref _soundPrimBuffer, ref _soundPrimCap, prims.Length);
 			_rd.BufferUpdate(_soundPrimBuffer, 0, (uint)prims.Length, prims);
 		}
-		_rd.BufferUpdate(_soundPointBuffer, 0, (uint)batch.Points.Length, batch.Points);
 		MakeSoundSets();
 		ReadSoundTimestamps();
-
-		int sounds = batch.Sounds.Length;
 		_rd.CaptureTimestamp("sound_begin");
+		if (batch != null)
+		{
+			// The ear's paths of every set are kept: all anew when they are from somewhere else (or none are there yet).
+			int earSets = batch.Fresh || _soundSpotsEmpty ? sizes.Sets : 1;
+			_soundSpotsEmpty = false;
+			TraceBatch(batch, firstTerrain, earSets, 0, sizes);
+		}
+		// (its ear is somewhere else every time: all its sets anew)
+		if (query != null)
+			TraceBatch(query, firstTerrain, query.EarSets, QueryEar(sizes), sizes);
+		_rd.CaptureTimestamp("sound_end");
+	}
+
+	/// The three passes for one batch, its answers read back. `earSets`: how many of the ear's sets to trace anew,
+	/// `ear`: where its paths are (rcgi_sound.comp pc.info.w).
+	private void TraceBatch(RCGISound.Batch batch, int firstTerrain, int earSets, int ear, SoundSizes sizes)
+	{
+		_rd.BufferUpdate(_soundPointBuffer, 0, (uint)batch.Points.Length, batch.Points);
+		int sounds = batch.Count;
 		long list = BeginList(_soundPathPipeline, _soundPathSet);
-		// The ear's paths of every set are kept: all anew when they are from somewhere else (or none are there yet).
-		int earSets = batch.Fresh || _soundSpotsEmpty ? sizes.Sets : 1;
-		_soundSpotsEmpty = false;
-		DispatchIn(list, GroupsFor((long)earSets * sizes.EarPaths + (long)sounds * sizes.SourcePaths, 64), sounds + 1, firstTerrain, earSets);
+		DispatchIn(list, GroupsFor((long)earSets * sizes.EarPaths + (long)sounds * sizes.SourcePaths, 64), sounds + 1, firstTerrain, earSets, ear);
 		_rd.ComputeListAddBarrier(list);
 		_rd.ComputeListBindComputePipeline(list, _soundConnectPipeline);
 		_rd.ComputeListBindUniformSet(list, _soundConnectSet, 0);
@@ -122,8 +140,6 @@ public partial class RCGIManager
 		_rd.ComputeListSetPushConstant(list, _push, 16);
 		_rd.ComputeListDispatch(list, (uint)(sounds + 1), 1, 1);
 		_rd.ComputeListEnd();
-		_rd.CaptureTimestamp("sound_end");
-
 		_rd.BufferGetDataAsync(_soundResultBuffer, Callable.From<byte[]>(batch.Answered), 0, (uint)((sounds + 1) * SoundResultStride));
 	}
 
@@ -143,7 +159,8 @@ public partial class RCGIManager
 		_soundSumPipeline = _rd.ComputePipelineCreate(_soundSumShader);
 		const int points = SoundsPerFrame + 1;
 		_soundPointBuffer = _rd.StorageBufferCreate(points * SoundPointStride);
-		_soundSpotBuffer = _rd.StorageBufferCreate((uint)((s.Sets * s.EarPaths + SoundsPerFrame * s.SourcePaths) * s.Bounces * SpotStride));
+		// the listener's, the sounds', and a hearing query's ear's (QueryEar)
+		_soundSpotBuffer = _rd.StorageBufferCreate((uint)((QueryEar(s) + s.Sets * s.EarPaths) * s.Bounces * SpotStride));
 		_soundWayBuffer = _rd.StorageBufferCreate((uint)(SoundsPerFrame * s.Ways * WayStride));
 		_soundResultBuffer = _rd.StorageBufferCreate(points * SoundResultStride);
 		return true;

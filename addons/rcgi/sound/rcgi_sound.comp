@@ -16,11 +16,14 @@
 layout(local_size_x = 64) in;
 
 layout(push_constant, std430) uniform Push {
-	ivec4 info; // x = points (the ear, then the sounds), y = primitives in sound_prims before the terrains', z = how many of the ear's sets to trace
+	// x = points (the ear, then the sounds), y = primitives in sound_prims before the terrains', z = how many of
+	// the ear's sets to trace, w = where the ear's paths start in spots (paths): 0, or after the sounds' for a
+	// hearing query (RCGISound.Hear), which has an ear of its own and leaves the listener's alone
+	ivec4 info;
 }
 pc;
 
-// Point 0 is the ear.
+// Point 0 is the ear (for a hearing query: who hears, then the one sound in as many sets).
 struct SoundPoint {
 	vec3 pos;
 	uint owner; // the body it sits on (SoundPrims w), which doesn't block it; 0 = none
@@ -74,7 +77,7 @@ const float OFF_SURFACE = 0.02;
 
 // Of a point's paths; the ear's (point 0): of a set.
 int first_spot(int point, int set) {
-	return (point == 0 ? set * SOUND_EAR_PATHS : SOUND_SETS * SOUND_EAR_PATHS + (point - 1) * SOUND_SOURCE_PATHS) * SOUND_BOUNCES;
+	return (point == 0 ? pc.info.w + set * SOUND_EAR_PATHS : SOUND_SETS * SOUND_EAR_PATHS + (point - 1) * SOUND_SOURCE_PATHS) * SOUND_BOUNCES;
 }
 
 int path_count(int point) {

@@ -133,6 +133,9 @@ public partial class RCGI
 		return Math.Max((uint)(id ^ (id >> 31)) & ~SoundSmall, 1u);
 	}
 
+	/// For GDScript: RCGISound.Hear, `done` gets a Dictionary (RCGIHearing.ToDictionary).
+	public void hear(Vector3 from, Vector3 to, Callable done) => RCGISound.Hear(from, to, h => done.Call(h.ToDictionary()));
+
 	// ---------------------------------------------------------------- a quick look
 
 	/// Whether nothing of the level is between two points: rough (the level as it was at load, through its distance

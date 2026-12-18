@@ -103,6 +103,20 @@ The settings are in the **Audio** group of the RCGI node:
 
 Switch it on or off with **Raytraced Audio**. It works even with **Gi Enabled** off. Without an RCGI node, a `TracedSound` plays like a normal 3D sound. From GDScript, check `is_playing_traced()` instead of `playing`.
 
+### NPCs that hear
+
+To make an NPC react to a sound, ask RCGI how that sound reaches the NPC. It is traced the same way, and the answer comes a couple of frames later:
+
+```csharp
+RCGISound.Hear(noise_pos, npc.GlobalPosition, h =>
+{
+    if (h.Muffled < 0.3f) npc.Alert(h.From); // heard it clearly: turn to where it came from
+    else npc.Listen();                       // something, muffled
+});
+```
+
+You get how much bass and treble get through (`Low`, `High`, 0 to 1, not counting distance), how muffled it sounds (`Muffled`, 0 to 1), whether nothing is in the way (`Clear`), whether it's in another room (`Apart`), and which way it comes from (`From`: the doorway, when it's in another room). From GDScript, call `hear(from, to, callback)` on the RCGI node; you get a Dictionary. Ask when something makes a noise, not every frame for every NPC.
+
 ## Moving the addon
 
 If you want to put the addon somewhere other than `addons/rcgi`, change `RCGIPaths.Root` and the `#include` lines in `core/rcgi_surface.gdshader`, `core/rcgi_surface.gdshaderinc` and `core/rcgi_gi.gdshaderinc`.
