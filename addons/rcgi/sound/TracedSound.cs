@@ -1,0 +1,223 @@
+using Godot;
+
+// A 3D sound that the level muffles and gives an echo: use it like an AudioStreamPlayer3D. Walls, doors and
+// distance are traced by the scene's RCGI node (RCGISound, RCGIManager.Sound); without one it plays plainly.
+//
+// This node only says what should play and where it really is. What is heard is another player inside it (`voice`)
+// with the volume that is left, placed where the sound seems to come from: the doorway, when it is in another room.
+// The distance filter is its own, and areas with an audio bus or reverb don't count for it.
+//
+// From GDScript use is_playing_traced(): `playing` is this node's own, which stays silent.
+[GlobalClass]
+public partial class TracedSound : AudioStreamPlayer3D
+{
+	// The muffling turns down the high frequencies from this one up: the more muffled, the lower it starts.
+	const float CUTOFF_CLEAR = 5000f;
+	const float CUTOFF_MUFFLED = 900f;
+	const float FULLY_MUFFLED_DB = -24f;
+	// a muffled sound is at most this loud: the engine's filter does nothing at full volume
+	const float MUFFLED_MAX_DB = -1f;
+	// a treble loss of this many dB already holds it to that (less does in part, or the volume would jump)
+	const float HELD_FROM_DB = 3f;
+	// The air swallows treble, dB per metre. In place of the engine's own distance filter, which is far
+	// stronger: everything a few metres off would sound as if behind a wall.
+	const float AIR_DB = 0.15f;
+	// quieter than this is silence
+	const float SILENT = 0.0001f;
+	static readonly StringName MASTER = "Master";
+
+	public readonly RCGISound.SoundPath Path = new();
+	// the body it sits on (RCGI.SoundOwner), which doesn't muffle it
+	public uint Owner3D { get; private set; }
+	// which of the other rooms' echoes it has (RCGISoundEchoes), -1: only the listener's
+	public int Room = -1;
+
+	readonly AudioStreamPlayer3D voice = new()
+	{
+		Name = "Voice", TopLevel = true, AreaMask = 0, PhysicsInterpolationMode = PhysicsInterpolationModeEnum.Off,
+	};
+	// the buses of this node and the voice (asking the engine makes garbage every time)
+	StringName own_bus, voice_bus;
+	float start_from;
+	bool waiting;
+	// how long it has waited to start, seconds, and whether with the tracing already running
+	internal double Waited;
+	internal bool WaitedRunning;
+
+	public override void _Ready()
+	{
+		for (Node n = GetParent(); n != null && Owner3D == 0; n = n.GetParent())
+			if (n is PhysicsBody3D body) Owner3D = RCGI.SoundOwner(body);
+
+		AddChild(voice, false, InternalMode.Back);
+		voice.Finished += () => EmitSignal(AudioStreamPlayer3D.SignalName.Finished);
+		RCGISound.Of(this).Add(this);
+		// (Autoplay has started it already)
+		TakeOver();
+	}
+
+	public override void _ExitTree()
+	{
+		RCGISound.inst?.Remove(this);
+	}
+
+	public override void _EnterTree()
+	{
+		// back in the tree after being taken out (_Ready only runs once)
+		if (IsNodeReady())
+			RCGISound.Of(this).Add(this);
+	}
+
+	// Starts with the next frame when it is known what is in the way or plain to see that nothing is, else as soon as
+	// it has been traced, a few frames later (a first moment at full volume would be heard).
+	public new void Play(float from_position = 0f)
+	{
+		start_from = from_position;
+		// (known already when it is still playing)
+		if (!voice.Playing && RCGISound.inst?.Knows(this) != true) Path.Measured = false;
+		waiting = true;
+		Waited = 0;
+		WaitedRunning = false;
+	}
+
+	public new void Stop()
+	{
+		waiting = false;
+		voice.Stop();
+	}
+
+	// Started by something that doesn't know this class (Autoplay, an animation, GDScript): the voice plays instead.
+	void TakeOver()
+	{
+		if (!base.Playing) return;
+		float at = base.GetPlaybackPosition();
+		base.Stop();
+		Play(at);
+	}
+
+	public new bool Playing
+	{
+		get => Active;
+		set { if (value) Play(); else Stop(); }
+	}
+
+	public bool is_playing_traced() => Active;
+
+	public new float GetPlaybackPosition() => voice.GetPlaybackPosition();
+
+	public bool Active => waiting || voice.Playing;
+	internal bool Waiting => waiting;
+
+	// Plays a sound once at a place and cleans up after itself.
+	public static TracedSound PlayAt(Node parent, AudioStream stream, Vector3 pos, float pitch = 1f, float volume_db = 0f)
+	{
+		var sound = new TracedSound { Stream = stream, PitchScale = pitch, VolumeDb = volume_db };
+		parent.AddChild(sound);
+		sound.GlobalPosition = pos;
+		sound.Finished += sound.QueueFree;
+		sound.Play();
+		return sound;
+	}
+
+	// Every frame, first thing. False: there is nothing to play.
+	public bool Sync()
+	{
+		TakeOver();
+		return Active;
+	}
+
+	// Every frame, after `Path` is up to date: plays it as loud, as muffled and from where it gets to the ear.
+	public void Apply(Vector3 ear, RCGISoundEchoes echoes)
+	{
+		float low = Mathf.Max(Path.Low, SILENT);
+		float walls_db = Mathf.LinearToDb(Mathf.Max(Path.High, SILENT) / low);
+		float volume = VolumeDb + Mathf.LinearToDb(low);
+
+		// How loud the engine will play it (as in its own code): it scales its filter by how far that is below
+		// full volume, which is undone here.
+		Vector3 pos = GlobalPosition;
+		float far = ear.DistanceTo(pos);
+		float total = Mathf.Min(volume + DistanceDb(far), MaxDb);
+		float most = Mathf.Lerp(MaxDb, MUFFLED_MAX_DB, Mathf.Clamp(-walls_db / HELD_FROM_DB, 0f, 1f));
+		if (total > most)
+		{
+			// (from what it plays at: more volume than MaxDb lets through is no use)
+			volume = most - DistanceDb(far);
+			total = most;
+		}
+		float gain = Mathf.DbToLinear(total);
+		if (MaxDistance > 0f) gain *= Mathf.Max(0f, 1f - (far / MaxDistance));
+
+		voice.VolumeDb = volume;
+		voice.AttenuationFilterDb = (walls_db - (AIR_DB * far)) / Mathf.Max(1f - gain, 0.1f);
+		// by octaves: evenly to the ear
+		voice.AttenuationFilterCutoffHz = CUTOFF_CLEAR * Mathf.Pow(CUTOFF_MUFFLED / CUTOFF_CLEAR, Mathf.Clamp(walls_db / FULLY_MUFFLED_DB, 0f, 1f));
+
+		Place(ear, pos, far);
+		voice.PitchScale = PitchScale;
+		voice.StreamPaused = StreamPaused;
+		// sound from all around isn't left or right
+		voice.PanningStrength = PanningStrength * Path.Focus;
+
+		// (a sound on a bus of its own choosing stays there, without the echo)
+		if (waiting) own_bus = Bus;
+		StringName bus = own_bus;
+		if (bus == MASTER)
+		{
+			RCGIRoomEcho echo = Path.Room;
+			echo.Wet *= Path.Apart;
+			bus = echoes.BusFor(echo, ref Room);
+		}
+		if (bus != voice_bus) voice.Bus = voice_bus = bus;
+
+		if (waiting)
+		{
+			waiting = false;
+			voice.Stream = Stream;
+			voice.UnitSize = UnitSize;
+			voice.MaxDb = MaxDb;
+			voice.MaxDistance = MaxDistance;
+			voice.AttenuationModel = AttenuationModel;
+			voice.MaxPolyphony = MaxPolyphony;
+			voice.PlaybackType = PlaybackType;
+			voice.DopplerTracking = DopplerTracking;
+			voice.EmissionAngleEnabled = EmissionAngleEnabled;
+			voice.EmissionAngleDegrees = EmissionAngleDegrees;
+			voice.EmissionAngleFilterAttenuationDb = EmissionAngleFilterAttenuationDb;
+			voice.Play(start_from);
+		}
+	}
+
+	// As far from the ear as it is, where it seems to come from.
+	void Place(Vector3 ear, Vector3 pos, float far)
+	{
+		if (far < 0.01f || Path.Shift.LengthSquared() < 1e-6f)
+		{
+			voice.GlobalTransform = GlobalTransform;
+			return;
+		}
+
+		Vector3 straight = (pos - ear) / far;
+		Vector3 from = straight + Path.Shift;
+		from = from.LengthSquared() > 1e-6f ? from.Normalized() : straight;
+		// turned along with it: it faces the ear as much as it did
+		Basis facing = EmissionAngleEnabled ? new Basis(new Quaternion(straight, from)) * GlobalBasis : Basis.Identity;
+		voice.GlobalTransform = new Transform3D(facing, ear + (from * far));
+	}
+
+	// for the readout and tests: where it seems to be
+	public Vector3 HeardAt => voice.GlobalPosition;
+	public AudioStreamPlayer3D Voice => voice;
+
+	float DistanceDb(float far)
+	{
+		float d = (far / UnitSize) + 0.00001f;
+		return AttenuationModel switch
+		{
+			AttenuationModelEnum.InverseDistance => Mathf.LinearToDb(1f / d),
+			AttenuationModelEnum.InverseSquareDistance => Mathf.LinearToDb(1f / (d * d)),
+			AttenuationModelEnum.Logarithmic => -20f * Mathf.Log(d),
+			_ => 0f,
+		};
+	}
+}

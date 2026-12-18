@@ -1,0 +1,685 @@
+// Sound tracing (RCGIManager.Sound): how every sound gets to the listener, and the room around each, traced
+// through the same boxes / meshes / terrains the GI uses. Three passes, one compute source:
+//   SOUND_PATHS    from the ear and from every sound, paths go out and bounce off what they meet; where they
+//                  bounced is kept (spots)
+//   SOUND_CONNECT  per sound: spots of the ear's paths with the sound and with spots of its paths, and spots of
+//                  its paths with the ear (each clear line is a way around the corner); and straight lines
+//                  through whatever is between, by the thickness of every wall
+//   SOUND_SUM      per point: adds it up to one result, read back by the CPU
+// There are SOUND_SETS fixed sets of directions. A sound goes through them in turn, one every time it is traced,
+// and RCGISound goes by the mean of as many answers: nothing flickers while nothing moves. The ear's paths of all
+// sets are kept, one set traced anew every time (all of them when the ear is suddenly somewhere else).
+//
+// Defined by RCGIManager.Sound: SOUND_EAR_PATHS, SOUND_SOURCE_PATHS, SOUND_BOUNCES, SOUND_PARTNERS, SOUND_DIRECT,
+// SOUND_SETS, SOUND_CANDIDATES.
+
+layout(local_size_x = 64) in;
+
+layout(push_constant, std430) uniform Push {
+	ivec4 info; // x = points (the ear, then the sounds), y = primitives in sound_prims before the terrains', z = how many of the ear's sets to trace
+}
+pc;
+
+// Point 0 is the ear.
+struct SoundPoint {
+	vec3 pos;
+	uint owner; // the body it sits on (SoundPrims w), which doesn't block it; 0 = none
+	int set; // which set of directions it is at
+	int pad0, pad1, pad2;
+};
+
+layout(set = 0, binding = 40, std430) restrict readonly buffer SoundPoints {
+	SoundPoint points[];
+};
+
+struct Spot {
+	vec3 pos; // a little off the surface
+	uint normal; // packed, sound_pack_dir
+	float way; // metres from the point to here; 0 = the path had left into the open
+	uint left; // halves: energy left after the bounce here, low and high frequencies
+	uint absorbed; // unorm16: the share this bounce swallowed, low and high
+	uint pad;
+};
+
+#ifdef SOUND_PATHS
+layout(set = 0, binding = 41, std430) restrict writeonly buffer Spots {
+#else
+layout(set = 0, binding = 41, std430) restrict readonly buffer Spots {
+#endif
+	Spot spots[];
+};
+
+// Per sound SOUND_WAYS entries: x, y = what the way carries, low and high (energy), z = its metres,
+// w = 0 no ray was needed, 1 blocked, 2 clear. The straight lines: x, y = amplitude left.
+#define SOUND_TRIES (1 + SOUND_PARTNERS)
+#define SOUND_JOINED (SOUND_EAR_PATHS * SOUND_BOUNCES * SOUND_TRIES)
+#define SOUND_TO_EAR (SOUND_SOURCE_PATHS * SOUND_BOUNCES)
+#define SOUND_WAYS (SOUND_JOINED + SOUND_TO_EAR + SOUND_DIRECT)
+
+#ifdef SOUND_CONNECT
+layout(set = 0, binding = 42, std430) restrict writeonly buffer Ways {
+	vec4 ways[];
+};
+#endif
+#ifdef SOUND_SUM
+layout(set = 0, binding = 42, std430) restrict readonly buffer Ways {
+	vec4 ways[];
+};
+#endif
+
+const float SOUND_PI = 3.14159265359;
+const float REACH = 100.0; // nothing within this distance: open space
+const float AIR_HIGH = 0.008; // the air swallows high frequencies: energy share per metre
+const float OFF_SURFACE = 0.02;
+
+// Of a point's paths; the ear's (point 0): of a set.
+int first_spot(int point, int set) {
+	return (point == 0 ? set * SOUND_EAR_PATHS : SOUND_SETS * SOUND_EAR_PATHS + (point - 1) * SOUND_SOURCE_PATHS) * SOUND_BOUNCES;
+}
+
+int path_count(int point) {
+	return point == 0 ? SOUND_EAR_PATHS : SOUND_SOURCE_PATHS;
+}
+
+// The way path i leaves its point: evenly all around. The sounds' are turned against the ear's.
+vec3 path_start(int point, int set, int i) {
+	i = i * SOUND_SETS + set;
+	float y = 1.0 - (2.0 * float(i) + 1.0) / float(path_count(point) * SOUND_SETS);
+	float turn = float(i) * 2.39996323 + (point == 0 ? 0.0 : 1.3);
+	float flat_r = sqrt(max(0.0, 1.0 - y * y));
+	return vec3(flat_r * cos(turn), y, flat_r * sin(turn));
+}
+
+uint sound_hash(uint x) {
+	x = x * 747796405u + 2891336453u;
+	x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+	return (x >> 22u) ^ x;
+}
+
+vec3 random_dir(uint seed) {
+	uint a = sound_hash(seed), b = sound_hash(a);
+	float y = 1.0 - 2.0 * float(a >> 8u) / 16777216.0;
+	float turn = 2.0 * SOUND_PI * float(b >> 8u) / 16777216.0;
+	float flat_r = sqrt(max(0.0, 1.0 - y * y));
+	return vec3(flat_r * cos(turn), y, flat_r * sin(turn));
+}
+
+uint sound_pack_dir(vec3 n) {
+	n /= abs(n.x) + abs(n.y) + abs(n.z);
+	vec2 e = n.xy;
+	if (n.z < 0.0) {
+		e = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+	}
+	return packSnorm2x16(e);
+}
+
+vec3 sound_unpack_dir(uint packed) {
+	vec2 e = unpackSnorm2x16(packed);
+	vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+	float f = max(-n.z, 0.0);
+	n.x += n.x >= 0.0 ? -f : f;
+	n.y += n.y >= 0.0 ? -f : f;
+	return normalize(n);
+}
+
+// ---------------------------------------------------------------- rays
+
+#ifndef SOUND_SUM
+
+// What every traced primitive does to sound (RCGI.PackSoundPrims), as in bvh_prims, then the terrains:
+// x = halves, share of the energy a bounce swallows, low and high frequencies; y = halves, dB lost at its
+// surfaces (0 = sound passes it by); z = halves, dB lost per metre inside; w = owner (31 bits), bit 31: small
+// enough for a sound to be in (a lamp, a speaker).
+layout(set = 0, binding = 44, std430) restrict readonly buffer SoundPrims {
+	uvec4 sound_prims[];
+};
+
+#define SOUND_SMALL 0x80000000u
+const float THIN = 0.02; // a surface with nothing behind it counts as this thick, metres
+
+struct SoundRay {
+	vec3 o, d;
+	float best; // how far, shrinks to the nearest hit
+	int prim; // nearest hit, -1 = none, beyond the primitives: terrains
+	int tri;
+	bool any; // the first one found will do
+	bool through; // goes through everything, adding up what it loses
+	vec2 lost; // dB, low and high
+	// the sound (or ear) it belongs to: what that sits on or in is not in its way
+	uint owner;
+	vec3 home;
+};
+
+SoundRay sound_ray(vec3 from, vec3 to, SoundPoint p) {
+	SoundRay r;
+	r.o = from;
+	r.best = distance(from, to);
+	r.d = (to - from) / max(r.best, 1e-6);
+	r.prim = -1;
+	r.tri = -1;
+	r.any = r.through = false;
+	r.lost = vec2(0.0);
+	r.owner = p.owner;
+	r.home = p.pos;
+	return r;
+}
+
+void lose(inout SoundRay r, uvec4 m, float skins, float metres) {
+	r.lost += unpackHalf2x16(m.y) * skins + unpackHalf2x16(m.z) * metres;
+}
+
+bool sound_passes(inout SoundRay r, uvec4 m, vec3 local_home, vec3 lo, vec3 hi, vec3 grow) {
+	uint owner = m.w & ~SOUND_SMALL;
+	return m.y == 0u || (owner != 0u && owner == r.owner)
+		|| ((m.w & SOUND_SMALL) != 0u && all(greaterThan(local_home, lo - grow)) && all(lessThan(local_home, hi + grow)));
+}
+
+void sound_box(inout SoundRay r, int i) {
+	vec3 grow = 0.03 * vec3(length(boxes[i].rows[0].xyz), length(boxes[i].rows[1].xyz), length(boxes[i].rows[2].xyz));
+	uvec4 m = sound_prims[i];
+	if (sound_passes(r, m, rows_point(boxes[i].rows[0], boxes[i].rows[1], boxes[i].rows[2], r.home), vec3(-0.5), vec3(0.5), grow)) {
+		return;
+	}
+	float tn, tf;
+	if (!intersect_box(i, r.o, r.d, tn, tf) || tn >= r.best) {
+		return;
+	}
+	if (r.through) {
+		lose(r, m, 1.0, max(0.0, min(tf, r.best) - max(tn, 0.0)));
+	} else if (tn > 0.0) { // (from inside, out it goes)
+		r.best = tn;
+		r.prim = i;
+	}
+}
+
+void sound_mesh(inout SoundRay r, int prim, int inst) {
+	MeshInstance mi = instances[inst];
+	if ((mi.blas.z & (MESH_DYNAMIC | MESH_REFLECT_ONLY)) != 0) {
+		return; // characters: sound goes around them
+	}
+	int base = mi.blas.x;
+	uvec4 m = sound_prims[prim];
+	vec3 grow = 0.03 * vec3(length(mi.rows[0].xyz), length(mi.rows[1].xyz), length(mi.rows[2].xyz));
+	if (sound_passes(r, m, rows_point(mi.rows[0], mi.rows[1], mi.rows[2], r.home), blas_nodes[base].lo, blas_nodes[base].hi, grow)) {
+		return;
+	}
+	vec3 lo = rows_point(mi.rows[0], mi.rows[1], mi.rows[2], r.o);
+	vec3 ld = rows_dir(mi.rows[0], mi.rows[1], mi.rows[2], r.d);
+	vec3 inv_d = safe_inverse(ld);
+	bool two_sided = (mi.blas.z & MESH_TWO_SIDED) != 0;
+	bool alpha_test = (mi.blas.z & MESH_ALPHA_TEST) != 0;
+	int end = int(blas_nodes[base].skip);
+	int node = 0;
+	// Through: where it comes out less where it goes in, added up, is the length inside, in any order.
+	int fronts = 0, backs = 0;
+	float inside = 0.0;
+	while (node < end && !(r.any && r.prim >= 0)) {
+		BvhNode n = blas_nodes[base + node];
+		bool hit = aabb_overlaps(n.lo, n.hi, lo, inv_d, 0.0, r.best);
+		if (!hit || n.leaf == 0u) {
+			node = hit ? node + 1 : int(n.skip);
+			continue;
+		}
+		int first = int(n.leaf >> 8u);
+		int last = first + int(n.leaf & 0xFFu);
+		for (int k = first; k < last; k++) {
+			float th;
+			bool back;
+			vec2 bc;
+			if (!intersect_tri(mi.blas.y + k, lo, ld, th, back, bc) || th <= 0.0 || th >= r.best
+				|| (alpha_test && tri_alpha_hole(inst, mi.blas.y + k, bc))) {
+				continue;
+			}
+			if (r.through) {
+				fronts += back ? 0 : 1;
+				backs += back ? 1 : 0;
+				inside += back ? th : -th;
+			} else if (two_sided || !back) {
+				r.best = th;
+				r.prim = prim;
+				r.tri = mi.blas.y + k;
+			}
+		}
+		node = int(n.skip);
+	}
+	if (fronts + backs > 0) {
+		bool solid = !two_sided && fronts == backs;
+		float skins = float(two_sided ? fronts + backs : max(fronts, backs));
+		lose(r, m, skins, solid ? max(inside, 0.0) : THIN * skins);
+	}
+}
+
+void sound_terrain(inout SoundRay r, int k) {
+	uvec4 m = sound_prims[pc.info.y + k];
+	bool inside;
+	float th = m.y == 0u ? -1.0 : trace_terrain(k, r.o, r.d, 0.0, r.best, inside);
+	if (th < 0.0) {
+		return;
+	}
+	if (r.through) {
+		float back = trace_terrain(k, r.o + r.d * r.best, -r.d, 0.0, r.best, inside);
+		lose(r, m, 1.0, max(THIN, back < 0.0 ? 0.0 : r.best - back - th));
+	} else if (th > 0.0) {
+		r.best = th;
+		r.prim = geometry_count() + k;
+	}
+}
+
+#define SOUND_WALK(NODES, PRIMS) { \
+	int end = int(NODES[0].skip); \
+	int node = 0; \
+	while (node < end && !(r.any && r.prim >= 0)) { \
+		bool hit = aabb_overlaps(NODES[node].lo, NODES[node].hi, r.o, inv_d, 0.0, r.best); \
+		uint leaf = NODES[node].leaf; \
+		if (!hit || leaf == 0u) { \
+			node = hit ? node + 1 : int(NODES[node].skip); \
+			continue; \
+		} \
+		int first = int(leaf >> 8u); \
+		int last = first + int(leaf & 0xFFu); \
+		for (int k = first; k < last; k++) { \
+			int p = int(PRIMS[k]); \
+			if (p < boxes_n) { \
+				sound_box(r, p); \
+			} else { \
+				sound_mesh(r, p, p - boxes_n); \
+			} \
+		} \
+		node = int(NODES[node].skip); \
+	} \
+}
+
+// Everything, glass included (it is in a BVH of its own).
+void sound_trace(inout SoundRay r) {
+	vec3 inv_d = safe_inverse(r.d);
+	int boxes_n = box_count();
+	for (int k = 0; k < terrain_count(); k++) {
+		sound_terrain(r, k);
+	}
+	if (geometry_count() > 0) {
+		SOUND_WALK(bvh, bvh_prims)
+	}
+	if (transparent_count() > 0) {
+		SOUND_WALK(tbvh, tbvh_prims)
+	}
+}
+
+bool sound_clear(vec3 from, vec3 to, SoundPoint p) {
+	SoundRay r = sound_ray(from, to, p);
+	r.any = true;
+	sound_trace(r);
+	return r.prim < 0;
+}
+
+vec3 sound_normal(SoundRay r) {
+	vec3 n;
+	vec3 p = r.o + r.d * r.best;
+	if (r.prim >= geometry_count()) {
+		n = terrain_normal(r.prim - geometry_count(), p);
+	} else if (r.prim < box_count()) {
+		n = box_normal(r.prim, p);
+	} else {
+		MeshInstance mi = instances[r.prim - box_count()];
+		n = rows_normal(mi.rows[0], mi.rows[1], mi.rows[2], cross(tris[r.tri].e1.xyz, tris[r.tri].e2.xyz));
+	}
+	return dot(n, r.d) > 0.0 ? -n : n;
+}
+
+uvec4 sound_material(int prim) {
+	return sound_prims[prim >= geometry_count() ? pc.info.y + prim - geometry_count() : prim];
+}
+
+#endif
+
+// ---------------------------------------------------------------- pass 1: paths
+
+#ifdef SOUND_PATHS
+
+void main() {
+	int id = int(gl_GlobalInvocationID.x);
+	int ears = pc.info.z * SOUND_EAR_PATHS;
+	int point = id < ears ? 0 : 1 + (id - ears) / SOUND_SOURCE_PATHS;
+	if (point >= pc.info.x) {
+		return;
+	}
+	int path = point == 0 ? id % SOUND_EAR_PATHS : (id - ears) % SOUND_SOURCE_PATHS;
+	SoundPoint p = points[point];
+	int set = point == 0 ? (p.set + id / SOUND_EAR_PATHS) % SOUND_SETS : p.set;
+	int at = first_spot(point, set) + path * SOUND_BOUNCES;
+
+	vec3 pos = p.pos;
+	vec3 dir = path_start(point, set, path);
+	vec2 left = vec2(1.0);
+	float way = 0.0;
+	Spot none = Spot(vec3(0.0), 0u, 0.0, 0u, 0u, 0u);
+	int b = 0;
+	for (; b < SOUND_BOUNCES; b++) {
+		SoundRay r = sound_ray(pos, pos + dir * REACH, p);
+		sound_trace(r);
+		if (r.prim < 0) {
+			break;
+		}
+		vec2 absorb = unpackHalf2x16(sound_material(r.prim).x);
+		vec3 n = sound_normal(r);
+		left *= (1.0 - absorb) * vec2(1.0, exp(-AIR_HIGH * r.best));
+		way += max(r.best, 1e-4);
+		pos = r.o + r.d * r.best + n * OFF_SURFACE;
+		spots[at + b] = Spot(pos, sound_pack_dir(n), way, packHalf2x16(left), packUnorm2x16(absorb), 0u);
+		// Rough surfaces: off in any direction, mostly straight away from the surface.
+		// (a sound's don't go by where it is in the list: that changes)
+		uint seed = uint(((path * SOUND_BOUNCES + b) * SOUND_SETS + set) * 2 + (point == 0 ? 0 : 1));
+		dir = normalize(n + random_dir(seed) * 0.999);
+	}
+	for (; b < SOUND_BOUNCES; b++) {
+		spots[at + b] = none;
+	}
+}
+
+#endif
+
+// ---------------------------------------------------------------- pass 2: connect
+
+#ifdef SOUND_CONNECT
+
+// In how many ways a path of n bounces can be made of k from the ear and the rest from the sound (0..BOUNCES
+// each): each is found by all of them and has to count once.
+float share(int n) {
+	return 1.0 / float(min(n, SOUND_BOUNCES) - max(n - SOUND_BOUNCES, 0) + 1);
+}
+
+// What a connection is worth is what light would do: the one end (`to`, sending `worth` towards s) lights the
+// surface at the other, by distance and both angles. Low and high, without what may be in between.
+// (+1: two spots right next to each other must not outweigh all the others.)
+vec2 connection(Spot s, vec3 to, float worth, vec2 there, int bounces) {
+	vec3 line = to - s.pos;
+	float facing = dot(sound_unpack_dir(s.normal), line);
+	if (worth <= 0.0 || facing <= 0.0) {
+		return vec2(0.0); // one is behind the other's surface
+	}
+	float far_sq = dot(line, line);
+	return worth * share(bounces) * facing / (sqrt(far_sq) * (far_sq + 1.0)) * unpackHalf2x16(s.left) * there;
+}
+
+vec4 connect(Spot s, vec3 to, vec2 carries, float way_there, SoundPoint p) {
+	if (carries.x <= 0.0) {
+		return vec4(0.0);
+	}
+	if (!sound_clear(s.pos, to, p)) {
+		return vec4(0.0, 0.0, 0.0, 1.0);
+	}
+	return vec4(carries, s.way + distance(s.pos, to) + way_there, 2.0);
+}
+
+vec4 joined(int at, int source, SoundPoint p) {
+	int spot = at / SOUND_TRIES, partner = at % SOUND_TRIES;
+	Spot s = spots[first_spot(0, p.set) + spot];
+	if (s.way <= 0.0) {
+		return vec4(0.0);
+	}
+	int bounces = spot % SOUND_BOUNCES + 1;
+	if (partner == 0) {
+		return connect(s, p.pos, connection(s, p.pos, 1.0, vec2(1.0), bounces), 0.0, p);
+	}
+	// Which of the sound's spots: most are in another room or far off, so a ray to just any of them is mostly
+	// wasted. A number of them are weighed up without one, and one is picked, the likelier the more it would
+	// carry; it then stands for the mean of all that were weighed up (resampled importance sampling).
+	int first = first_spot(source, p.set);
+	uint seed = sound_hash(uint(at * SOUND_SETS + p.set) + 77777u);
+	float sum = 0.0, best_w = 0.0, best_way = 0.0;
+	vec2 best = vec2(0.0);
+	vec3 best_pos = vec3(0.0);
+	for (int k = 0; k < SOUND_CANDIDATES; k++) {
+		seed = sound_hash(seed + uint(k));
+		int other = int(seed % uint(SOUND_TO_EAR));
+		Spot o = spots[first + other];
+		if (o.way <= 0.0) {
+			continue;
+		}
+		// A surface sends most straight ahead (4 cos, against the sound's 1 all around).
+		float worth = 4.0 * dot(sound_unpack_dir(o.normal), normalize(s.pos - o.pos));
+		vec2 c = connection(s, o.pos, worth, unpackHalf2x16(o.left), bounces + other % SOUND_BOUNCES + 1);
+		float w = c.x + c.y;
+		if (w <= 0.0) {
+			continue;
+		}
+		sum += w;
+		seed = sound_hash(seed);
+		if (float(seed >> 8u) / 16777216.0 * sum < w) {
+			best = c;
+			best_w = w;
+			best_way = o.way;
+			best_pos = o.pos;
+		}
+	}
+	if (best_w <= 0.0) {
+		return vec4(0.0);
+	}
+	// (one spot of a path stands for all of them)
+	best *= sum / best_w * float(SOUND_BOUNCES) / float(SOUND_CANDIDATES * SOUND_PARTNERS);
+	return connect(s, best_pos, best, best_way, p);
+}
+
+// Straight, to a few points around the sound: it fades in past a door's edge rather than switching on.
+const float SPREAD = 0.35;
+
+vec4 direct(int k, vec3 ear, SoundPoint p) {
+	vec3 target = p.pos;
+	vec3 line = p.pos - ear;
+	float far = length(line);
+	if (k > 0 && far > 0.01) {
+		line /= far;
+		vec3 side = abs(line.y) > 0.95 ? vec3(1.0, 0.0, 0.0) : normalize(cross(line, vec3(0.0, 1.0, 0.0)));
+		vec3 up = normalize(cross(side, line));
+		side = cross(line, up);
+		float turn = float(k) * 2.39996323;
+		target += (side * cos(turn) + up * sin(turn)) * SPREAD * sqrt(float(k) / float(SOUND_DIRECT - 1));
+		// Not into the wall or floor it is at.
+		SoundRay r = sound_ray(p.pos, target, p);
+		sound_trace(r);
+		if (r.prim >= 0) {
+			target = p.pos + (target - p.pos) * (0.8 * r.best / distance(target, p.pos));
+		}
+	}
+	SoundRay r = sound_ray(ear, target, p);
+	r.through = true;
+	sound_trace(r);
+	return vec4(pow(vec2(10.0), r.lost / -20.0), far, 2.0);
+}
+
+void main() {
+	int at = int(gl_GlobalInvocationID.x);
+	int source = int(gl_WorkGroupID.y) + 1;
+	if (at >= SOUND_WAYS || source >= pc.info.x) {
+		return;
+	}
+	SoundPoint p = points[source];
+	vec4 way;
+	if (at < SOUND_JOINED) {
+		way = joined(at, source, p);
+	} else if (at < SOUND_JOINED + SOUND_TO_EAR) {
+		int i = at - SOUND_JOINED;
+		Spot s = spots[first_spot(source, p.set) + i];
+		vec3 ear = points[0].pos;
+		way = s.way > 0.0 ? connect(s, ear, connection(s, ear, 1.0, vec2(1.0), i % SOUND_BOUNCES + 1), 0.0, p) : vec4(0.0);
+	} else {
+		way = direct(at - SOUND_JOINED - SOUND_TO_EAR, points[0].pos, p);
+	}
+	ways[(source - 1) * SOUND_WAYS + at] = way;
+}
+
+#endif
+
+// ---------------------------------------------------------------- pass 3: sum
+
+#ifdef SOUND_SUM
+
+// Read back (RCGISound.Answer).
+struct SoundResult {
+	vec4 left; // x, y = amplitude left, low and high; z = focus (1 from one side, 0 from all around); w = 1 in sight
+	vec4 from; // xyz = the way it seems to come from (unit), w = how much the ear's and the sound's surroundings see of the other
+	vec4 room; // around the point: x mean metres between bounces, y, z = share of the energy lost at each
+};
+
+layout(set = 0, binding = 43, std430) restrict writeonly buffer Results {
+	SoundResult results[];
+};
+
+// A sound seems to come from where it arrives first: what took this much longer a way than the first counts a
+// third for the direction, metres. The first is when this share of the energy has come.
+const float LATER = 2.0;
+const float FIRST_SHARE = 0.02;
+// With nothing clear to go by it is where it is.
+const float TRUE_SHARE = 0.05;
+#define BINS 512
+const float BIN = 0.25; // metres
+
+shared vec4 sum_a[64]; // joined low, high; to the ear low, high
+shared vec4 sum_b[64]; // looked, seen, of the sound and the ear by the other's spots; straight amplitude low, high
+shared vec4 sum_c[64]; // room: metres, hits, paths that left; 1 = all straight lines clear
+shared vec2 sum_d[64]; // room: absorbed low, high
+shared vec4 sum_from[64];
+shared uint bins[BINS];
+shared vec3 total; // energy: scale of joined, scale of to the ear, all
+shared vec2 straight_left;
+shared float first_far;
+
+// The energy of a way at index `at`, its direction, and its metres.
+float way_energy(int at, vec4 w) {
+	return at < SOUND_JOINED ? (w.x + w.y) * total.x
+		: at < SOUND_JOINED + SOUND_TO_EAR ? (w.x + w.y) * total.y
+		: dot(w.xy, w.xy) / float(SOUND_DIRECT);
+}
+
+void main() {
+	int i = int(gl_LocalInvocationIndex);
+	int point = int(gl_WorkGroupID.x);
+	SoundPoint p = points[point];
+	vec3 ear = points[0].pos;
+	int base = (point - 1) * SOUND_WAYS;
+	int first = first_spot(point, p.set);
+	vec3 straight = p.pos - ear;
+	float far = length(straight);
+	straight = far > 0.01 ? straight / far : vec3(0.0, 0.0, -1.0);
+
+	vec4 room = vec4(0.0);
+	vec2 absorbed = vec2(0.0);
+	for (int path = i; path < path_count(point); path += 64) {
+		float way = 0.0;
+		int b = 0;
+		for (; b < SOUND_BOUNCES; b++) {
+			Spot s = spots[first + path * SOUND_BOUNCES + b];
+			if (s.way <= 0.0) {
+				break;
+			}
+			way = s.way;
+			absorbed += unpackUnorm2x16(s.absorbed);
+		}
+		room += vec4(way, float(b), b < SOUND_BOUNCES ? 1.0 : 0.0, 0.0);
+	}
+	sum_d[i] = absorbed;
+
+	vec4 a = vec4(0.0), c = vec4(0.0);
+	float clear = 1.0;
+	for (int at = i; point > 0 && at < SOUND_WAYS; at += 64) {
+		vec4 w = ways[base + at];
+		if (at < SOUND_JOINED) {
+			a.xy += w.xy;
+			if (at % SOUND_TRIES == 0) { // (with the sound itself)
+				c.xy += vec2(w.w > 0.5 ? 1.0 : 0.0, w.w > 1.5 ? 1.0 : 0.0);
+			}
+		} else if (at < SOUND_JOINED + SOUND_TO_EAR) {
+			a.zw += w.xy;
+			c.xy += vec2(w.w > 0.5 ? 1.0 : 0.0, w.w > 1.5 ? 1.0 : 0.0);
+		} else {
+			c.zw += w.xy / float(SOUND_DIRECT);
+			clear = min(clear, step(0.999, w.y));
+		}
+	}
+	sum_a[i] = a;
+	sum_b[i] = c;
+	sum_c[i] = vec4(room.xyz, clear);
+	for (int k = i; k < BINS; k += 64) {
+		bins[k] = 0u;
+	}
+	memoryBarrierShared();
+	barrier();
+
+	if (i == 0) {
+		for (int k = 1; k < 64; k++) {
+			sum_a[0] += sum_a[k];
+			sum_b[0] += sum_b[k];
+			sum_c[0] = vec4(sum_c[0].xyz + sum_c[k].xyz, min(sum_c[0].w, sum_c[k].w));
+			sum_d[0] += sum_d[k];
+		}
+		// With the sound's power P, a surface gets P cos / (4 pi r^2) and the ear, from all around, 4 pi times
+		// the mean of that / pi; straight it would be P / (4 pi d^2). Dividing the two leaves 4 d^2 * mean(cos / r^2).
+		total.x = 4.0 * far * far / float(SOUND_EAR_PATHS);
+		total.y = 4.0 * far * far / float(SOUND_SOURCE_PATHS);
+		straight_left = sum_b[0].zw;
+		total.z = dot(sum_a[0].xy, vec2(total.x)) + dot(sum_a[0].zw, vec2(total.y)) + dot(straight_left, straight_left) + 1e-12;
+	}
+	memoryBarrierShared();
+	barrier();
+
+	// When how much of it arrives.
+	for (int at = i; point > 0 && at < SOUND_WAYS; at += 64) {
+		vec4 w = ways[base + at];
+		if (w.w > 1.5) {
+			atomicAdd(bins[clamp(int((w.z - far) / BIN), 0, BINS - 1)], uint(way_energy(at, w) / total.z * 1048576.0));
+		}
+	}
+	memoryBarrierShared();
+	barrier();
+	if (i == 0) {
+		float sum = 0.0;
+		int k = 0;
+		for (; k < BINS - 1; k++) {
+			sum += float(bins[k]) / 1048576.0;
+			if (sum >= FIRST_SHARE) {
+				break;
+			}
+		}
+		first_far = far + float(k) * BIN;
+	}
+	memoryBarrierShared();
+	barrier();
+
+	vec4 from = vec4(0.0);
+	for (int at = i; point > 0 && at < SOUND_WAYS; at += 64) {
+		vec4 w = ways[base + at];
+		if (w.w <= 1.5) {
+			continue;
+		}
+		float e = way_energy(at, w) * exp(min(0.0, first_far - w.z) / LATER);
+		vec3 dir = at < SOUND_JOINED ? path_start(0, p.set, at / (SOUND_TRIES * SOUND_BOUNCES))
+			: at < SOUND_JOINED + SOUND_TO_EAR ? normalize(spots[first + at - SOUND_JOINED].pos - ear) : straight;
+		from += vec4(dir * e, e);
+	}
+	sum_from[i] = from;
+	memoryBarrierShared();
+	barrier();
+	if (i != 0) {
+		return;
+	}
+
+	for (int k = 1; k < 64; k++) {
+		from += sum_from[k];
+	}
+	from += vec4(straight, 1.0) * total.z * TRUE_SHARE;
+	float sure = length(from.xyz);
+
+	SoundResult res;
+	bool clear_all = sum_c[0].w > 0.5;
+	vec2 around = sum_a[0].xy * total.x + sum_a[0].zw * total.y;
+	vec2 left = clear_all ? vec2(1.0) : min(vec2(1.0), sqrt(straight_left * straight_left + around));
+	left.y = min(left.x, left.y);
+	res.left = vec4(left, clear_all ? 1.0 : clamp(sure / max(from.w, 1e-12), 0.0, 1.0), clear_all ? 1.0 : 0.0);
+	res.from = vec4(clear_all || sure < 1e-9 ? straight : from.xyz / sure, sum_b[0].x > 0.0 ? sum_b[0].y / sum_b[0].x : 1.0);
+	// A path into the open loses all of it.
+	vec4 r = sum_c[0];
+	float bounces = max(r.y + r.z, 1.0);
+	res.room = r.y > 0.0 ? vec4(r.x / r.y, (sum_d[0] + r.z) / bounces, 0.0) : vec4(REACH, 1.0, 1.0, 0.0);
+	results[point] = res;
+}
+
+#endif

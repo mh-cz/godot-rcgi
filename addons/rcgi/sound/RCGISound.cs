@@ -1,0 +1,409 @@
+using Godot;
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+/// Looks after the TracedSounds: hands them to the GI to trace (RCGIManager.Sound), a few every frame when there are
+/// many, and plays each as the answers say. There is one, made by the RCGI node or the first TracedSound; it goes by the current
+/// camera. Without an RCGI node in the scene (or a GPU) sounds play plainly.
+public partial class RCGISound : Node
+{
+	/// The listener or a sound further than this from where it was: somewhere else, nothing to ease from.
+	private const float Jump = 3f;
+	/// Sounds that aren't playing are looked at now and then too, seconds: one that starts is known already.
+	private const float IdleEvery = 0.5f;
+	/// What is known about a sound is worth this long, seconds, if neither it nor the listener has moved on by more
+	/// than the metres.
+	private const float KnownFor = 1.5f, KnownWithin = 1f;
+	/// A sound nothing is known about waits for its first answer this long at most, seconds; a level just started
+	/// has to get going first.
+	private const double WaitMost = 0.15, WaitAtStart = 10;
+	/// Without an answer for this long the GI isn't running (yet), seconds; longer when sounds are traced only every
+	/// few frames (RCGI.SoundSpreadFrames).
+	private const double SilenceLeast = 0.5;
+	private double Silence => Math.Max(SilenceLeast, 3.0 * _spread * _frameTime);
+
+	public static RCGISound inst { get; private set; }
+
+	/// One frame's work for the GPU: the listener, then the sounds.
+	public sealed class Batch
+	{
+		public TracedSound[] Sounds;
+		public Vector3[] At;
+		public int[] Set; // which set of directions each sound was traced with
+		public Vector3 Ear;
+		/// The listener is suddenly somewhere else than in the batch before.
+		public bool Fresh;
+		/// Sets of directions taking turns (RCGIManager.SoundSizes).
+		public int Sets;
+		public byte[] Points;
+		public byte[] Results;
+
+		/// Render thread.
+		public void Answered(byte[] results)
+		{
+			Results = results;
+			Answers.Enqueue(this);
+		}
+	}
+
+	/// rcgi_sound.comp SoundResult.
+	[StructLayout(LayoutKind.Sequential)]
+	public struct Answer
+	{
+		public float Low, High, Focus, Clear;
+		public Vector3 From;
+		public float Together;
+		public float MeanPath, LossLow, LossHigh, Unused;
+	}
+
+	private static readonly ConcurrentQueue<Batch> Answers = new();
+	public readonly List<TracedSound> Sounds = [];
+	public RCGISoundEchoes Echoes { get; private set; }
+
+	private RCGIRoomEcho _here = new() { Time = 0.3f, Damp = 0.5f };
+	private readonly Answer[] _rooms = new Answer[RCGIManager.SoundSetsMost]; // the last of the listener's
+	private int _nextRoom, _roomSets;
+	private bool _heard; // anything since the last silence: `_here` is this room's
+	private Vector3 _lastEar;
+	private double _now, _lastAnswer = double.NegativeInfinity;
+	private ulong _order;
+	private double _lastBatch = double.NegativeInfinity;
+	private Vector3 _batchEar;
+	private int _earSet, _batchSets;
+	private readonly List<TracedSound> _due = [];
+	private int _spread = 1;
+	private double _frameTime = 1.0 / 60.0;
+
+	/// For the readout: sounds traced a frame, on average.
+	public float Traced { get; private set; }
+
+	/// Something for the GI to do.
+	public static bool Wanted => IsInstanceValid(inst) && inst.Sounds.Count > 0;
+
+	/// The one there is, made when there is none yet.
+	public static RCGISound Of(Node node)
+	{
+		if (IsInstanceValid(inst))
+			return inst;
+		inst = new RCGISound { Name = "RCGISound" };
+		// (the tree is busy while a scene is being added to it)
+		node.GetTree().Root.CallDeferred(Node.MethodName.AddChild, inst);
+		return inst;
+	}
+
+	public override void _Ready()
+	{
+		Echoes = new RCGISoundEchoes();
+	}
+
+	public override void _ExitTree()
+	{
+		Echoes?.Remove();
+		if (inst == this)
+			inst = null;
+	}
+
+	public void Add(TracedSound sound)
+	{
+		if (!Sounds.Contains(sound))
+			Sounds.Add(sound);
+	}
+
+	public void Remove(TracedSound sound) => Sounds.Remove(sound);
+
+	private static Vector3? Ear(Node node) => node.GetViewport()?.GetCamera3D()?.GlobalPosition;
+
+	// ---------------------------------------------------------------- to the GPU
+
+	/// Main thread, once a drawn frame: the sounds to trace now, `amount` at most, with `sets` sets of directions.
+	/// One a frame in turn, or as many as it takes for every one to be traced once in `spread` frames; one that is
+	/// waiting to start at once. Those that wait to start first,
+	/// then the playing ones in turn, then the idle ones. Null: nothing to do.
+	public Batch NextBatch(int amount, int sets, int spread)
+	{
+		Traced += (0f - Traced) * 0.05f; // (what is traced is added below)
+		_spread = Math.Max(spread, 1);
+		if (!IsInsideTree() || Ear(this) is not Vector3 ear)
+			return null;
+		_due.Clear();
+		foreach (TracedSound s in Sounds)
+		{
+			if (!s.IsInsideTree())
+				continue;
+			bool near = s.MaxDistance <= 0f || s.GlobalPosition.DistanceTo(ear) <= s.MaxDistance * 1.1f;
+			// 0: first, 1: playing, 2: idle
+			s.Path.Rank = s.Active ? !s.Path.Measured ? 0 : near ? 1 : 3 : near && _now - s.Path.Asked > IdleEvery ? 2 : 3;
+			if (s.Path.Rank < 3)
+				_due.Add(s);
+		}
+		int first = 0;
+		foreach (TracedSound s in _due)
+			first += s.Path.Rank == 0 ? 1 : 0;
+		int rest = _due.Count - first;
+		// One a frame, more when they wouldn't all get their turn within `spread` frames.
+		int count = Math.Min(amount, first + (rest + _spread - 1) / _spread);
+		if (count == 0)
+			return null;
+		_due.Sort(static (a, b) => a.Path.Rank != b.Path.Rank ? a.Path.Rank.CompareTo(b.Path.Rank) : a.Path.Turn.CompareTo(b.Path.Turn));
+
+		var batch = new Batch { Sounds = new TracedSound[count], At = new Vector3[count], Set = new int[count], Ear = ear, Sets = sets, Points = new byte[(count + 1) * RCGIManager.SoundPointStride] };
+		Span<float> points = MemoryMarshal.Cast<byte, float>(batch.Points.AsSpan());
+		batch.Fresh = _now - _lastBatch > Silence || _batchEar.DistanceTo(ear) > 1f || sets != _batchSets;
+		_batchSets = sets;
+		_lastBatch = _now;
+		_batchEar = ear;
+		_earSet = (_earSet + 1) % sets;
+		Put(points, ear, 0, _earSet);
+		for (int i = 0; i < count; i++)
+		{
+			TracedSound s = _due[i];
+			s.Path.Turn = ++_order;
+			s.Path.Asked = _now;
+			batch.Sounds[i] = s;
+			batch.At[i] = s.GlobalPosition;
+			batch.Set[i] = (int)(s.Path.Count++ % (uint)sets);
+			Put(points.Slice((i + 1) * RCGIManager.SoundPointStride / 4), batch.At[i], s.Owner3D, batch.Set[i]);
+		}
+		Traced += count * 0.05f;
+		return batch;
+
+		static void Put(Span<float> dst, Vector3 p, uint owner, int set)
+		{
+			dst[0] = p.X;
+			dst[1] = p.Y;
+			dst[2] = p.Z;
+			dst[3] = BitConverter.UInt32BitsToSingle(owner);
+			dst[4] = BitConverter.Int32BitsToSingle(set);
+		}
+	}
+
+	// ---------------------------------------------------------------- and back
+
+	public override void _Process(double delta)
+	{
+		_now += delta;
+		_frameTime += (delta - _frameTime) * 0.05;
+		bool fresh = TakeAnswers();
+		if (Ear(this) is not Vector3 ear)
+			return;
+
+		RCGI scene = IsInstanceValid(RCGI.SoundScene) ? RCGI.SoundScene : null;
+		bool possible = scene is { SoundPossible: true };
+		bool running = possible && _now - _lastAnswer < Silence;
+		foreach (TracedSound s in Sounds)
+		{
+			if (!s.Sync())
+				continue;
+			if (!s.Path.Measured && s.Waiting)
+			{
+				s.Waited += delta;
+				// Nothing between, by a quick look: it starts now. Else it waits a moment: better than a
+				// first bang as if there was no wall.
+				if (possible && s.Waited < (running || s.WaitedRunning ? WaitMost : WaitAtStart) && !(running && scene.SoundLineClear(ear, s.GlobalPosition)))
+				{
+					s.WaitedRunning |= running;
+					continue;
+				}
+			}
+			if (!possible)
+				s.Path.Plain();
+			s.Path.Ease((float)delta);
+			s.Apply(ear, Echoes);
+		}
+		if (_heard || fresh)
+			Echoes.Update(_here, fresh, (float)delta);
+	}
+
+	/// True: the listener is somewhere else than in the answers before.
+	private bool TakeAnswers()
+	{
+		bool elsewhere = false;
+		while (Answers.TryDequeue(out Batch b))
+		{
+			ReadOnlySpan<Answer> answers = MemoryMarshal.Cast<byte, Answer>(b.Results.AsSpan());
+			if (answers.Length <= b.Sounds.Length)
+				continue;
+			bool jumped = _lastEar.DistanceTo(b.Ear) > Jump || _now - _lastAnswer > Silence || b.Sets != _roomSets;
+			_roomSets = b.Sets;
+			elsewhere |= jumped;
+			_lastAnswer = _now;
+			_lastEar = b.Ear;
+			_rooms[_nextRoom] = answers[0];
+			_nextRoom = (_nextRoom + 1) % b.Sets;
+			if (jumped)
+				Array.Fill(_rooms, answers[0]);
+			_here = RCGIRoomEcho.Of(Mean(_rooms.AsSpan(0, b.Sets), out _));
+			_heard = true;
+			for (int i = 0; i < b.Sounds.Length; i++)
+				if (IsInstanceValid(b.Sounds[i]))
+					b.Sounds[i].Path.Take(answers[i + 1], b.At[i], b.Ear, _now, b.Sets, b.Set[i]);
+		}
+		return elsewhere;
+	}
+
+	/// Whether what is known about a sound still holds, for one that starts.
+	public bool Knows(TracedSound s) =>
+		s.Path.Measured && _now - s.Path.Answered < KnownFor && s.Path.At.DistanceTo(s.GlobalPosition) < KnownWithin
+		&& Ear(this) is Vector3 ear && s.Path.Ear.DistanceTo(ear) < KnownWithin;
+
+	/// For the direction, no answer counts for more than this many times the middle one (the median): a lucky path
+	/// through a gap that one set found is heard (it is real), but it doesn't turn the sound towards itself.
+	private const float MostOverMiddle = 4f;
+
+	/// Energies are averaged, and the directions weighed by them; `from` = the way it comes from, any length.
+	internal static Answer Mean(ReadOnlySpan<Answer> answers, out Vector3 from)
+	{
+		var sum = new Answer();
+		from = Vector3.Zero;
+		float energy = 0f;
+		float most = float.MaxValue;
+		if (answers.Length >= 3)
+		{
+			Span<float> es = stackalloc float[answers.Length];
+			float all = 0f;
+			for (int i = 0; i < answers.Length; i++)
+				all += es[i] = answers[i].Low * answers[i].Low + answers[i].High * answers[i].High;
+			es.Sort();
+			int h = es.Length / 2;
+			float middle = es.Length % 2 == 1 ? es[h] : 0.5f * (es[h - 1] + es[h]);
+			most = middle > 0f ? MostOverMiddle * middle : all / es.Length;
+		}
+		foreach (ref readonly Answer a in answers)
+		{
+			float low = a.Low * a.Low, high = a.High * a.High, e = Math.Min(low + high, most) + 1e-9f;
+			sum.Low += low;
+			sum.High += high;
+			from += a.From * e;
+			sum.Focus += a.Focus * e;
+			energy += e;
+			sum.Clear += a.Clear;
+			sum.Together += a.Together;
+			sum.MeanPath += a.MeanPath;
+			sum.LossLow += a.LossLow;
+			sum.LossHigh += a.LossHigh;
+		}
+		float n = Math.Max(answers.Length, 1);
+		sum.Low = Mathf.Sqrt(sum.Low / n);
+		sum.High = Mathf.Sqrt(sum.High / n);
+		sum.Focus /= Math.Max(energy, 1e-9f);
+		sum.Clear /= n;
+		sum.Together /= n;
+		sum.MeanPath /= n;
+		sum.LossLow /= n;
+		sum.LossHigh /= n;
+		return sum;
+	}
+
+	/// How one sound gets to the ear, as loudness left of it (amplitude 0..1), low and high frequencies apart, and which
+	/// way it seems to come from: the last answer, and eased towards it what is heard.
+	public sealed class SoundPath
+	{
+		/// Seconds a change takes to be heard, and the direction to turn.
+		private const float EaseTime = 0.1f, TurnTime = 0.15f;
+		/// Seconds between its last answers: traced only every few frames, a change is eased over that long.
+		private float _every;
+		/// Share of the sound's surroundings the ear sees: from the second up they are in the same room.
+		private const float Apart0 = 0.15f, Together = 0.55f;
+
+		public float Low = 1f, High = 1f;
+		/// Where it seems to come from, against the true direction (added to it), and whether from there (1) or from all
+		/// around (0).
+		public Vector3 Shift;
+		public float Focus = 1f;
+		/// 0: the ear is in the same room, 1: in another.
+		public float Apart;
+		/// Nothing between the ear and the sound.
+		public bool Clear = true;
+		/// The echo of the sound's own room.
+		public RCGIRoomEcho Room;
+		public bool Measured;
+
+		internal int Rank;
+		internal ulong Turn;
+		internal uint Count; // times it was traced
+		internal double Asked = double.NegativeInfinity, Answered = double.NegativeInfinity;
+		internal Vector3 At, Ear;
+		/// A set's answer that is off its last one by more than this (energy, either band) is something that changed
+		/// (a door, a step round a corner), not noise: a set finds the same every time while nothing moves. Then the
+		/// answers older than the seconds are from before and drop out (until they have been traced again): when
+		/// sounds are traced only every few frames, a round of all sets takes long.
+		private const float Changed = 2f, ChangedLeast = 1e-4f;
+		private const double ChangedKeep = 0.3;
+
+		private readonly Answer[] _bySet = new Answer[RCGIManager.SoundSetsMost];
+		private readonly double[] _when = new double[RCGIManager.SoundSetsMost];
+		private uint _have, _seen; // which sets' answers count, which have one from here at all
+		private int _sets;
+		private Answer _to = new() { Low = 1f, High = 1f, Focus = 1f, Clear = 1f, Together = 1f };
+		private Vector3 _toShift;
+
+		/// `a` found with direction set `set` of `sets`: the mean of the sets' last answers is what they all found.
+		internal void Take(in Answer a, Vector3 at, Vector3 ear, double now, int sets, int set)
+		{
+			bool jump = !Measured || At.DistanceTo(at) > Jump || Ear.DistanceTo(ear) > Jump;
+			uint bit = 1u << set;
+			if (jump || sets != _sets)
+				_have = _seen = 0;
+			else if ((_seen & bit) != 0 && Differs(_bySet[set], a))
+				for (int k = 0; k < sets; k++)
+					if (now - _when[k] > ChangedKeep)
+						_have &= ~(1u << k);
+			_sets = sets;
+			_bySet[set] = a;
+			_when[set] = now;
+			_have |= bit;
+			_seen |= bit;
+			Span<Answer> known = stackalloc Answer[RCGIManager.SoundSetsMost];
+			int n = 0;
+			for (int k = 0; k < sets; k++)
+				if ((_have & (1u << k)) != 0)
+					known[n++] = _bySet[k];
+			_to = Mean(known[..n], out Vector3 from);
+			Clear = a.Clear > 0.5f;
+			Vector3 straight = (at - ear).Normalized();
+			_toShift = from.LengthSquared() > 1e-6f ? from.Normalized() - straight : Vector3.Zero;
+			Room = RCGIRoomEcho.Of(_to);
+			At = at;
+			Ear = ear;
+			_every = jump ? 0f : Mathf.Lerp(_every, (float)Math.Min(now - Answered, 1.0), 0.3f);
+			Answered = now;
+			Measured = true;
+			if (jump)
+				Ease(float.MaxValue);
+		}
+
+		private static bool Differs(in Answer was, in Answer now)
+		{
+			return Band(was.Low, now.Low) || Band(was.High, now.High) || (was.Clear > 0.5f) != (now.Clear > 0.5f);
+
+			static bool Band(float a, float b)
+			{
+				float x = a * a, y = b * b;
+				return Math.Max(x, y) > ChangedLeast && Math.Max(x, y) > Changed * Math.Min(x, y);
+			}
+		}
+
+		/// No tracing: as it is.
+		internal void Plain()
+		{
+			Measured = false;
+			_have = _seen = 0;
+			Clear = true;
+			_to = new Answer { Low = 1f, High = 1f, Focus = 1f, Clear = 1f, Together = 1f };
+			_toShift = Vector3.Zero;
+		}
+
+		internal void Ease(float dt)
+		{
+			float k = 1f - Mathf.Exp(-dt / Math.Max(EaseTime, _every));
+			Low += (_to.Low - Low) * k;
+			High += (_to.High - High) * k;
+			k = 1f - Mathf.Exp(-dt / Math.Max(TurnTime, _every));
+			Shift += (_toShift - Shift) * k;
+			Focus += (_to.Focus - Focus) * k;
+			Apart += (1f - Mathf.SmoothStep(Apart0, Together, _to.Together) - Apart) * k;
+		}
+	}
+}

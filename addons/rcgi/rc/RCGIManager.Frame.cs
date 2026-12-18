@@ -100,7 +100,10 @@ public partial class RCGIManager
 		// Not waited for: a frame that runs long (scrolling, re-placing) delays the GI by a frame or
 		// two instead of stalling the game. Its inputs stay as captured (RCGI keeps its snapshot).
 		if (Busy)
+		{
+			SubmitSound(false); // the sounds don't wait for it: through the geometry the GPU has
 			return;
+		}
 		long t0 = Stopwatch.GetTimestamp();
 		_mainWaitTicks = 0;
 		JoinFrame();
@@ -116,7 +119,8 @@ public partial class RCGIManager
 			else
 				FinishStart();
 		}
-		if (_frozen || !_enabled || !_gpuReady || !_scene.GiEnabled)
+		bool gi = _enabled && _scene.GiEnabled;
+		if (_frozen || !_gpuReady || (!gi && !SoundWanted)) // (sound is traced with the GI off too)
 		{
 			// Turned off: the work already scheduled still goes (it took queued visibility maps / masks).
 			_readyDispatch?.Invoke();
@@ -134,14 +138,16 @@ public partial class RCGIManager
 			_submittedDrawn = drawn;
 			_readyDispatch();
 			_readyDispatch = null;
+			SubmitSound(true); // through the geometry just submitted
 			UpdateBrickDebug();
 		}
+		SubmitSound(false); // (once a drawn frame: not if the line above did)
 		if (drawn == _lastFramesDrawn)
 			return;
 		_lastFramesDrawn = drawn;
 		_gpuFrames++;
 
-		if (TuningSignature() != _appliedTuning)
+		if (gi && TuningSignature() != _appliedTuning)
 			ApplyTuning();
 		CaptureInputs();
 		long ticks = Stopwatch.GetTimestamp() - t0 + _mainWaitTicks;
@@ -151,7 +157,10 @@ public partial class RCGIManager
 			t_onWorker = true;
 			try
 			{
-				FrameWork();
+				if (gi)
+					FrameWork();
+				else
+					GeometryWork();
 			}
 			finally
 			{
@@ -164,6 +173,7 @@ public partial class RCGIManager
 	private void CaptureInputs()
 	{
 		_scene.CaptureFrame(); // boxes, meshes, lights, sky: read now, locked until joined
+		_inSoundPrims = SoundWanted ? _scene.PackSoundPrims() : null;
 		_inCam = ViewCamera()?.GlobalPosition;
 		_inSunOn = _scene.SunOn;
 		_inSunDir = _scene.SunDirection;
@@ -233,6 +243,76 @@ public partial class RCGIManager
 				_skeletonMeshGone.Add(key);
 	}
 
+	/// The traced scene's data that changed since its last upload (empty: unchanged).
+	private sealed class GeometryUpload
+	{
+		public byte[] Params;
+		public byte[] Boxes = [], Instances = [], HitPages = [], Emitters = [], TransparentBvh = [], TransparentBvhPrims = [];
+		public byte[] Bvh = [], BvhPrims = [], Terrains = [], TerrainHeights = [], Blas = [], Triangles = [], Lights = [];
+		public TextureAtlasUpload Atlas;
+		public RCGI.DeformStaticData DeformStatic;
+		public RCGI.DeformFrameData DeformFrame;
+	}
+
+	private GeometryUpload PackGeometry()
+	{
+		var g = new GeometryUpload();
+		// Lights: repacked by the scene only when one changed (CaptureInputs).
+		if (!ReferenceEquals(_inLightData, _sentLights))
+			g.Lights = _sentLights = _inLightData;
+		// Boxes, mesh instances + top-level BVH only when they changed since our last upload.
+		if (_scene.GeometryVersion != _uploadedGeometryVersion)
+		{
+			_uploadedGeometryVersion = _scene.GeometryVersion;
+			g.Boxes = _scene.BoxData;
+			g.Instances = _scene.InstanceData;
+			g.HitPages = _scene.HitPageData;
+			g.Emitters = _scene.EmitterData;
+			g.TransparentBvh = _scene.TransparentBvhNodes;
+			g.TransparentBvhPrims = _scene.TransparentBvhPrims;
+			g.Bvh = _scene.BvhNodes;
+			g.BvhPrims = _scene.BvhPrims;
+		}
+		if (_scene.TerrainVersion != _uploadedTerrainVersion)
+		{
+			_uploadedTerrainVersion = _scene.TerrainVersion;
+			g.Terrains = _scene.TerrainInfo;
+		}
+		if (_scene.TerrainHeightsVersion != _uploadedTerrainHeightsVersion)
+		{
+			_uploadedTerrainHeightsVersion = _scene.TerrainHeightsVersion;
+			g.TerrainHeights = _scene.TerrainHeights;
+		}
+		if (_scene.BlasVersion != _uploadedBlasVersion)
+		{
+			_uploadedBlasVersion = _scene.BlasVersion;
+			g.Blas = _scene.BlasNodeData;
+			g.Triangles = _scene.TriangleData;
+		}
+		// Deformed skeleton meshes (reflections): their vertices etc. when they changed, this frame's bones always.
+		if (_scene.DeformStaticVersion != _uploadedDeformVersion)
+		{
+			_uploadedDeformVersion = _scene.DeformStaticVersion;
+			g.DeformStatic = _scene.DeformStatic;
+		}
+		g.DeformFrame = _scene.DeformFrame;
+		if (_scene.TextureAtlasVersion != _uploadedAtlasVersion)
+		{
+			_uploadedAtlasVersion = _scene.TextureAtlasVersion;
+			g.Atlas = new TextureAtlasUpload(_scene.TextureAtlasLayers, _scene.TextureAtlasSize, _scene.TextureAtlasMips);
+		}
+		g.Params = PackParams(_inLightCount);
+		return g;
+	}
+
+	/// Worker thread, in place of FrameWork while the GI is off and only sound is traced: the scene as it is
+	/// now. The GI's own change detection catches up when it is switched back on.
+	private void GeometryWork()
+	{
+		GeometryUpload g = PackGeometry();
+		_readyDispatch = () => RenderingServer.CallOnRenderThread(Callable.From(() => UploadGeometry(g)));
+	}
+
 	/// Worker thread: change detection, scheduling, packing. Leaves the GPU work in _readyDispatch.
 	private void FrameWork()
 	{
@@ -268,61 +348,7 @@ public partial class RCGIManager
 			out int[][] blurOffsets, out int[][] blurCounts);
 		long tSchedule = Stopwatch.GetTimestamp();
 		MoverWorkPending = AnyMoverWork();
-		// Lights: repacked by the scene only when one changed (CaptureInputs).
-		byte[] lightData = _inLightData;
-		int lightCount = _inLightCount;
-		if (ReferenceEquals(lightData, _sentLights))
-			lightData = [];
-		else
-			_sentLights = lightData;
-		// Boxes, mesh instances + top-level BVH only when they changed since our last upload.
-		byte[] boxData = [], instanceData = [], hitPageData = [], emitterData = [], tbvhData = [], tbvhPrimData = [];
-		byte[] bvhData = [], bvhPrimData = [];
-		if (_scene.GeometryVersion != _uploadedGeometryVersion)
-		{
-			_uploadedGeometryVersion = _scene.GeometryVersion;
-			boxData = _scene.BoxData;
-			instanceData = _scene.InstanceData;
-			hitPageData = _scene.HitPageData;
-			emitterData = _scene.EmitterData;
-			tbvhData = _scene.TransparentBvhNodes;
-			tbvhPrimData = _scene.TransparentBvhPrims;
-			bvhData = _scene.BvhNodes;
-			bvhPrimData = _scene.BvhPrims;
-		}
-		byte[] terrainData = [], terrainHeightData = [];
-		if (_scene.TerrainVersion != _uploadedTerrainVersion)
-		{
-			_uploadedTerrainVersion = _scene.TerrainVersion;
-			terrainData = _scene.TerrainInfo;
-		}
-		if (_scene.TerrainHeightsVersion != _uploadedTerrainHeightsVersion)
-		{
-			_uploadedTerrainHeightsVersion = _scene.TerrainHeightsVersion;
-			terrainHeightData = _scene.TerrainHeights;
-		}
-		byte[] blasData = [], triData = [];
-		if (_scene.BlasVersion != _uploadedBlasVersion)
-		{
-			_uploadedBlasVersion = _scene.BlasVersion;
-			blasData = _scene.BlasNodeData;
-			triData = _scene.TriangleData;
-		}
-		// Deformed skeleton meshes (reflections): their vertices etc. when they changed, this frame's bones always.
-		RCGI.DeformStaticData deformStatic = null;
-		if (_scene.DeformStaticVersion != _uploadedDeformVersion)
-		{
-			_uploadedDeformVersion = _scene.DeformStaticVersion;
-			deformStatic = _scene.DeformStatic;
-		}
-		RCGI.DeformFrameData deformFrame = _scene.DeformFrame;
-		TextureAtlasUpload atlas = null;
-		if (_scene.TextureAtlasVersion != _uploadedAtlasVersion)
-		{
-			_uploadedAtlasVersion = _scene.TextureAtlasVersion;
-			atlas = new TextureAtlasUpload(_scene.TextureAtlasLayers, _scene.TextureAtlasSize, _scene.TextureAtlasMips);
-		}
-		byte[] paramsData = PackParams(lightCount);
+		GeometryUpload geometry = PackGeometry();
 		double toMs = 1000.0 / Stopwatch.Frequency;
 		long tEnd = Stopwatch.GetTimestamp();
 		CpuDetectMs = Mathf.Lerp(CpuDetectMs, (float)((tDetect - cpuStart) * toMs), TimingSmoothing);
@@ -331,9 +357,7 @@ public partial class RCGIManager
 		CpuMs = Mathf.Lerp(CpuMs, (float)((tEnd - cpuStart) * toMs), TimingSmoothing);
 		ulong frame = _frame;
 		bool blurOn = _scene.Blur > 0f;
-		_readyDispatch = () => RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(frame, paramsData, boxData, instanceData, bvhData,
-			bvhPrimData, blasData, triData, atlas, hitPageData, terrainData, terrainHeightData, emitterData, tbvhData, tbvhPrimData, lightData, visBatch,
-			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts, blurOffsets, blurCounts, blurOn,
-			deformStatic, deformFrame)));
+		_readyDispatch = () => RenderingServer.CallOnRenderThread(Callable.From(() => Dispatch(frame, geometry, visBatch,
+			maskList, maskOffsets, maskCounts, workList, workLength, traceOffsets, traceCounts, mergeOffsets, mergeCounts, blurOffsets, blurCounts, blurOn)));
 	}
 }

@@ -67,7 +67,8 @@ public partial class RCGI : Node
 	}
 	/// One setting for cost vs quality: sets the values it controls (Performance: ray / merge budgets,
 	/// update intervals, automatic probe density; Advanced: smooth visibility, probe directions,
-	/// visibility-map size). Low ~4x cheaper than High; Ultra doubles the probe density and directions.
+	/// visibility-map size; Sound: quality and ray budget). Low ~4x cheaper than High; Ultra doubles the probe
+	/// density and directions.
 	/// Custom = keep those values as they are. Probe layout values take effect when the scene starts.
 	[Export]
 	public QualityLevel Quality
@@ -455,6 +456,27 @@ public partial class RCGI : Node
 	/// Omni shadow projection. Cube is sharper and handles all directions evenly; dual paraboloid is
 	/// cheaper but distorts and can show a seam. Keep = each lamp's own setting.
 	[Export] public OmniShadowProjection OmniShadowMode = OmniShadowProjection.Keep;
+	[ExportGroup("Sound")]
+	/// TracedSound nodes (use them like AudioStreamPlayer3D) are traced through the scene the GI traces: walls
+	/// and doors muffle them, they come from the doorway when they are in the next room, and every room has its
+	/// echo. Works with the GI switched off too (GiEnabled). Off = they play like plain 3D sounds.
+	/// What a surface does to sound follows from its material; the metadata sound_material (concrete, rock,
+	/// wood, metal, glass, dirt, cloth) on a node or a material says otherwise.
+	[Export] public bool SoundTracing = true;
+	/// How many paths trace each sound; each level takes half the rays of the one above. Ultra is the reference;
+	/// High and Medium come close (Medium a few dB off in the open); Low, for the weakest GPUs, muffles sounds behind
+	/// doors and in the open more than it should. Can be changed while the game runs.
+	[Export] public SoundQualityLevel SoundQuality = SoundQualityLevel.Ultra;
+	/// Rays per frame for sound. The listener takes some every frame (Ultra 4,100, High 2,050, Medium 1,020, Low
+	/// 510), every sound traced (Ultra 16,400, High 8,200, Medium 4,100, Low 2,060); when more play than fit, they take turns (at least one
+	/// a frame, at most 16).
+	[Export(PropertyHint.Range, "2000,256000,1000,or_greater")] public int SoundRayBudget = 80000;
+	/// Sounds traced a frame: one, in turn (3 sounds playing: each every 3rd frame), as long as every playing sound
+	/// gets its turn within this many frames; more when there are more sounds than frames (25 sounds over 10
+	/// frames: 3 a frame). Never more than Sound Ray
+	/// Budget allows. A sound that starts is traced at once. Higher = cheaper with many sounds, but a change (a door,
+	/// walking past a corner) is heard later and eased over longer. 1 = as many every frame as the budget allows.
+	[Export(PropertyHint.Range, "1,30")] public int SoundSpreadFrames = 1;
 	[ExportGroup("Upscaling")]
 	/// Renders the 3D below the window's resolution and scales it up (the UI stays sharp). Almost all of a
 	/// frame's cost is per pixel, so this is the biggest single fps lever. Game only (not the editor's
@@ -626,6 +648,7 @@ public partial class RCGI : Node
 	private bool _printInfo;
 
 	public enum QualityLevel { Low, Medium, High, Ultra, Custom }
+	public enum SoundQualityLevel { Low, Medium, High, Ultra }
 
 	/// The Radiance Cascades manager this node drives (created at start unless the scene has one).
 	[ExportGroup("")] // ends the groups above
@@ -752,7 +775,16 @@ public partial class RCGI : Node
 	private readonly HashSet<MeshInstance3D> _tracked = [];
 	private readonly HashSet<MeshInstance3D> _pendingAdd = [];
 	private readonly HashSet<Light3D> _pendingLights = []; // omni / spot lights that entered the tree
-	private bool _structureChanged;
+	private bool _structureChangedValue;
+	private bool _structureChanged
+	{
+		get => _structureChangedValue;
+		set
+		{
+			_structureChangedValue = value;
+			_soundPrimsDirty |= value; // what the primitives do to sound: the same slots (RCGI.Sound)
+		}
+	}
 	private bool _initialCollect;
 	private Node _level;
 	private readonly List<byte> _blasNodeList = [], _triangleList = [];
@@ -1085,6 +1117,7 @@ public partial class RCGI : Node
 		RCGILog.Info($"GI: scene collected in {collectMs:0} ms (mesh BVHs {_blasMs:0} ms, texture averages {_textureMs:0} ms)");
 		AddLargeWorldVolumes();
 		AttachRc();
+		StartSound();
 	}
 
 	/// Camera Volume / Level Volume: generated RCGIVolumes, children of this node without an owner
@@ -1551,6 +1584,7 @@ public partial class RCGI : Node
 	private void TerrainsChanged()
 	{
 		_staticSignature = null;
+		_soundPrimsDirty = true;
 		_terrainSnapshot = _terrains.ToArray();
 		_terrainHeightsDirty = true;
 		_sdfGrid = null; // probe placement's lookup (terrains are added to every query anyway)
@@ -1686,6 +1720,10 @@ public partial class RCGI : Node
 
 	private void SetQuality(int rays, int merges, int[] intervals, bool smoothVisibility, int directions, int visibilityRes, int probes)
 	{
+		// Sound follows: about 4 sounds a frame at each quality.
+		SoundQuality = probes < 30_000 ? SoundQualityLevel.Low : probes < 50_000 ? SoundQualityLevel.Medium
+			: probes < 90_000 ? SoundQualityLevel.High : SoundQualityLevel.Ultra;
+		SoundRayBudget = RCGIManager.EarRays(SoundQuality) + 4 * RCGIManager.RaysPerSound(SoundQuality);
 		RayBudget = rays;
 		MergeBudget = merges;
 		UpdateIntervals = intervals;
@@ -1710,6 +1748,7 @@ public partial class RCGI : Node
 		}
 		if (!_isPreview)
 			UnmarkGameRunning();
+		StopSound();
 		Callable added = new(this, MethodName.OnNodeAdded), removed = new(this, MethodName.OnNodeRemoved);
 		if (GetTree().IsConnected(SceneTree.SignalName.NodeAdded, added))
 			GetTree().Disconnect(SceneTree.SignalName.NodeAdded, added);
@@ -2708,6 +2747,8 @@ public partial class RCGI : Node
 				(changed ??= []).Add(src);
 		if (changed == null)
 			return;
+		_soundSlots = []; // what sound takes them for may have changed too
+		_soundPrimsDirty = true;
 		foreach (BaseMaterial3D src in changed)
 		{
 			_materialSigs[src] = MaterialSignature(src);
@@ -3899,6 +3940,7 @@ public partial class RCGI : Node
 			_primAlbedo = new Color[prims];
 			_primEmission = new Color[prims];
 			_primLayers = new uint[prims];
+			_pollAll = true; // the visibility of the ones not read this frame would be lost
 		}
 		if (_boxXf.Length != boxes)
 		{
@@ -3932,6 +3974,7 @@ public partial class RCGI : Node
 					visible = _primVisible[i];
 				}
 			}
+			_soundPrimsDirty |= visible != _primVisible[i];
 			_primVisible[i] = visible;
 			if (b.Transparent)
 			{
@@ -3972,6 +4015,7 @@ public partial class RCGI : Node
 				lastVisible = visible;
 				lastLayers = _primLayers[boxes + i];
 			}
+			_soundPrimsDirty |= visible != _primVisible[boxes + i];
 			_primVisible[boxes + i] = visible;
 			if (m.Transparent && !TracedAlphaTest(m))
 			{

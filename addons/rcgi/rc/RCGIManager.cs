@@ -3440,6 +3440,8 @@ public partial class RCGIManager : Node
 
 		_irradianceTexture.TextureRdRid = _irrTex;
 		_visibilityTexture.TextureRdRid = _visTex;
+		if (_scene.SoundTracing && !Engine.IsEditorHint())
+			_soundFailed = !InitSound(SoundSizesFor(_scene.SoundQuality)); // now, not in the middle of the game with the first sound
 		_gpuReady = true;
 	}
 
@@ -3572,23 +3574,16 @@ public partial class RCGIManager : Node
 		return b;
 	}
 
-	private void Dispatch(ulong frame, byte[] paramsData, byte[] boxData, byte[] instanceData, byte[] bvhData, byte[] bvhPrimData,
-		byte[] blasData, byte[] triData, TextureAtlasUpload atlas, byte[] hitPageData, byte[] terrainData, byte[] terrainHeightData, byte[] emitterData, byte[] tbvhData, byte[] tbvhPrimData, byte[] lightData, int[] visBatch,
-		int[] maskList, int[] maskOffsets, int[] maskCounts, byte[] workList, int workLength, int[] traceOffsets, int[] traceCounts,
-		int[] mergeOffsets, int[] mergeCounts, int[][] blurOffsets, int[][] blurCounts, bool blurOn,
-		RCGI.DeformStaticData deformStatic, RCGI.DeformFrameData deformFrame)
+	/// Render thread: the traced scene as of a frame (PackGeometry).
+	private void UploadGeometry(GeometryUpload g)
 	{
 		if (!_gpuReady)
 		{
-			ArrayPool<byte>.Shared.Return(workList);
-			if (deformStatic != null)
-				_deformStaticPending = deformStatic;
+			if (g.DeformStatic != null)
+				_deformStaticPending = g.DeformStatic;
 			return;
 		}
-		if (blurOn != _irrBlurTex.IsValid)
-			SetBlurAtlases(blurOn);
-
-		_rd.BufferUpdate(_paramsBuffer, 0, (uint)paramsData.Length, paramsData);
+		_rd.BufferUpdate(_paramsBuffer, 0, (uint)g.Params.Length, g.Params);
 		bool grown = false;
 		void Upload(ref Rid buffer, int cap, byte[] data)
 		{
@@ -3597,31 +3592,47 @@ public partial class RCGIManager : Node
 			grown |= Grow(ref buffer, ref _geoCaps[cap], data.Length);
 			_rd.BufferUpdate(buffer, 0, (uint)data.Length, data);
 		}
-		Upload(ref _boxBuffer, 0, boxData);
-		Upload(ref _bvhBuffer, 1, bvhData);
-		Upload(ref _bvhPrimBuffer, 2, bvhPrimData);
-		Upload(ref _instanceBuffer, 3, instanceData);
-		Upload(ref _blasBuffer, 4, blasData);
-		Upload(ref _triBuffer, 5, triData);
-		Upload(ref _lightBuffer, 6, lightData);
-		Upload(ref _hitPageBuffer, 7, hitPageData);
-		Upload(ref _terrainBuffer, 8, terrainData);
-		Upload(ref _terrainHeightBuffer, 9, terrainHeightData);
-		Upload(ref _emitterBuffer, 10, emitterData);
-		Upload(ref _tbvhBuffer, 11, tbvhData);
-		Upload(ref _tbvhPrimBuffer, 12, tbvhPrimData);
-		if (atlas != null)
+		Upload(ref _boxBuffer, 0, g.Boxes);
+		Upload(ref _bvhBuffer, 1, g.Bvh);
+		Upload(ref _bvhPrimBuffer, 2, g.BvhPrims);
+		Upload(ref _instanceBuffer, 3, g.Instances);
+		Upload(ref _blasBuffer, 4, g.Blas);
+		Upload(ref _triBuffer, 5, g.Triangles);
+		Upload(ref _lightBuffer, 6, g.Lights);
+		Upload(ref _hitPageBuffer, 7, g.HitPages);
+		Upload(ref _terrainBuffer, 8, g.Terrains);
+		Upload(ref _terrainHeightBuffer, 9, g.TerrainHeights);
+		Upload(ref _emitterBuffer, 10, g.Emitters);
+		Upload(ref _tbvhBuffer, 11, g.TransparentBvh);
+		Upload(ref _tbvhPrimBuffer, 12, g.TransparentBvhPrims);
+		if (g.Atlas != null)
 		{
 			// Freeing the old array frees the uniform sets using it (the reflection sets are remade on use).
 			Rid old = _texAtlas;
-			_texAtlas = CreateTextureAtlas(atlas);
+			_texAtlas = CreateTextureAtlas(g.Atlas);
 			if (old.IsValid)
 				_rd.FreeRid(old);
 			grown = true;
 		}
 		if (grown)
 			CreateUniformSets();
-		RunDeform(deformStatic, deformFrame);
+		RunDeform(g.DeformStatic, g.DeformFrame);
+	}
+
+	private void Dispatch(ulong frame, GeometryUpload geometry, int[] visBatch,
+		int[] maskList, int[] maskOffsets, int[] maskCounts, byte[] workList, int workLength, int[] traceOffsets, int[] traceCounts,
+		int[] mergeOffsets, int[] mergeCounts, int[][] blurOffsets, int[][] blurCounts, bool blurOn)
+	{
+		if (!_gpuReady)
+		{
+			ArrayPool<byte>.Shared.Return(workList);
+			UploadGeometry(geometry);
+			return;
+		}
+		if (blurOn != _irrBlurTex.IsValid)
+			SetBlurAtlases(blurOn);
+
+		UploadGeometry(geometry);
 
 		ReadTimestamps();
 		_rd.CaptureTimestamp("rc_begin");
@@ -4079,6 +4090,7 @@ public partial class RCGIManager : Node
 	[
 		.. ReflectRids(),
 		.. DeformRids(),
+		.. SoundRids(),
 		_traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet, _blurSetX, _blurSetY, _blurSetZ,
 		_tracePipeline, _mergePipeline, _irrPipeline, _linksPipeline, _parallaxPipeline, _visPipeline, _blurPipeline,
 		_traceShader, _mergeShader, _irrShader, _linksShader, _parallaxShader, _visShader, _blurShader,
