@@ -1,4 +1,4 @@
-# Godot/Redot 3D Radiance Cascades Global Illumination  
+# Godot/Redot 3D Radiance Cascades Global Illumination + raytraced audio  
 Fast & noise free global illuminaion  
 Built and optimized by Claude Opus 5.5 (ew AI, am I right?)  
   
