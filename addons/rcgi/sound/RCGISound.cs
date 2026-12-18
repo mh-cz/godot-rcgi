@@ -157,9 +157,10 @@ public partial class RCGISound : Node
 			if (!s.IsInsideTree())
 				continue;
 			Vector3 at = s.GlobalPosition;
-			bool near = s.MaxDistance <= 0f || at.DistanceTo(ear) <= s.MaxDistance * 1.1f;
+			// (10% nearer: one about to come within hearing is known by then)
+			bool near = s.Audible(at.DistanceTo(ear) * 0.9f);
 			// the next of its sets that isn't known (-1: all are)
-			s.Path.NextSet = s.Path.Stale(sets, at, ear, now, (int)(s.Path.Count % (uint)sets));
+			s.Path.NextSet = s.Path.Stale(sets, at, ear, now, (int)(s.Path.Count % (uint)sets), _now);
 			bool stale = s.Path.NextSet >= 0;
 			// 0: first, 1: playing, 2: idle
 			s.Path.Rank = s.Active ? !s.Path.Measured ? 0 : near && stale ? 1 : 3 : near && stale && _now - s.Path.Asked > IdleEvery ? 2 : 3;
@@ -170,6 +171,8 @@ public partial class RCGISound : Node
 				s.Path.Resting = true;
 				known = true;
 			}
+			else if (!near && s.Active)
+				known = true; // (too far to be heard: nothing to trace for it, not a silence)
 		}
 		int first = 0;
 		foreach (TracedSound s in _due)
@@ -203,7 +206,7 @@ public partial class RCGISound : Node
 			for (int i = 0; i < count && _entries.Count < amount; i++)
 			{
 				(TracedSound s, Vector3 at, _) = _entries[i];
-				int set = s.Path.Stale(sets, at, ear, now, (int)(s.Path.Count % (uint)sets), s.Path.Picked);
+				int set = s.Path.Stale(sets, at, ear, now, (int)(s.Path.Count % (uint)sets), _now, s.Path.Picked);
 				if (set < 0)
 					continue;
 				_entries.Add((s, at, set));
@@ -258,6 +261,7 @@ public partial class RCGISound : Node
 			batch.At[i] = at;
 			batch.Set[i] = set;
 			s.Path.Count++;
+			s.Path.Asking(set, at, ear, _now, traced);
 			Put(points.Slice((i + 1) * RCGIManager.SoundPointStride / 4), at, s.Owner3D, set);
 		}
 		Traced += entries * 0.05f;
@@ -356,7 +360,7 @@ public partial class RCGISound : Node
 		s.Path.Measured && Ear(this) is Vector3 ear
 		&& ((_now - s.Path.Answered < KnownFor && s.Path.At.DistanceTo(s.GlobalPosition) < KnownWithin && s.Path.Ear.DistanceTo(ear) < KnownWithin)
 			|| (_batchSets > 0 && IsInstanceValid(RCGI.SoundScene)
-				&& s.Path.Stale(_batchSets, s.GlobalPosition, ear, RCGI.SoundScene.SoundVersionNow, 0) < 0));
+				&& s.Path.Stale(_batchSets, s.GlobalPosition, ear, RCGI.SoundScene.SoundVersionNow, 0, double.PositiveInfinity) < 0));
 
 	/// For the direction, no answer counts for more than this many times the middle one (the median): a lucky path
 	/// through a gap that one set found is heard (it is real), but it doesn't turn the sound towards itself.
@@ -456,10 +460,26 @@ public partial class RCGISound : Node
 		private Answer _to = new() { Low = 1f, High = 1f, Focus = 1f, Clear = 1f, Together = 1f };
 		private Vector3 _toShift;
 
+		/// A set asked for is on its way for as long as this, seconds (the GPU answers a run later): it isn't asked
+		/// for again from the same place meanwhile.
+		private const double OnItsWay = 0.3;
+		private readonly Vector3[] _askAt = new Vector3[RCGIManager.SoundSetsMost], _askEar = new Vector3[RCGIManager.SoundSetsMost];
+		private readonly RCGI.SoundVersion[] _askVersion = new RCGI.SoundVersion[RCGIManager.SoundSetsMost];
+		private readonly double[] _askWhen = new double[RCGIManager.SoundSetsMost];
+
+		internal void Asking(int set, Vector3 at, Vector3 ear, double now, in RCGI.SoundVersion version)
+		{
+			_askAt[set] = at;
+			_askEar[set] = ear;
+			_askVersion[set] = version;
+			_askWhen[set] = now;
+		}
+
 		/// `a` found with direction set `set` of `sets`: the mean of the sets' last answers is what they all found.
 		/// The first of the sets from `from` on, but those in `except`, whose answer isn't known for the sound at `at`
-		/// and the listener at `ear` through the scene `version`; -1: all are.
-		internal int Stale(int sets, Vector3 at, Vector3 ear, in RCGI.SoundVersion version, int from, uint except = 0)
+		/// and the listener at `ear` through the scene `version`, or on its way (asked for at `now`, seconds, from there;
+		/// +infinity: that doesn't count); -1: all are.
+		internal int Stale(int sets, Vector3 at, Vector3 ear, in RCGI.SoundVersion version, int from, double now, uint except = 0)
 		{
 			bool none = !Measured || sets != _sets;
 			const float still = StillWithin * StillWithin;
@@ -469,7 +489,12 @@ public partial class RCGISound : Node
 				if ((except & (1u << s)) != 0)
 					continue;
 				if (none || (_have & (1u << s)) == 0 || _setVersion[s] != version || _setAt[s].DistanceSquaredTo(at) > still || _setEar[s].DistanceSquaredTo(ear) > still)
-					return s;
+				{
+					bool onItsWay = now - _askWhen[s] < OnItsWay && _askVersion[s] == version
+						&& _askAt[s].DistanceSquaredTo(at) <= still && _askEar[s].DistanceSquaredTo(ear) <= still;
+					if (!onItsWay)
+						return s;
+				}
 			}
 			return -1;
 		}

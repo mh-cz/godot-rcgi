@@ -24,6 +24,9 @@ public partial class TracedSound : AudioStreamPlayer3D
 	const float AIR_DB = 0.15f;
 	// quieter than this is silence
 	const float SILENT = 0.0001f;
+	// Quieter than this where it is, with nothing in the way, dB: not heard (the engine stops at -60), so not
+	// traced either.
+	const float INAUDIBLE_DB = -66f;
 	static readonly StringName MASTER = "Master";
 
 	public readonly RCGISound.SoundPath Path = new();
@@ -233,6 +236,10 @@ public partial class TracedSound : AudioStreamPlayer3D
 	// for the readout and tests: where it seems to be
 	public Vector3 HeardAt => voice.GlobalPosition;
 	public AudioStreamPlayer3D Voice => voice;
+
+	// Whether it can be heard at all from this far (metres), with nothing in the way.
+	public bool Audible(float far) =>
+		(MaxDistance <= 0f || far <= MaxDistance) && Mathf.Min(VolumeDb + DistanceDb(far), MaxDb) > INAUDIBLE_DB;
 
 	float DistanceDb(float far)
 	{

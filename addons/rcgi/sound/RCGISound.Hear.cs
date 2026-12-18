@@ -89,9 +89,9 @@ public partial class RCGISound
 		sound._unanswered.Add(q);
 	}
 
-	/// Main thread, with NextBatch: the next query, in `most` sets of directions (of `sets`) at most, its ear's paths
-	/// at `ear`. Null: none waiting.
-	public Batch NextQuery(int most, int sets, int ear)
+	/// Main thread, with NextBatch: the next query, in `most` sets of directions (of `sets`) at most. Null: none
+	/// waiting.
+	public Batch NextQuery(int most, int sets)
 	{
 		while (_toTrace.TryDequeue(out Query q))
 		{
