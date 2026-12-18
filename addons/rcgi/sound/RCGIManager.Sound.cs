@@ -22,17 +22,17 @@ public partial class RCGIManager
 	/// as many answers has as many paths in all as Ultra's), but a change takes more answers to be heard fully. Each
 	/// level is half the one above; Low is the least that still sounds right (behind doors and in the open more
 	/// muffled than it should be), below it walking gets jumpy and directions drift.
-	private static SoundSizes SoundSizesFor(RCGI.RaytracingQualityLevel quality) => quality switch
+	private static SoundSizes SoundSizesFor(RCGI.RayQualityLevel quality) => quality switch
 	{
-		RCGI.RaytracingQualityLevel.Low => new SoundSizes(64, 32, 8, 2, 16, 32, 16),
-		RCGI.RaytracingQualityLevel.Medium => new SoundSizes(128, 64, 8, 2, 16, 32, 16),
-		RCGI.RaytracingQualityLevel.High => new SoundSizes(256, 128, 8, 2, 16, 32, 8),
+		RCGI.RayQualityLevel.Low => new SoundSizes(64, 32, 8, 2, 16, 32, 16),
+		RCGI.RayQualityLevel.Medium => new SoundSizes(128, 64, 8, 2, 16, 32, 16),
+		RCGI.RayQualityLevel.High => new SoundSizes(256, 128, 8, 2, 16, 32, 8),
 		_ => new SoundSizes(512, 256, 8, 2, 16, 32, 4),
 	};
 
 	/// Rays one sound takes at a quality, and the listener's a frame (for the readout and the budget).
-	public static int RaysPerSound(RCGI.RaytracingQualityLevel quality) => SoundSizesFor(quality).RaysPerSound;
-	public static int EarRays(RCGI.RaytracingQualityLevel quality) => SoundSizesFor(quality).EarRays;
+	public static int RaysPerSound(RCGI.RayQualityLevel quality) => SoundSizesFor(quality).RaysPerSound;
+	public static int EarRays(RCGI.RayQualityLevel quality) => SoundSizesFor(quality).EarRays;
 
 	private const int SpotStride = 32, WayStride = 16;
 	public const int SoundPointStride = 32, SoundResultStride = 48;
@@ -74,8 +74,8 @@ public partial class RCGIManager
 		_soundDrawn = drawn;
 		if (fresh)
 			_soundFirstTerrain = prims.Length / RCGI.SoundPrimStride - _scene.TerrainCount;
-		SoundSizes sizes = SoundSizesFor(_scene.RaytracingQuality);
-		RCGISound.Batch batch = RCGISound.inst.NextBatch(Math.Clamp((_scene.RaytracingBudget - sizes.EarRays) / sizes.RaysPerSound, 1, SoundsPerFrame), sizes.Sets, _scene.RaytracingSpreadFrames);
+		SoundSizes sizes = SoundSizesFor(_scene.RayQuality);
+		RCGISound.Batch batch = RCGISound.inst.NextBatch(Math.Clamp((_scene.RaytracingBudget - sizes.EarRays) / sizes.RaysPerSound, 1, SoundsPerFrame), sizes.Sets, _scene.RaySpreadFrames);
 		if (batch == null)
 			return;
 		byte[] upload = ReferenceEquals(prims, _sentSoundPrims) ? null : prims;
