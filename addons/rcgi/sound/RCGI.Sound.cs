@@ -19,7 +19,7 @@ public partial class RCGI
 	public static RCGI SoundScene { get; private set; }
 
 	/// Sound can be traced, now or once the GI has started: it has a GPU to run on and volumes to start with.
-	public bool SoundPossible => AudioRaytracing && IsInstanceValid(Rc) && !Rc.Failed && _hasGpu;
+	public bool SoundPossible => RaytracedAudio && IsInstanceValid(Rc) && !Rc.Failed && _hasGpu;
 	private bool _hasGpu;
 
 	private void StartSound()

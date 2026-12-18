@@ -100,7 +100,7 @@ The settings are in the **Audio** group of the RCGI node:
 - **Audio Ray Quality** (Low to Ultra): how many rays trace each sound. High sounds almost the same as Ultra. Low is for weak GPUs.
 - **Audio Ray Spread Frames**: with many sounds playing, they take turns being traced. Higher is cheaper, but changes (a door shutting) are heard a little later.
 
-Switch it on or off with **Audio Raytracing**. It works even with **Gi Enabled** off. Without an RCGI node, a `TracedSound` plays like a normal 3D sound. From GDScript, check `is_playing_traced()` instead of `playing`.
+Switch it on or off with **Raytraced Audio**. It works even with **Gi Enabled** off. Without an RCGI node, a `TracedSound` plays like a normal 3D sound. From GDScript, check `is_playing_traced()` instead of `playing`.
 
 ## Moving the addon
 

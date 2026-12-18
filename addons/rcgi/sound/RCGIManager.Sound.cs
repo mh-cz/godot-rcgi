@@ -60,7 +60,7 @@ public partial class RCGIManager
 	/// Main thread: ready to trace sound (or not yet: shaders, probe layout).
 	public bool SoundReady => _gpuReady && !_soundFailed;
 
-	private bool SoundWanted => Active && _scene.AudioRaytracing && RCGISound.Wanted;
+	private bool SoundWanted => Active && _scene.RaytracedAudio && RCGISound.Wanted;
 
 	/// Main thread, once a drawn frame: the sounds where they are now. `fresh`: with the frame's geometry, just
 	/// submitted (and what its primitives do to sound); else through what the GPU has (the GI's frame is still
