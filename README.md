@@ -99,7 +99,7 @@ What a surface does to sound comes from its material: see-through is glass, meta
 The settings are in the **Audio** group of the RCGI node:
 - **Audio Ray Quality** (Low to Ultra): how many rays trace each sound. High sounds almost the same as Ultra. Low is for weak GPUs.
 - **Audio Ray Spread Frames**: with many sounds playing, they take turns being traced. Higher is cheaper, but changes (a door shutting) are heard a little later.
-- **Audio Echo Strength**: makes every room's echo louder or quieter (1 = as the room makes it, 0 = no echo). Raise it if you want to hear more of them.
+- **Audio Echo Strength**: makes every room's echo louder or quieter (1 = as the room makes it, 0 = no echo). Short echoes in small or open places come out quiet, so raise it if you want to hear more of them.
 
 Switch it on or off with **Raytraced Audio**. It works even with **Gi Enabled** off. Without an RCGI node, a `TracedSound` plays like a normal 3D sound. From GDScript, check `is_playing_traced()` instead of `playing`.
 
