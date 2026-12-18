@@ -44,7 +44,7 @@ RCGI uses **volumes** and light probes in your level. Either place the volumes b
 
 ## Tips
 
-- **Materials:** use `StandardMaterial3D` or `ORMMaterial3D` on your meshes. RCGI swaps them for its own GI material when the game starts.
+- **Materials:** any material works, including your own shaders. See [Materials](#materials) below.
 - **Indoor levels:** select the RCGI node and press **Generate GI volumes**. This creates one volume (a box) for each room, which gives better detail where it matters. You can drag the box faces in the 3D view to resize them. Hold <kbd>Ctrl</kbd> to snap.
 - **Big open worlds:** set **Volume Setup** to **Camera Volume**. The GI then follows the camera, so it stays fast however big the world is.
 - **Glass:** glass and other see-through materials let coloured light pass through. For example, red glass gives red light.
@@ -59,7 +59,49 @@ RCGI uses **volumes** and light probes in your level. Either place the volumes b
 | `rcgi_terrain` | Put this on ground meshes (faster and uses less memory) |
 | `rcgi`         | Includes an object that is outside the level |
 
-### Moving the addon
+## Materials
 
-If you want to put the addon somewhere other than `addons/rcgi`, change `RCGIPaths.Root` and the `#include` lines in `core/rcgi_surface.gdshader` and `core/rcgi_surface.gdshaderinc`.
+Your materials keep their look. When the game starts, RCGI gives every mesh a copy of its material that also receives the GI.
+
+- **`StandardMaterial3D` / `ORMMaterial3D`:** RCGI takes the shader Godot itself makes for the material and adds the GI to it, so every feature works as usual (triplanar, detail, ORM, rim...). Changes you make to a material while the game runs carry over.
+- **Your own shaders** (`ShaderMaterial`, spatial): RCGI adds the GI to a copy of your shader. A few kinds of shader are left as they are, without GI: ones that `return` early in `fragment()`, ones that write `IRRADIANCE` or `RADIANCE` themselves, and ones that `#include` a file by a relative path.
+- **Unshaded shaders** and materials with the metadata `rcgi_ignore` set to `true` are left alone.
+
+You can also add the GI to your shader yourself. RCGI then uses it as it is:
+
+```glsl
+shader_type spatial;
+#define RCGI_LIGHT        // optional: contact shadows (leave it out if your shader has its own light())
+#define RCGI_ALPHA_BLEND  // only if your shader is alpha-blended
+#include "res://addons/rcgi/core/rcgi_gi.gdshaderinc"
+
+void fragment() {
+	ALBEDO = vec3(0.8);
+	RCGI_APPLY;           // the last line of fragment()
+}
+```
+
+Light bounces off your own shaders in their colour. RCGI finds it in a uniform called `albedo`, `albedo_color`, `color` or `texture_albedo`, for example. If yours is named differently, set the metadata `rcgi_albedo` (a Color) on the material. To make a shader light up the room, set `rcgi_emission` (a Color) and `rcgi_emission_energy`.
+
+Both features can be switched off on the RCGI node: **Engine Material Code** and **Custom Shaders**.
+
+## Raytraced sound
+
+RCGI can also trace sound through your level, using the same scene as the GI. Use a **`TracedSound`** node instead of `AudioStreamPlayer3D`. It works the same way, and the RCGI node does the rest:
+
+- Walls and closed doors muffle the sound, depending on what they are made of and how thick they are. Bass gets through best.
+- Around a corner, you hear the sound coming from the doorway, not through the wall.
+- Every room has its own echo, and a sound in another room keeps the echo of its room.
+
+What a surface does to sound comes from its material: see-through is glass, metallic is metal, otherwise it goes by the name of the material or its texture (wood, metal, rock, dirt, cloth...), and everything else is concrete. To choose it yourself, set the metadata `sound_material` (`concrete`, `rock`, `wood`, `metal`, `glass`, `dirt` or `cloth`) on the material, the mesh, or any node above it.
+
+The settings are in the **Sound** group of the RCGI node:
+- **Sound Quality** (Low to Ultra): how many rays trace each sound. High sounds almost the same as Ultra. Low is for weak GPUs.
+- **Sound Spread Frames**: with many sounds playing, they take turns being traced. Higher is cheaper, but changes (a door shutting) are heard a little later.
+
+Sound works even with **Gi Enabled** off. Without an RCGI node, a `TracedSound` plays like a normal 3D sound. From GDScript, check `is_playing_traced()` instead of `playing`.
+
+## Moving the addon
+
+If you want to put the addon somewhere other than `addons/rcgi`, change `RCGIPaths.Root` and the `#include` lines in `core/rcgi_surface.gdshader`, `core/rcgi_surface.gdshaderinc` and `core/rcgi_gi.gdshaderinc`.
 
