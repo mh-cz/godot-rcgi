@@ -7,9 +7,9 @@ using System.Linq;
 /// The GI node: add one next to the level (Add Node > RCGI). It collects the traced scene and starts
 /// Radiance Cascades (RCGIManager) itself; its settings drive both.
 ///
-/// Tracks every MeshInstance3D under LevelPath, or under a node in the "rcgi" group, with StandardMaterial3D
-/// or ORMMaterial3D materials - at start and whenever one enters or leaves the tree (spawned skeleton meshes,
-/// props) - and switches them to rcgi_surface (albedo texture, transparency and culling carried over):
+/// Tracks every MeshInstance3D under LevelPath, or under a node in the "rcgi" group - at start and whenever
+/// one enters or leaves the tree (spawned skeleton meshes, props) - and gives its materials RCGI's light
+/// (RCGI.Materials.cs: the engine's own code for StandardMaterial3D / ORMMaterial3D, custom shaders injected):
 /// BoxMesh instances are traced as oriented boxes, any other triangle mesh as mesh instances (one per
 /// surface, with a BVH per mesh surface built the first time that surface is seen). Skinned surfaces
 /// are split into rigid per-bone pieces that follow the skeleton's pose. Boxes and mesh pieces live in
@@ -92,10 +92,8 @@ public partial class RCGI : Node
 		set
 		{
 			_emissionScale = value;
-			foreach (BoxSource b in _boxes)
-				b.Material?.SetShaderParameter(RCGISN.emission_energy, b.EmissionEnergy * _emissionScale);
-			foreach (MeshSource m in _meshes)
-				m.Material?.SetShaderParameter(RCGISN.emission_energy, m.EmissionEnergy * _emissionScale);
+			foreach (var (src, sm) in _converted)
+				ApplyEmissionScale(sm, src);
 		}
 	}
 	[ExportGroup("Volumes")]
@@ -164,6 +162,16 @@ public partial class RCGI : Node
 	/// Empty = this node's parent (everything next to and below the GI node). Subtrees in the "rcgi_ignore"
 	/// group are left out.
 	[Export] public NodePath LevelPath = "";
+	/// StandardMaterial3D / ORMMaterial3D surfaces are shown with the engine's own code for the material, RCGI's
+	/// light added, so every material feature looks as it does without RCGI. Off: RCGI's minimal stand-in
+	/// (albedo, normal map, emission, transparency, triplanar). Read as materials are converted.
+	[Export] public bool EngineMaterialCode = true;
+	/// Other spatial ShaderMaterials get RCGI's light and are traced too: shaders that include
+	/// rcgi_gi.gdshaderinc themselves as they are, others as a copy with it added (see RCGI.Materials.cs).
+	/// Unshaded ones, and materials with the metadata rcgi_ignore = true, are left alone. Traced colour: the
+	/// metadata rcgi_albedo, else an albedo / albedo texture uniform, else grey; light: rcgi_emission (+
+	/// rcgi_emission_energy). Read as materials are converted.
+	[Export] public bool CustomShaders = true;
 	/// The DirectionalLight3D used as the sun (its energy, indirect energy and colour count). Empty = the
 	/// first DirectionalLight3D in the level.
 	[Export] public NodePath SunPath = "";
@@ -2091,6 +2099,7 @@ public partial class RCGI : Node
 			if (_blasJobs.Count > 0)
 				FinishBlasJobs(wait: false); // meshes added at runtime: their BVHs were built in the background
 			PollMaterialEdits();
+			PumpNativeShaders();
 			UpdateTracedTextures();
 		}
 		UpdateCapsules();
@@ -2599,26 +2608,43 @@ public partial class RCGI : Node
 	}
 
 	/// The material a surface really uses, seen through our own conversion (a node that left and came
-	/// back still carries the rcgi_surface material we gave it).
+	/// back still carries the GI material we gave it). A custom ShaderMaterial: the stand-in it is traced as
+	/// (RCGI.Materials.cs), or null if RCGI leaves it alone.
 	private BaseMaterial3D SourceMaterial(Material m)
 	{
 		if (m is BaseMaterial3D b)
 			return b;
-		return m is ShaderMaterial sm && _sourceOf.TryGetValue(sm, out BaseMaterial3D src) ? src : null;
+		if (m is not ShaderMaterial sm)
+			return null;
+		return _sourceOf.TryGetValue(sm, out BaseMaterial3D src) ? src : CustomStandIn(sm);
 	}
 
+	/// The GI material for a source material: for a StandardMaterial3D rcgi_surface until the engine's own
+	/// code for it arrives (RCGI.Materials.cs), for a custom shader the shader itself or an injected copy.
 	private ShaderMaterial Convert(BaseMaterial3D src)
 	{
 		if (_converted.TryGetValue(src, out ShaderMaterial sm))
 			return sm;
-		sm = new ShaderMaterial { Shader = SurfaceShader(src) };
+		bool getsGi = true;
+		if (_custom.TryGetValue(src, out CustomInfo custom))
+		{
+			sm = CustomGiMaterial(custom, out getsGi);
+		}
+		else
+		{
+			sm = new ShaderMaterial { Shader = SurfaceShader(src) };
+			RequestNative(src);
+		}
 		ApplySourceParams(sm, src);
-		// Everything the GI managers set so far (mode, probe textures, energy, debug view...).
-		foreach (var (name, value) in _materialParams)
-			sm.SetShaderParameter(name, value);
+		if (getsGi)
+		{
+			// Everything the GI managers set so far (mode, probe textures, energy, debug view...).
+			foreach (var (name, value) in _materialParams)
+				sm.SetShaderParameter(name, value);
+			_levelMaterials.Add(sm);
+		}
 		_converted[src] = sm;
 		_sourceOf[sm] = src;
-		_levelMaterials.Add(sm);
 		_materialSigs[src] = MaterialSignature(src);
 		return sm;
 	}
@@ -2626,6 +2652,19 @@ public partial class RCGI : Node
 	/// The source material's own values on its GI material (Convert, and again when it is edited).
 	private void ApplySourceParams(ShaderMaterial sm, BaseMaterial3D src)
 	{
+		if (_custom.TryGetValue(src, out CustomInfo custom))
+		{
+			if (sm != custom.User)
+				CopyCustomParams(sm, custom);
+			return;
+		}
+		sm.NextPass = src.NextPass;
+		sm.RenderPriority = src.RenderPriority;
+		if (_native.TryGetValue(src, out NativeInfo native))
+		{
+			CopyNativeParams(sm, src, native);
+			return;
+		}
 		sm.SetShaderParameter(RCGISN.albedo, src.AlbedoColor);
 		if (src.AlbedoTexture != null)
 			sm.SetShaderParameter(RCGISN.albedo_texture, src.AlbedoTexture);
@@ -2636,11 +2675,12 @@ public partial class RCGI : Node
 		}
 		sm.SetShaderParameter(RCGISN.uv1_scale, src.Uv1Scale);
 		sm.SetShaderParameter(RCGISN.uv1_offset, src.Uv1Offset);
+		sm.SetShaderParameter(RCGISN.uv1_blend_sharpness, src.Uv1TriplanarSharpness);
 		sm.SetShaderParameter(RCGISN.alpha_scissor_threshold, src.AlphaScissorThreshold);
 		sm.SetShaderParameter(RCGISN.roughness, src.Roughness);
 		sm.SetShaderParameter(RCGISN.metallic, src.Metallic);
 		sm.SetShaderParameter(RCGISN.emission_color, src.Emission);
-		sm.SetShaderParameter(RCGISN.emission_energy, (src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f) * _emissionScale);
+		ApplyEmissionScale(sm, src);
 	}
 
 	// ---------------------------------------------------------------- material edits
@@ -2652,7 +2692,7 @@ public partial class RCGI : Node
 	private static string MaterialSignature(BaseMaterial3D m) =>
 		$"{m.AlbedoColor}|{m.AlbedoTexture?.GetInstanceId()}|{m.Transparency}|{m.CullMode}|{m.EmissionEnabled}|{m.Emission}|" +
 		$"{m.EmissionEnergyMultiplier}|{m.Roughness}|{m.Metallic}|{m.NormalEnabled}|{m.NormalTexture?.GetInstanceId()}|{m.NormalScale}|" +
-		$"{m.Uv1Scale}|{m.Uv1Offset}|{m.AlphaScissorThreshold}";
+		$"{m.Uv1Scale}|{m.Uv1Offset}|{m.Uv1Triplanar}|{m.Uv1WorldTriplanar}|{m.Uv1TriplanarSharpness}|{m.AlphaScissorThreshold}";
 
 	/// Every 15 frames: source materials edited since they were converted (inspector, scripts) update
 	/// their GI material and the traced colours / transparency of everything using them; the GI then
@@ -2661,6 +2701,7 @@ public partial class RCGI : Node
 	{
 		if (++_materialPollFrame % 15 != 0)
 			return;
+		SyncMaterialValues();
 		List<BaseMaterial3D> changed = null;
 		foreach (var (src, sig) in _materialSigs)
 			if (IsInstanceValid(src) && MaterialSignature(src) != sig)
@@ -2671,7 +2712,10 @@ public partial class RCGI : Node
 		{
 			_materialSigs[src] = MaterialSignature(src);
 			ShaderMaterial sm = _converted[src];
-			sm.Shader = SurfaceShader(src);
+			if (_native.ContainsKey(src))
+				RequestNative(src); // a new transparency or culling is new engine code too
+			else if (!_custom.ContainsKey(src))
+				sm.Shader = SurfaceShader(src);
 			ApplySourceParams(sm, src);
 			bool transparent = src.Transparency != BaseMaterial3D.TransparencyEnum.Disabled;
 			Color albedo = TracedAlbedo(src), transmit = transparent ? Transmittance(src) : default;
@@ -3369,7 +3413,9 @@ public partial class RCGI : Node
 			_ => "",
 		};
 		bool normalMap = src.NormalEnabled && src.NormalTexture != null;
-		string key = alpha + (doubleSided ? "|double" : "") + (normalMap ? "|normal" : "");
+		string triplanar = !src.Uv1Triplanar ? "" : src.Uv1WorldTriplanar ? "world" : "local";
+		string key = alpha + (doubleSided ? "|double" : "") + (normalMap ? "|normal" : "") +
+			(triplanar != "" ? "|tri-" + triplanar : "");
 		if (_surfaceShaders.TryGetValue(key, out Shader shader))
 			return shader;
 		if (key == "")
@@ -3394,6 +3440,10 @@ public partial class RCGI : Node
 				code.Append("#define GI_ALPHA_BLEND\n");
 			if (normalMap)
 				code.Append("#define GI_NORMAL_MAP\n");
+			if (triplanar != "")
+				code.Append("#define GI_TRIPLANAR\n");
+			if (triplanar == "world")
+				code.Append("#define GI_TRIPLANAR_WORLD\n");
 			code.Append($"#include \"{RCGIPaths.Core}/rcgi_surface.gdshaderinc\"\n");
 			shader = new Shader { Code = code.ToString() };
 		}

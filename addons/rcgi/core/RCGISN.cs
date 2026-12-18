@@ -39,6 +39,10 @@ public static class RCGISN
 	public static StringName normal_texture = "normal_texture";
 	public static StringName normal_scale = "normal_scale";
 	public static StringName uv1_scale = "uv1_scale";
+	public static StringName uv1_blend_sharpness = "uv1_blend_sharpness";
+	public static StringName rcgi_albedo = "rcgi_albedo";
+	public static StringName rcgi_emission = "rcgi_emission";
+	public static StringName rcgi_emission_energy = "rcgi_emission_energy";
 	public static StringName uv1_offset = "uv1_offset";
 	public static StringName alpha_scissor_threshold = "alpha_scissor_threshold";
 	public static StringName roughness = "roughness";
