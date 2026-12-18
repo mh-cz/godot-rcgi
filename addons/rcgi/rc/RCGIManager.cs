@@ -3440,8 +3440,8 @@ public partial class RCGIManager : Node
 
 		_irradianceTexture.TextureRdRid = _irrTex;
 		_visibilityTexture.TextureRdRid = _visTex;
-		if (_scene.RaytracedAudio && !Engine.IsEditorHint())
-			_soundFailed = !InitSound(SoundSizesFor(_scene.RayQuality)); // now, not in the middle of the game with the first sound
+		if (_scene.AudioRaytracing && !Engine.IsEditorHint())
+			_soundFailed = !InitSound(SoundSizesFor(_scene.AudioRayQuality)); // now, not in the middle of the game with the first sound
 		_gpuReady = true;
 	}
 
