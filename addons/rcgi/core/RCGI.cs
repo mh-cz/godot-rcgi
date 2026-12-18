@@ -466,17 +466,17 @@ public partial class RCGI : Node
 	/// How many paths trace each sound; each level takes half the rays of the one above. Ultra is the reference;
 	/// High and Medium come close (Medium a few dB off in the open); Low, for the weakest GPUs, muffles sounds behind
 	/// doors and in the open more than it should. Can be changed while the game runs.
-	[Export] public SoundQualityLevel SoundQuality = SoundQualityLevel.Ultra;
+	[Export] public AudioQualityLevel AudioQuality = AudioQualityLevel.Ultra;
 	/// Rays per frame for sound. The listener takes some every frame (Ultra 4,100, High 2,050, Medium 1,020, Low
 	/// 510), every sound traced (Ultra 16,400, High 8,200, Medium 4,100, Low 2,060); when more play than fit, they take turns (at least one
 	/// a frame, at most 16).
-	[Export(PropertyHint.Range, "2000,256000,1000,or_greater")] public int SoundRayBudget = 80000;
+	[Export(PropertyHint.Range, "2000,256000,1000,or_greater")] public int AudioRayBudget = 80000;
 	/// Sounds traced a frame: one, in turn (3 sounds playing: each every 3rd frame), as long as every playing sound
 	/// gets its turn within this many frames; more when there are more sounds than frames (25 sounds over 10
 	/// frames: 3 a frame). Never more than Sound Ray
 	/// Budget allows. A sound that starts is traced at once. Higher = cheaper with many sounds, but a change (a door,
 	/// walking past a corner) is heard later and eased over longer. 1 = as many every frame as the budget allows.
-	[Export(PropertyHint.Range, "1,30")] public int SoundSpreadFrames = 1;
+	[Export(PropertyHint.Range, "1,30")] public int AudioSpreadFrames = 1;
 	[ExportGroup("Upscaling")]
 	/// Renders the 3D below the window's resolution and scales it up (the UI stays sharp). Almost all of a
 	/// frame's cost is per pixel, so this is the biggest single fps lever. Game only (not the editor's
@@ -648,7 +648,7 @@ public partial class RCGI : Node
 	private bool _printInfo;
 
 	public enum QualityLevel { Low, Medium, High, Ultra, Custom }
-	public enum SoundQualityLevel { Low, Medium, High, Ultra }
+	public enum AudioQualityLevel { Low, Medium, High, Ultra }
 
 	/// The Radiance Cascades manager this node drives (created at start unless the scene has one).
 	[ExportGroup("")] // ends the groups above
@@ -1721,9 +1721,9 @@ public partial class RCGI : Node
 	private void SetQuality(int rays, int merges, int[] intervals, bool smoothVisibility, int directions, int visibilityRes, int probes)
 	{
 		// Sound follows: about 4 sounds a frame at each quality.
-		SoundQuality = probes < 30_000 ? SoundQualityLevel.Low : probes < 50_000 ? SoundQualityLevel.Medium
-			: probes < 90_000 ? SoundQualityLevel.High : SoundQualityLevel.Ultra;
-		SoundRayBudget = RCGIManager.EarRays(SoundQuality) + 4 * RCGIManager.RaysPerSound(SoundQuality);
+		AudioQuality = probes < 30_000 ? AudioQualityLevel.Low : probes < 50_000 ? AudioQualityLevel.Medium
+			: probes < 90_000 ? AudioQualityLevel.High : AudioQualityLevel.Ultra;
+		AudioRayBudget = RCGIManager.EarRays(AudioQuality) + 4 * RCGIManager.RaysPerSound(AudioQuality);
 		RayBudget = rays;
 		MergeBudget = merges;
 		UpdateIntervals = intervals;

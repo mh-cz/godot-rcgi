@@ -20,7 +20,7 @@ public partial class RCGISound : Node
 	/// has to get going first.
 	private const double WaitMost = 0.15, WaitAtStart = 10;
 	/// Without an answer for this long the GI isn't running (yet), seconds; longer when sounds are traced only every
-	/// few frames (RCGI.SoundSpreadFrames).
+	/// few frames (RCGI.AudioSpreadFrames).
 	private const double SilenceLeast = 0.5;
 	private double Silence => Math.Max(SilenceLeast, 3.0 * _spread * _frameTime);
 

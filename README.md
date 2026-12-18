@@ -97,8 +97,8 @@ RCGI can also trace sound through your level, using the same scene as the GI. Us
 What a surface does to sound comes from its material: see-through is glass, metallic is metal, otherwise it goes by the name of the material or its texture (wood, metal, rock, dirt, cloth...), and everything else is concrete. To choose it yourself, set the metadata `sound_material` (`concrete`, `rock`, `wood`, `metal`, `glass`, `dirt` or `cloth`) on the material, the mesh, or any node above it.
 
 The settings are in the **Audio** group of the RCGI node:
-- **Sound Quality** (Low to Ultra): how many rays trace each sound. High sounds almost the same as Ultra. Low is for weak GPUs.
-- **Sound Spread Frames**: with many sounds playing, they take turns being traced. Higher is cheaper, but changes (a door shutting) are heard a little later.
+- **Audio Quality** (Low to Ultra): how many rays trace each sound. High sounds almost the same as Ultra. Low is for weak GPUs.
+- **Audio Spread Frames**: with many sounds playing, they take turns being traced. Higher is cheaper, but changes (a door shutting) are heard a little later.
 
 Switch it on or off with **Raytraced Audio**. It works even with **Gi Enabled** off. Without an RCGI node, a `TracedSound` plays like a normal 3D sound. From GDScript, check `is_playing_traced()` instead of `playing`.
 

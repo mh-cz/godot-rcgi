@@ -60,15 +60,15 @@ public struct RCGIRoomEcho
 	}
 }
 
-// The audio buses with the echoes on them. All traced sounds end up on "Sound", which has the echo of the
+// The audio buses with the echoes on them. All traced sounds end up on "Audio", which has the echo of the
 // listener's room. One in another room goes through one of a few more buses on the way there, with the echo of its
 // own room: a tap in a big hall rings on also when heard from the closet next to it. Sounds in rooms that sound
 // alike share one.
 //
-// A bus called "Sound" in the project's bus layout is used as it is, with the reverb added.
+// A bus called "Audio" in the project's bus layout is used as it is, with the reverb added.
 public sealed class RCGISoundEchoes
 {
-	public const string BUS = "Sound";
+	public const string BUS = "Audio";
 
 	// rooms other than the listener's, at once
 	const int ROOMS = 4;
