@@ -85,7 +85,7 @@ Light bounces off your own shaders in their colour. RCGI finds it in a uniform c
 
 Both features can be switched off on the RCGI node: **Engine Material Code** and **Custom Shaders**.
 
-## Raytraced sound
+## Raytraced audio
 
 RCGI can also trace sound through your level, using the same scene as the GI. Use a **`TracedSound`** node instead of `AudioStreamPlayer3D`. It works the same way, and the RCGI node does the rest:
 
@@ -99,7 +99,7 @@ The settings are in the **Sound** group of the RCGI node:
 - **Sound Quality** (Low to Ultra): how many rays trace each sound. High sounds almost the same as Ultra. Low is for weak GPUs.
 - **Sound Spread Frames**: with many sounds playing, they take turns being traced. Higher is cheaper, but changes (a door shutting) are heard a little later.
 
-Sound works even with **Gi Enabled** off. Without an RCGI node, a `TracedSound` plays like a normal 3D sound. From GDScript, check `is_playing_traced()` instead of `playing`.
+Switch it on or off with **Raytraced Audio**. It works even with **Gi Enabled** off. Without an RCGI node, a `TracedSound` plays like a normal 3D sound. From GDScript, check `is_playing_traced()` instead of `playing`.
 
 ## Moving the addon
 

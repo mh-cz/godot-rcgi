@@ -462,7 +462,7 @@ public partial class RCGI : Node
 	/// echo. Works with the GI switched off too (GiEnabled). Off = they play like plain 3D sounds.
 	/// What a surface does to sound follows from its material; the metadata sound_material (concrete, rock,
 	/// wood, metal, glass, dirt, cloth) on a node or a material says otherwise.
-	[Export] public bool SoundTracing = true;
+	[Export] public bool RaytracedAudio = true;
 	/// How many paths trace each sound; each level takes half the rays of the one above. Ultra is the reference;
 	/// High and Medium come close (Medium a few dB off in the open); Low, for the weakest GPUs, muffles sounds behind
 	/// doors and in the open more than it should. Can be changed while the game runs.

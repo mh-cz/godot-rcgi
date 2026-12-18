@@ -1,4 +1,4 @@
-// Sound tracing (RCGIManager.Sound): how every sound gets to the listener, and the room around each, traced
+// Raytraced audio (RCGIManager.Sound): how every sound gets to the listener, and the room around each, traced
 // through the same boxes / meshes / terrains the GI uses. Three passes, one compute source:
 //   SOUND_PATHS    from the ear and from every sound, paths go out and bounce off what they meet; where they
 //                  bounced is kept (spots)

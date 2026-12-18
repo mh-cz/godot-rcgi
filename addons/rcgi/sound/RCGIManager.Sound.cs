@@ -1,7 +1,7 @@
 using Godot;
 using System;
 
-/// Sound tracing on the GPU (sound/rcgi_sound.comp): through the same geometry buffers the GI traces, right
+/// Raytraced audio on the GPU (sound/rcgi_sound.comp): through the same geometry buffers the GI traces, right
 /// after a frame's changes to them were uploaded. RCGISound says from where, and gets the answers a few frames
 /// later (an asynchronous readback, nothing waits).
 public partial class RCGIManager
@@ -60,7 +60,7 @@ public partial class RCGIManager
 	/// Main thread: ready to trace sound (or not yet: shaders, probe layout).
 	public bool SoundReady => _gpuReady && !_soundFailed;
 
-	private bool SoundWanted => Active && _scene.SoundTracing && RCGISound.Wanted;
+	private bool SoundWanted => Active && _scene.RaytracedAudio && RCGISound.Wanted;
 
 	/// Main thread, once a drawn frame: the sounds where they are now. `fresh`: with the frame's geometry, just
 	/// submitted (and what its primitives do to sound); else through what the GPU has (the GI's frame is still

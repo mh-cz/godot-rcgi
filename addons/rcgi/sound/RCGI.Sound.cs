@@ -3,7 +3,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 
-/// Sound tracing (Sound group): what the traced scene does to sound. RCGIManager.Sound traces it, RCGISound
+/// Raytraced audio (Sound group): what the traced scene does to sound. RCGIManager.Sound traces it, RCGISound
 /// looks after the sounds.
 public partial class RCGI
 {
@@ -19,7 +19,7 @@ public partial class RCGI
 	public static RCGI SoundScene { get; private set; }
 
 	/// Sound can be traced, now or once the GI has started: it has a GPU to run on and volumes to start with.
-	public bool SoundPossible => SoundTracing && IsInstanceValid(Rc) && !Rc.Failed && _hasGpu;
+	public bool SoundPossible => RaytracedAudio && IsInstanceValid(Rc) && !Rc.Failed && _hasGpu;
 	private bool _hasGpu;
 
 	private void StartSound()
