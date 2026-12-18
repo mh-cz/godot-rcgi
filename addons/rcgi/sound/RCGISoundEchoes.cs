@@ -11,7 +11,8 @@ public struct RCGIRoomEcho
 	const float ECHO_AMOUNT = 0.09f;
 	const float ECHO_AT = 2f;
 	// The engine's reverb: its delay lines are about this long (s), and feed back 0.7 + 0.28 * room size. Less
-	// than 0.7 it can't do, so shorter echoes are made quieter instead.
+	// than 0.7 it can't do, so a shorter echo rings longer than it should and is made quieter instead: by as much
+	// as keeps its energy (loudness² × time) what it would have been.
 	const float COMB_DELAY = 0.031f;
 	const float COMB_LEAST = 0.7f;
 	const float COMB_RANGE = 0.28f;
@@ -37,7 +38,7 @@ public struct RCGIRoomEcho
 		echo.Wet = Mathf.Min(ECHO_MAX, ECHO_AMOUNT * Mathf.Sqrt(share));
 		float shortest = -3f * COMB_DELAY / (Mathf.Log(COMB_LEAST) / Mathf.Log(10f));
 		float too_short = Mathf.Min(1f, echo.Time / shortest);
-		echo.Wet *= too_short * too_short;
+		echo.Wet *= Mathf.Sqrt(too_short);
 		echo.Wet = Mathf.Min(1f, echo.Wet * Strength);
 		echo.Damp = Mathf.Clamp(1f - (Mathf.Log(1f - loss_low) / Mathf.Log(1f - loss_high)), 0.1f, 0.9f);
 		return echo;
