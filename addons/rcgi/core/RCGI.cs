@@ -456,7 +456,7 @@ public partial class RCGI : Node
 	/// Omni shadow projection. Cube is sharper and handles all directions evenly; dual paraboloid is
 	/// cheaper but distorts and can show a seam. Keep = each lamp's own setting.
 	[Export] public OmniShadowProjection OmniShadowMode = OmniShadowProjection.Keep;
-	[ExportGroup("Sound")]
+	[ExportGroup("Audio")]
 	/// TracedSound nodes (use them like AudioStreamPlayer3D) are traced through the scene the GI traces: walls
 	/// and doors muffle them, they come from the doorway when they are in the next room, and every room has its
 	/// echo. Works with the GI switched off too (GiEnabled). Off = they play like plain 3D sounds.

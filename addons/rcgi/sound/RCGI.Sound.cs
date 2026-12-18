@@ -3,7 +3,7 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 
-/// Raytraced audio (Sound group): what the traced scene does to sound. RCGIManager.Sound traces it, RCGISound
+/// Raytraced audio (Audio group): what the traced scene does to sound. RCGIManager.Sound traces it, RCGISound
 /// looks after the sounds.
 public partial class RCGI
 {
