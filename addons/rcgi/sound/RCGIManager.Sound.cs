@@ -38,8 +38,18 @@ public partial class RCGIManager
 	public const int SoundPointStride = 32, SoundResultStride = 48;
 	/// Sets of directions at the most (SoundSizes.Sets).
 	public const int SoundSetsMost = 16;
-	/// Sounds traced in one frame at most (RCGI.AudioRayBudget allows fewer).
-	public const int SoundsPerFrame = 16;
+	/// Sounds traced in one go at most (RCGI.AudioRayBudget allows fewer).
+	public const int SoundsPerFrame = 32;
+	/// The sound's GPU work takes about as long for one sound as for many: a path's bounces are traced one after the
+	/// other, each waiting for what it reads, and the rest of the GPU idles meanwhile. So it runs at most this often
+	/// (seconds; every frame at 30 fps, every 2nd at 60, every 5th at 144), with the frames' worth of sounds since:
+	/// each sound is traced as often, for a fraction of the time. Faster isn't heard: what is heard eases towards
+	/// the answers over 0.1 s (RCGISound.SoundPath).
+	private const double SoundEvery = 1.0 / 30.0;
+	/// (a frame's time early rather than one late)
+	private const double SoundEarly = 0.004;
+	private ulong _soundLastRun;
+	private double _soundLastRunTime = double.NegativeInfinity;
 
 	private Rid _soundPathShader, _soundPathPipeline, _soundPathSet;
 	private Rid _soundConnectShader, _soundConnectPipeline, _soundConnectSet;
@@ -52,11 +62,19 @@ public partial class RCGIManager
 	private volatile float _gpuSoundMs;
 	// What the captured frame's primitives do to sound: goes to the GPU together with that frame's geometry.
 	private byte[] _inSoundPrims;
+	// what goes with the geometry the GPU has (the last frame's that was submitted), sent or not yet
+	private byte[] _gpuSoundPrims;
+	// The scene's sound version (RCGI.SoundVersion) of what was packed with the GI's frame and of the captured
+	// primitives, and of what the GPU traces through: the sounds keep answers from the same one (RCGISound).
+	private int _inSoundPrimsVersion;
+	private RCGI.SoundVersion _packedSoundVersion, _gpuSoundVersion = new(-1, -1, -1, -1);
 	private byte[] _sentSoundPrims;
 	private int _soundFirstTerrain;
 	private ulong _soundDrawn = ulong.MaxValue;
 
-	public float GpuSoundMs => _gpuSoundMs;
+	/// GPU time of the sound, ms a frame on average (it runs every few frames: SoundEvery).
+	public float GpuSoundMs => _gpuSoundMsFrame;
+	private float _gpuSoundMsFrame;
 	/// Main thread: ready to trace sound (or not yet: shaders, probe layout).
 	public bool SoundReady => _gpuReady && !_soundFailed;
 
@@ -68,16 +86,33 @@ public partial class RCGIManager
 	private void SubmitSound(bool fresh)
 	{
 		ulong drawn = (ulong)Engine.GetFramesDrawn();
-		byte[] prims = fresh ? _inSoundPrims : _sentSoundPrims;
+		if (fresh && _inSoundPrims != null)
+		{
+			// (kept until traced through: the frames between may have nothing to trace, or not be due)
+			_gpuSoundPrims = _inSoundPrims;
+			_soundFirstTerrain = _inSoundPrims.Length / RCGI.SoundPrimStride - _scene.TerrainCount;
+			_gpuSoundVersion = _packedSoundVersion with { Prims = _inSoundPrimsVersion };
+		}
+		byte[] prims = _gpuSoundPrims;
 		if (drawn == _soundDrawn || !_gpuReady || !SoundWanted || _soundFailed || prims == null)
 			return;
 		_soundDrawn = drawn;
-		if (fresh)
-			_soundFirstTerrain = prims.Length / RCGI.SoundPrimStride - _scene.TerrainCount;
+		double time = Time.GetTicksUsec() / 1e6;
+		if (time - _soundLastRunTime < SoundEvery - SoundEarly)
+		{
+			_gpuSoundMsFrame = Mathf.Lerp(_gpuSoundMsFrame, 0f, TimingSmoothing);
+			return;
+		}
+		int frames = (int)Math.Clamp(drawn - _soundLastRun, 1, 8);
 		SoundSizes sizes = SoundSizesFor(_scene.AudioRayQuality);
-		RCGISound.Batch batch = RCGISound.inst.NextBatch(Math.Clamp((_scene.AudioRayBudget - sizes.EarRays) / sizes.RaysPerSound, 1, SoundsPerFrame), sizes.Sets, _scene.AudioRaySpreadFrames);
+		int budget = _scene.AudioRayBudget * frames;
+		RCGISound.Batch batch = RCGISound.inst.NextBatch(Math.Clamp((budget - sizes.EarRays) / sizes.RaysPerSound, 1, SoundsPerFrame), sizes.Sets, _scene.AudioRaySpreadFrames, frames, _gpuSoundVersion);
 		// and one hearing query, in as many sets as the budget has room for
-		RCGISound.Batch query = RCGISound.inst.NextQuery(_scene.AudioRayBudget / (sizes.EarRays + sizes.RaysPerSound), sizes.Sets, QueryEar(sizes));
+		RCGISound.Batch query = RCGISound.inst.NextQuery(budget / (sizes.EarRays + sizes.RaysPerSound), sizes.Sets, QueryEar(sizes));
+		_soundLastRun = drawn;
+		_soundLastRunTime = time;
+		// (as long as one run takes, on the frames that run one)
+		_gpuSoundMsFrame = Mathf.Lerp(_gpuSoundMsFrame, batch == null && query == null ? 0f : _gpuSoundMs, TimingSmoothing);
 		if (batch == null && query == null)
 			return;
 		byte[] upload = ReferenceEquals(prims, _sentSoundPrims) ? null : prims;
@@ -111,7 +146,7 @@ public partial class RCGIManager
 		if (batch != null)
 		{
 			// The ear's paths of every set are kept: all anew when they are from somewhere else (or none are there yet).
-			int earSets = batch.Fresh || _soundSpotsEmpty ? sizes.Sets : 1;
+			int earSets = batch.Fresh || _soundSpotsEmpty ? sizes.Sets : batch.EarSets;
 			_soundSpotsEmpty = false;
 			TraceBatch(batch, firstTerrain, earSets, 0, sizes);
 		}
@@ -128,7 +163,8 @@ public partial class RCGIManager
 		_rd.BufferUpdate(_soundPointBuffer, 0, (uint)batch.Points.Length, batch.Points);
 		int sounds = batch.Count;
 		long list = BeginList(_soundPathPipeline, _soundPathSet);
-		DispatchIn(list, GroupsFor((long)earSets * sizes.EarPaths + (long)sounds * sizes.SourcePaths, 64), sounds + 1, firstTerrain, earSets, ear);
+		// (the paths, then every sound's straight lines)
+		DispatchIn(list, GroupsFor((long)earSets * sizes.EarPaths + (long)sounds * (sizes.SourcePaths + sizes.Direct), 64), sounds + 1, firstTerrain, earSets, ear);
 		_rd.ComputeListAddBarrier(list);
 		_rd.ComputeListBindComputePipeline(list, _soundConnectPipeline);
 		_rd.ComputeListBindUniformSet(list, _soundConnectSet, 0);
@@ -200,11 +236,14 @@ public partial class RCGIManager
 			];
 		}
 		if (!_soundPathSet.IsValid || !_rd.UniformSetIsValid(_soundPathSet))
-			_soundPathSet = _rd.UniformSetCreate(Scene(), _soundPathShader, 0);
+			_soundPathSet = _rd.UniformSetCreate(Scene(Ssbo(42, _soundWayBuffer)), _soundPathShader, 0);
 		if (!_soundConnectSet.IsValid || !_rd.UniformSetIsValid(_soundConnectSet))
 			_soundConnectSet = _rd.UniformSetCreate(Scene(Ssbo(42, _soundWayBuffer)), _soundConnectShader, 0);
 	}
 
+	private ulong _soundTimestampRead;
+
+	/// Render thread: the last captured frame's sound time, if it had any.
 	private void ReadSoundTimestamps()
 	{
 		ulong begin = 0, end = 0;
@@ -215,6 +254,9 @@ public partial class RCGIManager
 				case "sound_begin": begin = _rd.GetCapturedTimestampGpuTime(i); break;
 				case "sound_end": end = _rd.GetCapturedTimestampGpuTime(i); break;
 			}
+		if (begin == _soundTimestampRead)
+			return; // (read already)
+		_soundTimestampRead = begin;
 		if (begin != 0 && end >= begin)
 			_gpuSoundMs = Mathf.Lerp(_gpuSoundMs, (end - begin) / 1e6f, TimingSmoothing);
 	}

@@ -174,6 +174,7 @@ public partial class RCGIManager
 	{
 		_scene.CaptureFrame(); // boxes, meshes, lights, sky: read now, locked until joined
 		_inSoundPrims = SoundWanted ? _scene.PackSoundPrims() : null;
+		_inSoundPrimsVersion = _scene.SoundVersionNow.Prims;
 		_inCam = ViewCamera()?.GlobalPosition;
 		_inSunOn = _scene.SunOn;
 		_inSunDir = _scene.SunDirection;
@@ -302,6 +303,7 @@ public partial class RCGIManager
 			g.Atlas = new TextureAtlasUpload(_scene.TextureAtlasLayers, _scene.TextureAtlasSize, _scene.TextureAtlasMips);
 		}
 		g.Params = PackParams(_inLightCount);
+		_packedSoundVersion = _scene.SoundVersionNow; // (worker: what was just packed, for the sound)
 		return g;
 	}
 

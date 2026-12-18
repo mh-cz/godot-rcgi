@@ -4252,7 +4252,7 @@ public partial class RCGI : Node
 		// refitted (not rebuilt) when the same primitives just moved - every few frames while a skeleton mesh
 		// animates. Exact comparisons: a static node recomputes the identical transform.
 		_dirtyPrims.Clear();
-		bool moved = structural, aliveChanged = false, deformMoved = false;
+		bool moved = structural, aliveChanged = false, deformMoved = false, soundMoved = structural;
 		for (int i = 0; i < prims; i++)
 		{
 			bool isBox = i < boxes;
@@ -4277,10 +4277,12 @@ public partial class RCGI : Node
 			if (alive != _primAlive[i])
 			{
 				aliveChanged = dirty = true;
+				soundMoved |= SoundBlocks(i, boxes);
 			}
 			else if (alive && xf != _primXf[i])
 			{
 				moved = dirty = true;
+				soundMoved |= SoundBlocks(i, boxes);
 			}
 			else if (alive && !isBox && DeformBoundsChanged(i - boxes))
 			{
@@ -4351,6 +4353,8 @@ public partial class RCGI : Node
 		}
 		else if (deformMoved)
 			_geometryVersion++; // nothing to repack, but the top-level BVH changes below
+		if (soundMoved)
+			_soundGeometryVersion++;
 
 		if (!moved && !aliveChanged)
 			return;

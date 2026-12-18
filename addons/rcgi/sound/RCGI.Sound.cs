@@ -48,6 +48,20 @@ public partial class RCGI
 	}
 
 	private bool _soundPrimsDirty = true;
+
+	/// What the sound is traced through, by versions: what blocks it moved, came or went (RefreshGeometry; characters
+	/// and colours don't count), a terrain changed, or what a primitive does to sound (PackSoundPrims). An answer
+	/// traced through the same version from the same places is what tracing again would find (RCGISound).
+	public readonly record struct SoundVersion(int Geometry, int Terrain, int Heights, int Prims);
+
+	private volatile int _soundGeometryVersion;
+	private int _soundPrimsVersion;
+
+	/// Now, as far as the scene has looked (any thread; may be a moment behind what the GPU traces through).
+	public SoundVersion SoundVersionNow => new(_soundGeometryVersion, _terrainVersion, _terrainHeightsVersion, _soundPrimsVersion);
+
+	/// Primitive i (boxes, then meshes) is in sound's way when it is there: what characters are and carry isn't.
+	private bool SoundBlocks(int i, int boxes) => i < boxes || (_meshes[i - boxes].Skeleton == null && !_meshes[i - boxes].ReflectOnly);
 	private SoundSlot[] _soundSlots = [];
 	private int _soundSlotBoxes = -1;
 	private byte[] _soundPrims = [];
@@ -60,6 +74,7 @@ public partial class RCGI
 		if (!_soundPrimsDirty)
 			return _soundPrims;
 		_soundPrimsDirty = false;
+		_soundPrimsVersion++;
 
 		int boxes = _boxes.Count, prims = boxes + _meshes.Count, all = prims + _terrains.Count;
 		// New: the render thread may still be uploading the last one.

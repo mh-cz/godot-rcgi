@@ -3635,6 +3635,7 @@ public partial class RCGIManager : Node
 		UploadGeometry(geometry);
 
 		ReadTimestamps();
+		ReadSoundTimestamps(); // (also here: the sound runs only every few frames)
 		_rd.CaptureTimestamp("rc_begin");
 		if (visBatch.Length > 0)
 		{

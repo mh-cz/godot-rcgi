@@ -38,6 +38,12 @@ public partial class TracedSound : AudioStreamPlayer3D
 	};
 	// the buses of this node and the voice (asking the engine makes garbage every time)
 	StringName own_bus, voice_bus;
+	// What the voice was last given: set again only when it changes (each is a call into the engine, and a moved
+	// transform tells everything under it).
+	float set_volume = float.NaN, set_filter_db = float.NaN, set_cutoff = float.NaN, set_pitch = float.NaN, set_panning = float.NaN;
+	bool set_paused;
+	Transform3D set_xf;
+	bool set_xf_known;
 	float start_from;
 	bool waiting;
 	// how long it has waited to start, seconds, and whether with the tracing already running
@@ -148,16 +154,27 @@ public partial class TracedSound : AudioStreamPlayer3D
 		float gain = Mathf.DbToLinear(total);
 		if (MaxDistance > 0f) gain *= Mathf.Max(0f, 1f - (far / MaxDistance));
 
-		voice.VolumeDb = volume;
-		voice.AttenuationFilterDb = (walls_db - (AIR_DB * far)) / Mathf.Max(1f - gain, 0.1f);
+		if (volume != set_volume)
+			voice.VolumeDb = set_volume = volume;
+		float filter_db = (walls_db - (AIR_DB * far)) / Mathf.Max(1f - gain, 0.1f);
+		if (filter_db != set_filter_db)
+			voice.AttenuationFilterDb = set_filter_db = filter_db;
 		// by octaves: evenly to the ear
-		voice.AttenuationFilterCutoffHz = CUTOFF_CLEAR * Mathf.Pow(CUTOFF_MUFFLED / CUTOFF_CLEAR, Mathf.Clamp(walls_db / FULLY_MUFFLED_DB, 0f, 1f));
+		float cutoff = CUTOFF_CLEAR * Mathf.Pow(CUTOFF_MUFFLED / CUTOFF_CLEAR, Mathf.Clamp(walls_db / FULLY_MUFFLED_DB, 0f, 1f));
+		if (cutoff != set_cutoff)
+			voice.AttenuationFilterCutoffHz = set_cutoff = cutoff;
 
 		Place(ear, pos, far);
-		voice.PitchScale = PitchScale;
-		voice.StreamPaused = StreamPaused;
+		float pitch = PitchScale;
+		if (pitch != set_pitch)
+			voice.PitchScale = set_pitch = pitch;
+		bool paused = StreamPaused;
+		if (paused != set_paused)
+			voice.StreamPaused = set_paused = paused;
 		// sound from all around isn't left or right
-		voice.PanningStrength = PanningStrength * Path.Focus;
+		float panning = PanningStrength * Path.Focus;
+		if (panning != set_panning)
+			voice.PanningStrength = set_panning = panning;
 
 		// (a sound on a bus of its own choosing stays there, without the echo)
 		if (waiting) own_bus = Bus;
@@ -193,7 +210,7 @@ public partial class TracedSound : AudioStreamPlayer3D
 	{
 		if (far < 0.01f || Path.Shift.LengthSquared() < 1e-6f)
 		{
-			voice.GlobalTransform = GlobalTransform;
+			SetPlace(GlobalTransform);
 			return;
 		}
 
@@ -202,7 +219,15 @@ public partial class TracedSound : AudioStreamPlayer3D
 		from = from.LengthSquared() > 1e-6f ? from.Normalized() : straight;
 		// turned along with it: it faces the ear as much as it did
 		Basis facing = EmissionAngleEnabled ? new Basis(new Quaternion(straight, from)) * GlobalBasis : Basis.Identity;
-		voice.GlobalTransform = new Transform3D(facing, ear + (from * far));
+		SetPlace(new Transform3D(facing, ear + (from * far)));
+	}
+
+	void SetPlace(in Transform3D xf)
+	{
+		if (set_xf_known && xf == set_xf)
+			return;
+		voice.GlobalTransform = set_xf = xf;
+		set_xf_known = true;
 	}
 
 	// for the readout and tests: where it seems to be
