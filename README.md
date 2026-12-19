@@ -132,13 +132,11 @@ public partial class Guard : CharacterBody3D
 
     void OnAudioHeard(RTAHeardData h)
     {
-        // Nothing in between: look at the sound. Otherwise look the way it came (the doorway).
+        // Nothing in between: look at the sound. Otherwise look the way it came (the doorway)
         look_at = h.Clear ? h.Player.GlobalPosition : ear.GlobalPosition + h.From * 3f;
 
         if (h.LevelDb > -25f && h.Muffled < 0.4f)
-            alert = true;  // loud and clear: close, go and look
-        else
-            GD.Print($"{Name}: heard {h.Player.Name} ({h.LevelDb:0} dB, muffled {h.Muffled:0.0})");
+            alert = true;  // loud and clear. Go check it out
     }
 }
 ```
