@@ -148,7 +148,7 @@ public partial class RCGI
 		return Math.Max((uint)(id ^ (id >> 31)) & ~SoundSmall, 1u);
 	}
 
-	/// For GDScript: RCGIRTA.Hear, `done` gets a Dictionary (RCGIHearing.ToDictionary).
+	/// For GDScript: RCGIRTA.Hear, `done` gets a Dictionary (RCGIRTAHearing.ToDictionary).
 	public void hear(Vector3 from, Vector3 to, Callable done) => RCGIRTA.Hear(from, to, h => done.Call(h.ToDictionary()));
 
 	// ---------------------------------------------------------------- a quick look

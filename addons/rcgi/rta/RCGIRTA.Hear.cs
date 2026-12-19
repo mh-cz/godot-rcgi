@@ -4,7 +4,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 /// What one place hears of a sound at another (RCGIRTA.Hear): for an NPC that reacts to how muffled a sound is.
-public readonly struct RCGIHearing
+public readonly struct RCGIRTAHearing
 {
 	/// How much of the sound gets there, amplitude 0..1, low and high frequencies apart: against how it would be at
 	/// the same distance in the open (the distance itself isn't in it).
@@ -20,7 +20,7 @@ public readonly struct RCGIHearing
 	/// False: a rough guess by a straight line (no RCGI node, raytraced audio off, no GPU, or no answer in time).
 	public readonly bool Traced;
 
-	public RCGIHearing(float low, float high, bool clear, float apart, Vector3 from, float distance, bool traced)
+	public RCGIRTAHearing(float low, float high, bool clear, float apart, Vector3 from, float distance, bool traced)
 	{
 		Low = low;
 		High = high;
@@ -61,7 +61,7 @@ public partial class RCGIRTA
 	{
 		public Vector3 From, To;
 		public uint FromOwner, ToOwner;
-		public Action<RCGIHearing> Done;
+		public Action<RCGIRTAHearing> Done;
 		public double Asked;
 		public bool Answered;
 	}
@@ -72,8 +72,8 @@ public partial class RCGIRTA
 
 	/// Traces how a sound at `from` is heard at `to` and calls `done` with it, main thread, a few frames later (never
 	/// right inside this call). `fromBody` / `toBody`: what the sound and who hears it sit on, which isn't in the way.
-	/// Characters never are. Without tracing the answer is a rough guess (RCGIHearing.Traced).
-	public static void Hear(Vector3 from, Vector3 to, Action<RCGIHearing> done, PhysicsBody3D fromBody = null, PhysicsBody3D toBody = null)
+	/// Characters never are. Without tracing the answer is a rough guess (RCGIRTAHearing.Traced).
+	public static void Hear(Vector3 from, Vector3 to, Action<RCGIRTAHearing> done, PhysicsBody3D fromBody = null, PhysicsBody3D toBody = null)
 	{
 		ArgumentNullException.ThrowIfNull(done);
 		var q = new Query { From = from, To = to, FromOwner = RCGI.SoundOwner(fromBody), ToOwner = RCGI.SoundOwner(toBody), Done = done };
@@ -122,7 +122,7 @@ public partial class RCGIRTA
 		float far = straight.Length();
 		straight = far > 0.01f ? straight / far : Vector3.Forward;
 		float apart = 1f - Mathf.SmoothStep(SoundPath.Apart0, SoundPath.Together, a.Together);
-		Finish(q, new RCGIHearing(a.Low, a.High, a.Clear > 0.5f, apart, from.LengthSquared() > 1e-12f ? from.Normalized() : straight, far, true));
+		Finish(q, new RCGIRTAHearing(a.Low, a.High, a.Clear > 0.5f, apart, from.LengthSquared() > 1e-12f ? from.Normalized() : straight, far, true));
 	}
 
 	/// Every frame: queries that can't be traced, or have waited too long, get a rough answer.
@@ -136,14 +136,14 @@ public partial class RCGIRTA
 		}
 	}
 
-	private void Finish(Query q, in RCGIHearing h)
+	private void Finish(Query q, in RCGIRTAHearing h)
 	{
 		q.Answered = true;
 		_unanswered.Remove(q);
 		Call(q, h);
 	}
 
-	private static void Call(Query q, RCGIHearing h)
+	private static void Call(Query q, RCGIRTAHearing h)
 	{
 		try
 		{
@@ -156,13 +156,13 @@ public partial class RCGIRTA
 	}
 
 	/// By a straight line only: clear or a wall.
-	private static RCGIHearing Guessed(Query q)
+	private static RCGIRTAHearing Guessed(Query q)
 	{
 		RCGI scene = IsInstanceValid(RCGI.SoundScene) ? RCGI.SoundScene : null;
 		bool clear = scene == null || scene.SoundLineClear(q.To, q.From);
 		Vector3 straight = q.From - q.To;
 		float far = straight.Length();
-		return new RCGIHearing(clear ? 1f : GuessLow, clear ? 1f : GuessHigh, clear, clear ? 0f : 1f,
+		return new RCGIRTAHearing(clear ? 1f : GuessLow, clear ? 1f : GuessHigh, clear, clear ? 0f : 1f,
 			far > 0.01f ? straight / far : Vector3.Forward, far, false);
 	}
 }
