@@ -174,4 +174,4 @@ If you want to put the addon somewhere other than `addons/rcgi`, change `RCGIPat
 
 ## License
 
-MIT-0 (MIT No Attribution): do anything with it, no credit needed. See [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).
