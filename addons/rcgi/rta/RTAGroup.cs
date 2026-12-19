@@ -4,19 +4,19 @@ using System.Collections;
 using System.Collections.Generic;
 
 /// What RCGIRTA.Hear, HearByGroup, HearByMeta, HearByName and HearByPlayer found: the players heard, each as
-/// an RCGIRTAHearing (its Player, how loud it is there, LevelDb, how muffled, which way it comes from...). Sorting and
+/// an RTAHeardData (its Player, how loud it is there, LevelDb, how muffled, which way it comes from...). Sorting and
 /// filtering give a new group and leave this one as it is. foreach goes through it.
-public readonly struct RTAGroup : IReadOnlyList<RCGIRTAHearing>
+public readonly struct RTAGroup : IReadOnlyList<RTAHeardData>
 {
-	private readonly RCGIRTAHearing[] _heard;
+	private readonly RTAHeardData[] _heard;
 
-	public RTAGroup(RCGIRTAHearing[] heard) => _heard = heard ?? [];
+	public RTAGroup(RTAHeardData[] heard) => _heard = heard ?? [];
 
-	private RCGIRTAHearing[] All => _heard ?? [];
+	private RTAHeardData[] All => _heard ?? [];
 
 	public int Count => All.Length;
 	public bool IsEmpty => All.Length == 0;
-	public RCGIRTAHearing this[int index] => All[index];
+	public RTAHeardData this[int index] => All[index];
 
 	/// The players, in the group's order.
 	public AudioStreamPlayer3DRTA[] Players => Array.ConvertAll(All, h => h.Player);
@@ -24,12 +24,12 @@ public readonly struct RTAGroup : IReadOnlyList<RCGIRTAHearing>
 	// ---------------------------------------------------------------- one of them (null: the group is empty)
 
 	/// The one heard loudest (LevelDb).
-	public RCGIRTAHearing? GetLoudest() => Best((a, b) => a.LevelDb > b.LevelDb);
-	public RCGIRTAHearing? GetQuietest() => Best((a, b) => a.LevelDb < b.LevelDb);
-	public RCGIRTAHearing? GetNearest() => Best((a, b) => a.Distance < b.Distance);
-	public RCGIRTAHearing? GetFarthest() => Best((a, b) => a.Distance > b.Distance);
+	public RTAHeardData? GetLoudest() => Best((a, b) => a.LevelDb > b.LevelDb);
+	public RTAHeardData? GetQuietest() => Best((a, b) => a.LevelDb < b.LevelDb);
+	public RTAHeardData? GetNearest() => Best((a, b) => a.Distance < b.Distance);
+	public RTAHeardData? GetFarthest() => Best((a, b) => a.Distance > b.Distance);
 	/// The least muffled (Muffled), the loudest of those as muffled.
-	public RCGIRTAHearing? GetClearest() => Best((a, b) => a.Muffled < b.Muffled || (a.Muffled == b.Muffled && a.LevelDb > b.LevelDb));
+	public RTAHeardData? GetClearest() => Best((a, b) => a.Muffled < b.Muffled || (a.Muffled == b.Muffled && a.LevelDb > b.LevelDb));
 
 	// ---------------------------------------------------------------- sorted
 
@@ -39,7 +39,7 @@ public readonly struct RTAGroup : IReadOnlyList<RCGIRTAHearing>
 	public RTAGroup SortByDistance() => Sorted((a, b) => a.Distance.CompareTo(b.Distance));
 	/// Least muffled first.
 	public RTAGroup SortByMuffled() => Sorted((a, b) => a.Muffled.CompareTo(b.Muffled));
-	public RTAGroup Sort(Comparison<RCGIRTAHearing> by) => Sorted(by);
+	public RTAGroup Sort(Comparison<RTAHeardData> by) => Sorted(by);
 
 	// ---------------------------------------------------------------- filtered
 
@@ -59,25 +59,25 @@ public readonly struct RTAGroup : IReadOnlyList<RCGIRTAHearing>
 	public RTAGroup WithMeta(StringName meta) => Where(h => GodotObject.IsInstanceValid(h.Player) && h.Player.HasMeta(meta));
 	/// The first `count` (after a sort: the loudest, the nearest...).
 	public RTAGroup Take(int count) => new(All[..Math.Clamp(count, 0, All.Length)]);
-	public RTAGroup Where(Func<RCGIRTAHearing, bool> keep) => new(Array.FindAll(All, h => keep(h)));
+	public RTAGroup Where(Func<RTAHeardData, bool> keep) => new(Array.FindAll(All, h => keep(h)));
 
-	public IEnumerator<RCGIRTAHearing> GetEnumerator() => ((IEnumerable<RCGIRTAHearing>)All).GetEnumerator();
+	public IEnumerator<RTAHeardData> GetEnumerator() => ((IEnumerable<RTAHeardData>)All).GetEnumerator();
 	IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
-	private RCGIRTAHearing? Best(Func<RCGIRTAHearing, RCGIRTAHearing, bool> better)
+	private RTAHeardData? Best(Func<RTAHeardData, RTAHeardData, bool> better)
 	{
 		if (All.Length == 0)
 			return null;
-		RCGIRTAHearing best = All[0];
+		RTAHeardData best = All[0];
 		for (int i = 1; i < All.Length; i++)
 			if (better(All[i], best))
 				best = All[i];
 		return best;
 	}
 
-	private RTAGroup Sorted(Comparison<RCGIRTAHearing> by)
+	private RTAGroup Sorted(Comparison<RTAHeardData> by)
 	{
-		var copy = (RCGIRTAHearing[])All.Clone();
+		var copy = (RTAHeardData[])All.Clone();
 		Array.Sort(copy, by);
 		return new(copy);
 	}

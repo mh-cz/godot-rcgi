@@ -108,7 +108,7 @@ Switch it on or off with **Raytraced Audio**. It works even with **Gi Enabled** 
 The easiest way is an **`AudioListener3DRTA`** node on the NPC's head. It tells you when a sound it listens for is heard there: when the sound starts playing nearby, or when it's already playing and the NPC (or the sound) comes close enough.
 
 ```csharp
-listener.SoundHeard += h => npc.Alert(h.From); // turn to where it came from
+listener.AudioHeard += h => npc.Alert(h.From); // turn to where it came from
 ```
 
 In the inspector:
@@ -124,7 +124,7 @@ You can also ask yourself, when something makes a noise:
 ```csharp
 RCGIRTA.HearByName(npc.GlobalPosition, "glass_break", group =>
 {
-    if (group.LouderThan(-40f).GetLoudest() is RCGIRTAHearing h)
+    if (group.LouderThan(-40f).GetLoudest() is RTAHeardData h)
         npc.Alert(h.From);
 });
 ```

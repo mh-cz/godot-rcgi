@@ -3,60 +3,9 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
-/// How one playing AudioStreamPlayer3DRTA is heard at a place (an entry of RTAGroup, from RCGIRTA.Hear and the rest): for an
-/// NPC that reacts to what it hears.
-public readonly struct RCGIRTAHearing
-{
-	/// How much of the sound gets there, amplitude 0..1, low and high frequencies apart: against how it would be at
-	/// the same distance in the open (the distance itself isn't in it).
-	public readonly float Low, High;
-	/// Nothing between the two.
-	public readonly bool Clear;
-	/// 0: in the same room, 1: in another.
-	public readonly float Apart;
-	/// Which way it comes from, seen from where it is heard (unit): by the first of it to get there, so the doorway when
-	/// it is in another room, not a wall beside the ear that echoes it.
-	public readonly Vector3 From;
-	/// Metres between the two.
-	public readonly float Distance;
-	/// False: a rough guess by a straight line (no RCGI node, raytraced audio off, no GPU, or no answer in time).
-	public readonly bool Traced;
-	/// The player heard.
-	public readonly AudioStreamPlayer3DRTA Player;
-	/// How loud it is where it is heard, dB: the sound's volume, its fall-off with distance and what is in the way.
-	public readonly float LevelDb;
-
-	public RCGIRTAHearing(float low, float high, bool clear, float apart, Vector3 from, float distance, bool traced,
-		AudioStreamPlayer3DRTA player = null)
-	{
-		Low = low;
-		High = high;
-		Clear = clear;
-		Apart = apart;
-		From = from;
-		Distance = distance;
-		Traced = traced;
-		Player = player;
-		float through = Mathf.LinearToDb(Mathf.Max(Mathf.Max(low, high), Silent));
-		LevelDb = GodotObject.IsInstanceValid(player) ? player.HeardDb(distance) + through : through;
-	}
-
-	/// The same, of this player.
-	internal RCGIRTAHearing Of(AudioStreamPlayer3DRTA player) => new(Low, High, Clear, Apart, From, Distance, Traced, player);
-
-	private const float Silent = 0.0001f;
-
-	/// How much quieter it is than in the open, dB (0 or less).
-	public float LossDb => Mathf.LinearToDb(Mathf.Max(Low, Silent));
-	/// How much more of the high frequencies is lost than of the low, dB (0 or less): what makes it sound muffled.
-	public float MuffleDb => Mathf.LinearToDb(Mathf.Max(High, Silent) / Mathf.Max(Low, Silent));
-	/// 0: as clear as in the open, 1: as muffled as an AudioStreamPlayer3DRTA gets.
-	public float Muffled => Mathf.Clamp(MuffleDb / AudioStreamPlayer3DRTA.FULLY_MUFFLED_DB, 0f, 1f) + 0f; // (not -0)
-
-}
-
-/// Hearing queries: how a sound at one place is heard at another, traced like the AudioStreamPlayer3DRTA nodes are but with an ear
-/// of its own (RCGIManager.RTA), so the listener's is left alone. One a frame, next to the AudioStreamPlayer3DRTA nodes.
+/// Hearing queries (Hear, HearByGroup... and the AudioListener3DRTA nodes): how a player is heard at a place, traced
+/// like the listener's sounds but with an ear of its own (RCGIManager.RTA), so the listener's is left alone. Those heard
+/// at the same place are traced together, next to the listener's sounds.
 public partial class RCGIRTA
 {
 	/// A query without an answer after this long gets a rough one, seconds: the GI isn't running (yet).
@@ -68,7 +17,7 @@ public partial class RCGIRTA
 	{
 		public Vector3 From, To;
 		public uint FromOwner, ToOwner;
-		public Action<RCGIRTAHearing> Done;
+		public Action<RTAHeardData> Done;
 		public AudioStreamPlayer3DRTA Player;
 		public bool Recheck; // AudioListener3DRTA tracing one again that was too quiet: after the rest
 		public double Asked;
@@ -116,7 +65,7 @@ public partial class RCGIRTA
 			Callable.From(() => Give(done, new RTAGroup([]))).CallDeferred();
 			return;
 		}
-		var heard = new RCGIRTAHearing[found.Count];
+		var heard = new RTAHeardData[found.Count];
 		int left = found.Count;
 		uint atOwner = RCGI.SoundOwner(atBody);
 		for (int i = 0; i < found.Count; i++)
@@ -246,7 +195,7 @@ public partial class RCGIRTA
 		float far = straight.Length();
 		straight = far > 0.01f ? straight / far : Vector3.Forward;
 		float apart = 1f - Mathf.SmoothStep(SoundPath.Apart0, SoundPath.Together, a.Together);
-		Finish(q, new RCGIRTAHearing(a.Low, a.High, a.Clear > 0.5f, apart, from.LengthSquared() > 1e-12f ? from.Normalized() : straight, far, true));
+		Finish(q, new RTAHeardData(a.Low, a.High, a.Clear > 0.5f, apart, from.LengthSquared() > 1e-12f ? from.Normalized() : straight, far, true));
 	}
 
 	/// Every frame: queries that can't be traced, or have waited too long, get a rough answer.
@@ -260,14 +209,14 @@ public partial class RCGIRTA
 		}
 	}
 
-	private void Finish(Query q, in RCGIRTAHearing h)
+	private void Finish(Query q, in RTAHeardData h)
 	{
 		q.Answered = true;
 		_unanswered.Remove(q);
 		Call(q, h);
 	}
 
-	private static void Call(Query q, RCGIRTAHearing h)
+	private static void Call(Query q, RTAHeardData h)
 	{
 		try
 		{
@@ -280,13 +229,13 @@ public partial class RCGIRTA
 	}
 
 	/// By a straight line only: clear or a wall.
-	private static RCGIRTAHearing Guessed(Query q)
+	private static RTAHeardData Guessed(Query q)
 	{
 		RCGI scene = IsInstanceValid(RCGI.SoundScene) ? RCGI.SoundScene : null;
 		bool clear = scene == null || scene.SoundLineClear(q.To, q.From);
 		Vector3 straight = q.From - q.To;
 		float far = straight.Length();
-		return new RCGIRTAHearing(clear ? 1f : GuessLow, clear ? 1f : GuessHigh, clear, clear ? 0f : 1f,
+		return new RTAHeardData(clear ? 1f : GuessLow, clear ? 1f : GuessHigh, clear, clear ? 0f : 1f,
 			far > 0.01f ? straight / far : Vector3.Forward, far, false);
 	}
 }

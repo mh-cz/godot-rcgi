@@ -1,7 +1,7 @@
 using Godot;
 using System;
 
-/// An ear for an NPC: put it where it hears (its head) and it tells, through SoundHeard, when an AudioStreamPlayer3DRTA it
+/// An ear for an NPC: put it where it hears (its head) and it tells, through AudioHeard, when an AudioStreamPlayer3DRTA it
 /// listens for is heard here: when one starts playing within hearing, or comes within hearing while it plays (either
 /// of them moving), and is traced to be at least MinLevelDb loud here. Nothing is traced while nothing is near: the
 /// players are checked against it by distance alone, and a sound is traced only when it starts or comes near. One too
@@ -32,7 +32,7 @@ public partial class AudioListener3DRTA : Node3D
 	[Export] public string Match = "";
 	/// The player, with Filter Player.
 	[Export] public AudioStreamPlayer3DRTA Player;
-	/// How loud a player must be here to be heard, dB (RCGIRTAHearing.LevelDb: its volume, its fall-off with
+	/// How loud a player must be here to be heard, dB (RTAHeardData.LevelDb: its volume, its fall-off with
 	/// distance and what is in the way).
 	[Export(PropertyHint.Range, "-66,0,1,suffix:dB")] public float MinLevelDb = -50f;
 	/// A player near but too quiet here (behind a wall) is traced again this often while it plays, seconds.
@@ -42,7 +42,7 @@ public partial class AudioListener3DRTA : Node3D
 
 	/// The game's sound is heard from here: the engine's (through an AudioListener3D of its own, made current) and
 	/// the raytraced audio's (what is in the way, the echo of the room), in place of the camera. One at a time, as
-	/// with the engine's listeners: on takes it from the others, off gives it back to the camera. SoundHeard goes on as
+	/// with the engine's listeners: on takes it from the others, off gives it back to the camera. AudioHeard goes on as
 	/// before. Moving it far at once traces its paths anew: right a moment later.
 	[Export]
 	public bool Output
@@ -60,10 +60,10 @@ public partial class AudioListener3DRTA : Node3D
 	private AudioListener3D _output;
 
 	/// A player it listens for was heard here, loud enough. Main thread. With nothing subscribed it traces nothing.
-	public event Action<RCGIRTAHearing> SoundHeard;
+	public event Action<RTAHeardData> AudioHeard;
 
 	// anyone to tell: else nothing is traced for it
-	internal bool Wanted => SoundHeard != null;
+	internal bool Wanted => AudioHeard != null;
 
 	// the body it sits on (RCGI.SoundOwner), which isn't in the way
 	internal uint Owner3D { get; private set; }
@@ -124,15 +124,15 @@ public partial class AudioListener3DRTA : Node3D
 		_ => true,
 	};
 
-	internal void Tell(in RCGIRTAHearing h)
+	internal void Tell(in RTAHeardData h)
 	{
 		try
 		{
-			SoundHeard?.Invoke(h);
+			AudioHeard?.Invoke(h);
 		}
 		catch (Exception e)
 		{
-			GD.PushError($"AudioListener3DRTA.SoundHeard: {e}");
+			GD.PushError($"AudioListener3DRTA.AudioHeard: {e}");
 		}
 	}
 }
