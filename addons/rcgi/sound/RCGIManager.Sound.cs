@@ -26,10 +26,10 @@ public partial class RCGIManager
 	/// muffled than it should be), below it walking gets jumpy and directions drift.
 	private static SoundSizes SoundSizesFor(RCGI.AudioRayQualityLevel quality) => quality switch
 	{
-		RCGI.AudioRayQualityLevel.Low => new SoundSizes(64, 32, 8, 2, 16, 32, 16),
-		RCGI.AudioRayQualityLevel.Medium => new SoundSizes(128, 64, 8, 2, 16, 32, 16),
-		RCGI.AudioRayQualityLevel.High => new SoundSizes(256, 128, 8, 2, 16, 32, 8),
-		_ => new SoundSizes(512, 256, 8, 2, 16, 32, 4),
+		RCGI.AudioRayQualityLevel.Low => new SoundSizes(64, 32, 8, 2, 16, 16, 16),
+		RCGI.AudioRayQualityLevel.Medium => new SoundSizes(128, 64, 8, 2, 16, 16, 16),
+		RCGI.AudioRayQualityLevel.High => new SoundSizes(256, 128, 8, 2, 16, 16, 8),
+		_ => new SoundSizes(512, 256, 8, 2, 16, 16, 4),
 	};
 
 	/// Rays one sound takes at a quality, and the listener's a frame (for the readout and the budget).

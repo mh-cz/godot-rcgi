@@ -238,6 +238,9 @@ public partial class TracedSound : AudioStreamPlayer3D
 	public AudioStreamPlayer3D Voice => voice;
 
 	// Whether it can be heard at all from this far (metres), with nothing in the way.
+	/// As loud as it would be heard this far off in the open (dB).
+	internal float HeardDb(float far) => Mathf.Min(VolumeDb + DistanceDb(far), MaxDb);
+
 	public bool Audible(float far) =>
 		(MaxDistance <= 0f || far <= MaxDistance) && Mathf.Min(VolumeDb + DistanceDb(far), MaxDb) > INAUDIBLE_DB;
 

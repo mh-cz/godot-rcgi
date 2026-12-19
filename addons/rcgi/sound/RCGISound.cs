@@ -265,20 +265,21 @@ public partial class RCGISound : Node
 			batch.Set[i] = set;
 			s.Path.Count++;
 			s.Path.Asking(set, at, ear, _now, traced);
-			Put(points.Slice((i + 1) * RCGIManager.SoundPointStride / 4), at, s.Owner3D, set);
+			Put(points.Slice((i + 1) * RCGIManager.SoundPointStride / 4), at, s.Owner3D, set, s.Path.DetailFor(s.HeardDb(at.DistanceTo(ear))));
 		}
 		Traced += entries * 0.05f;
 		return batch;
 	}
 
 	/// rcgi_sound.comp SoundPoint.
-	private static void Put(Span<float> dst, Vector3 p, uint owner, int set)
+	private static void Put(Span<float> dst, Vector3 p, uint owner, int set, int detail = 1)
 	{
 		dst[0] = p.X;
 		dst[1] = p.Y;
 		dst[2] = p.Z;
 		dst[3] = BitConverter.UInt32BitsToSingle(owner);
 		dst[4] = BitConverter.Int32BitsToSingle(set);
+		dst[7] = BitConverter.Int32BitsToSingle(detail);
 	}
 
 	// ---------------------------------------------------------------- and back
@@ -436,6 +437,21 @@ public partial class RCGISound : Node
 		/// The echo of the sound's own room.
 		public RCGIRoomEcho Room;
 		public bool Measured;
+
+		/// How exact it is traced (rcgi_sound.comp SoundPoint detail): a sound heard this quiet (dB, as loud as it
+		/// would be in the open, times what got there last time) has every 2nd / 4th of the paths connected. A step
+		/// back takes this much louder, so it doesn't go to and fro.
+		private const float HalfDetailDb = -36f, QuarterDetailDb = -50f, DetailStepDb = 3f;
+		private int _detail = 1;
+
+		internal int DetailFor(float openDb)
+		{
+			float db = openDb + (Measured ? Mathf.LinearToDb(Mathf.Max(Mathf.Max(Low, High), 1e-4f)) : 0f);
+			int want = db > HalfDetailDb ? 1 : db > QuarterDetailDb ? 2 : 4;
+			if (want < _detail && db < (_detail == 4 ? QuarterDetailDb : HalfDetailDb) + DetailStepDb)
+				want = _detail; // (not loud enough by far enough yet)
+			return _detail = want;
+		}
 
 		internal int Rank;
 		/// The set it is traced with next (NextBatch); all known since the last answer (its time apart doesn't count).

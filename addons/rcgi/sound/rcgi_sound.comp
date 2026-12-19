@@ -43,7 +43,10 @@ struct SoundPoint {
 	int set; // which set of directions it is at
 	int cache; // a sound's: its entry in sound_spots (for its set)
 	int trace; // a sound's: 1 = its paths aren't in the entry yet (paths)
-	int pad;
+	// A sound's: only every that many of the ear's paths and of its own are connected (1, 2 or 4; 0 = 1), each
+	// counting as many: a quiet one needn't be as exact (RCGISound). Which ones goes by its set: the sets together
+	// have them all.
+	int detail;
 };
 
 layout(set = 0, binding = 40, std430) restrict readonly buffer SoundPoints {
@@ -678,8 +681,12 @@ void main() {
 		return; // (the straight lines are there)
 	}
 	SoundPoint p = points[source];
-	vec4 way;
-	if (at < SOUND_JOINED) {
+	int detail = max(p.detail, 1);
+	int path = at < SOUND_JOINED ? at / (SOUND_BOUNCES * SOUND_TRIES) : (at - SOUND_JOINED) / SOUND_BOUNCES;
+	vec4 way = vec4(0.0);
+	if (path % detail != p.set % detail) {
+		// (left out: none, the others count for it)
+	} else if (at < SOUND_JOINED) {
 		way = in_sight && at % SOUND_TRIES != 0 ? vec4(0.0) : joined(at, source, p);
 	} else {
 		int i = at - SOUND_JOINED;
@@ -687,6 +694,7 @@ void main() {
 		vec3 ear = points[0].pos;
 		way = s.way > 0.0 ? connect(s, ear, connection(s, ear, 1.0, vec2(1.0), i % SOUND_BOUNCES + 1), 0.0, p) : vec4(0.0);
 	}
+	way.xy *= float(detail);
 	ways[base + at] = way;
 }
 
