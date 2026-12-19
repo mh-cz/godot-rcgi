@@ -162,7 +162,7 @@ In the inspector:
 - **Filter**: listen to every sound, or only to a group, a metadata, a stream file name (in **Match**), or one **Player**.
 - **Min Level Db**: how loud the sound has to be at the NPC.
 - **Recheck Interval**: a sound behind a closed door that's too quiet is checked again this often while it plays, so the NPC hears it when the door opens.
-- **Traced Data Update Interval** (0 = off, 0.1 to 1 s): keeps checking a sound it heard while it plays, see below.
+- **Traced Data Update Interval** (0 = off, 0.1 to 1 s): keeps checking a sound it heard while it plays, see below. It's off (0) by default. Any other value is kept between 0.1 and 1 s (0.05 becomes 0.1, 3 becomes 1).
 - **Output**: makes this the place you hear the game from instead of the camera, for example to listen through an NPC or a security camera. Only one at a time.
 
 Nothing is traced while no sound is near a listener, so it's cheap to have many. Each sound is reported once, and again only when it starts again or comes back after going out of hearing. The `RTAHeardData` you get is not refreshed after that: if a door closes while the sound plays, the listener doesn't tell you, unless you set **Traced Data Update Interval**.
@@ -176,6 +176,8 @@ listener.TracedDataUpdateInterval = 0.25f;
 listener.AudioTracedDataUpdated += h => TurnTo(h.From);      // every 0.25 s while it's heard
 listener.AudioLost += h => StopLooking(h.Player);      // heard no more (only Player is set, the rest is zero)
 ```
+
+When it's 0 (off), you get `AudioDetected` once per sound, and that sound isn't checked again until it starts again or comes back into range. `AudioTracedDataUpdated` never comes. `AudioLost` still comes when the sound stops, goes out of range or is removed or freed, but not when it just gets too quiet.
 
 Each check costs a trace, so use it only on listeners that need it.
 
