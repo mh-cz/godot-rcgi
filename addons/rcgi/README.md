@@ -1,0 +1,315 @@
+# Radiance Cascades GI (rcgi)
+
+Real-time global illumination for Redot / Godot 4 (C#, Forward+ renderer only).
+
+## Layout
+
+| Folder    | Contents |
+|-----------|----------|
+| `core/`   | `RCGI` (the one node: collects geometry, lights and materials, holds the settings, manages Godot's shadows - `RCGI.Shadows.cs`; its RCGIVolumes are its children), BVH and triangle tracing (`RCGIBoxBvh`, `RCGIMeshBlas`, `rcgi_geometry.comp`), the GI shader code every material gets (`rcgi_gi.gdshaderinc`, added by `RCGI.Materials.cs`), the fallback material (`rcgi_surface.*`), `RCGIMeshDebug`, `RCGIEditorDocs` (inspector tooltips), `RCGIPaths` |
+| `rc/`     | Radiance Cascades: `RCGIManager`, `RCGIVolume`, compute shaders, `rc_sample.gdshaderinc` |
+| `rta/` | Raytraced audio (RTA) through the same scene: `AudioStreamPlayer3DRTA`, `AudioListener3DRTA`, `RCGIRTA`, `RCGIManager.RTA.cs`, `rcgi_rta.comp` |
+| `editor/` | Editor plugin: `RCGIVolume` outline gizmo with resize handles |
+| `demo/`   | `rcgi_demo.tscn`: a small level to try the GI and the raytraced audio; nothing outside the addon. Delete it when not needed |
+
+## Demo
+
+Run `demo/rcgi_demo.tscn` (after setup step 1): a sunlit hall with red and green walls and a glass window, and a back
+room behind a sliding door with a glowing panel, a lamp and music. WASD / Q / E fly, right mouse looks; the keys on
+screen switch the GI (G), the GI-only view (V), the raytraced audio (R), the door (F), the lamp (L), the music (M) and
+turn the sun (Z / X, Y / C). The head in the hall (`RCGIDemoEar`) listens with an `AudioListener3DRTA` and
+**Report Interval**: it looks at the radio while it hears it clearly (door open), away when the door shuts or the
+music stops, and at the camera for a moment on a clap (left mouse).
+
+## Setup
+
+1. Copy `addons/rcgi` into the project, build the C# solution, and enable **Radiance Cascades GI** in
+   Project Settings > Plugins. Required: besides the volume gizmos, the plugin puts the GI's compute
+   shader sources (`*.comp`) into exports - without it an exported game runs with no GI.
+2. Add a **RCGI** node (Add Node > RCGI) next to your level. That's all that's required:
+   - the level is RCGI's parent (everything next to and below it), the sun is the first
+     DirectionalLight3D, the sky comes from the first WorldEnvironment (override them under *Scene*);
+   - with no RCGIVolume in the scene, one volume covers the whole level automatically;
+   - Radiance Cascades starts by itself (no manager node, no node order to keep).
+3. Pick a **Quality** (Low / Medium / High / Ultra). The other settings are grouped by topic - *Look*,
+   *Skeleton meshes*, *Dynamic* (moving lights and objects), *Shadows*, *Performance* (every budget),
+   *Advanced* (probe layout, settling, leak prevention), *Debug* - and the inspector tooltips explain each.
+   *Shadows* tunes Godot's own shadows (atlas, filtering, per-lamp overrides, how many lamps cast them);
+   the GI doesn't use them.
+4. Optional, for denser probes where it matters: press **Generate GI volumes** on RCGI. It creates one
+   RCGIVolume per room (each child of the level with geometry) as children of the RCGI node, sized to the
+   room and spaced for the Quality's probe budget, with smaller rooms (corridors) winning at doorways. Edit or
+   add volumes freely; Ctrl+Z undoes the generation.
+
+Editing volumes in the 3D view (plugin enabled):
+- click a volume's box to select it; the **RCGI Volumes** toggle in the 3D toolbar hides all volumes
+  (outlines, probe dots, clicks) except the selected one - select others in the scene tree;
+- a selected volume shows tinted faces and six dots: drag a dot to move that face, the opposite face
+  stays; hold **Ctrl** to snap the face to 0.25 m. Ctrl+Z undoes.
+- **Show Probes** on a volume draws a dot at every level-0 probe position (its probe density); very
+  large volumes show every n-th probe.
+
+GI in the editor: the **RCGI preview** toggle in the 3D toolbar runs the GI in the editor viewport, live -
+move lights, boxes or doors and the light follows; changing volumes or probe-layout settings rebuilds it
+after you stop editing (~0.5 s). Nothing is written into the scene (the GI materials are set on the
+renderer only). While it's on, the editor redraws continuously. It runs in a hidden copy of RCGI
+that is stopped before every C# rebuild.
+
+Building the level:
+- Any material works; RCGI gives each surface a copy that adds its light, at start (see Materials below).
+  `BoxMesh` instances are traced as exact boxes (cheapest), any other mesh as triangles.
+- Groups: `rcgi` traces a subtree outside the level, `rcgi_ignore` leaves one out (view models, HUD props),
+  `rcgi_dynamic` on a light marks it as moving (flashlights).
+- Omni / spot lights take part unless their bake mode is Disabled; glowing (emissive) materials light
+  the level too.
+- Ground meshes: put them in the `rcgi_terrain` group (or set bool metadata `rcgi_terrain`) and they are
+  traced as a heightfield instead of triangles: a fraction of the memory, faster rays, and probe
+  placement knows where the ground is. Static, height-map-shaped ground (overhangs are flattened); float
+  metadata `rcgi_terrain_cell` sets the grid spacing (default: the mesh's own vertex spacing).
+- Transparent materials (glass, foliage cards) let light through instead of blocking it. Alpha blend
+  tints it by the material colour, more the more opaque it is (red glass at alpha 0.6 passes red and
+  41% of green / blue); alpha scissor / hash lets untinted light through the cut-out part (from the
+  texture's average alpha). Once per object crossed. They don't count as walls for leak prevention or
+  probe placement. Transparent surfaces on skeleton meshes (hair cards) are lit but not traced.
+- Skeleton meshes receive GI; `SkeletonMeshesAffectGi` decides whether they also block and
+  bounce it (off = no flicker around them, capsule contact shadows instead).
+
+Choosing the setup (RCGI's **Volumes** group; the inspector only shows what applies):
+- **Volume Setup = Room Volumes** (default): placed RCGIVolume nodes (**Generate GI volumes** makes one
+  per room). With none placed there is no GI unless **Level Volume** is on. Indoor levels.
+- **Volume Setup = Camera Volume**: nested volumes follow the camera (**Camera Volume Levels**, each
+  twice the size and spacing of the one inside), scrolling in place; placed RCGIVolumes still add detail
+  where they exist. Open areas and big worlds.
+- With either: **Load Distance** streams the placed volumes, **Level Volume** adds a coarse always-loaded
+  volume under everything. **Terrain Meshes** (own group) works with any setup; **Use Disk Cache** is in
+  Advanced > Performance.
+
+**Load Distance** (metres): Only volumes that close to the camera are built
+and use GPU memory. When the camera brings new volumes into range (or leaves old ones behind), the GI
+for the new set is built in the background while the current one keeps lighting, then takes over (a
+fraction of a second for a few rooms). Volumes unload a bit farther out than they load. Mark a coarse
+volume over the whole map **Always Loaded** so that areas without a loaded fine volume still get GI.
+0 (default) keeps every volume loaded.
+
+Open areas: tick **Follow Camera** on a volume and it moves with the camera (a clipmap), so cost and
+memory stay fixed however big the world is. When the camera is **Follow Step** from its centre (default a
+quarter of its size) it re-centres, built in the background like the streaming above. Use a coarse
+probe spacing and a low priority; placed room volumes still win where they exist.
+
+Very large worlds (kilometres): float precision drops far from the origin. Move the whole world back
+toward the origin now and then (every node, volumes and camera included) and call
+`RCGI.ShiftOrigin(offset)` with the same offset: the GI keeps showing its lighting on the moved
+world and rebuilds at the new coordinates in the background.
+
+Load-time results (mesh BVHs, probe placement) are cached in `user://rcgi_cache` (**Use Disk Cache** on
+RCGI): an unchanged level starts much faster, and streaming rebuilds reuse placements of volumes
+seen before. Entries are keyed by everything they depend on, so edits simply miss; delete the folder to
+clear it.
+
+Scripts reach the Radiance Cascades manager (stats, debug toggles) through `RCGI.Rc`; with Load
+Distance set it is replaced when the loaded volumes change, so read it each time rather than keeping it. Scenes made
+before this version, with an `RCGIManager` node, keep working.
+
+## Sound
+
+`AudioStreamPlayer3DRTA` (RTA: raytraced audio) is an `AudioStreamPlayer3D` whose sound is traced through the scene the GI traces, on the GPU.
+Use it like the engine's node; the RCGI node in the scene does the rest (**Audio** group):
+- walls and shut doors muffle it, by what they are made of and how thick they are (bass gets through best);
+- heard around a corner it comes from the doorway, not through the wall;
+- every room has its echo, and a sound in another room keeps the echo of its own.
+
+What a surface does to sound follows from its material: see-through = glass, metallic = metal, else by the
+material's or its texture's name (wood, metal, rock, dirt, cloth, ...), else concrete; terrains are dirt. To
+say it yourself, set the string metadata `sound_material` (concrete, rock, wood, metal, glass, dirt, cloth) on
+the material, the mesh node, its body, or any node above. Skeleton meshes and what a character carries don't
+block sound, see-through things without a body (water, leaves) neither; loose rigid bodies only take a little
+treble off, and only big ones.
+
+**Audio Ray Quality** (Low / Medium / High / Ultra) = how many paths trace each sound; each level shoots half the
+rays of the one above. The cheaper ones are rougher, but the sounds are steady anyway: they average more answers, so
+a change (a door shutting) takes a little longer to be heard in full. High is close to Ultra; Medium too indoors,
+open spaces come out up to ~3 dB quieter; Low, for the weakest GPUs, is the least that still sounds right: behind
+doors and in the open sounds are more muffled than they should be. The GI **Quality** of the same name sets it and
+the budget too, and it can be changed while the game runs.
+
+**Audio Ray Budget** = rays per frame, on average. The listener takes 510 (Low) to 4,100 (Ultra) when it is
+traced, each sound 2,060 to 16,400. More sounds than fit take turns; ones that aren't playing are looked at
+now and then, so that they start right.
+
+**Audio Ray Spread Frames** = one sound is traced a frame, in turn (3 sounds playing: each every 3rd frame), as long
+as every playing sound gets its turn within this many frames; more when there are more sounds than frames (25
+sounds over 10 frames: 3 a frame). Never more a frame than the budget allows; a sound that starts is traced at once.
+The cheaper way to run many sounds on a weak GPU, at a price: with as many sounds as frames, a change (a door
+shutting, a corner passed) is heard about 0.4 s later at 10. Standing still sounds the same. Results come back a few frames later: a sound behind a wall that
+nothing is known about yet starts up to 0.15 s late, rather than too loud.
+
+What isn't traced: an answer traced from where the sound and the listener still are (within 5 cm), through the same
+scene, is what tracing again would find, so it is kept. Standing still costs nothing, and neither does a sound
+while nothing about it changes. What changes the scene: a box or mesh that blocks sound moving, showing up or
+going away (characters and colours don't count), a terrain, or what a surface does to sound. Then everything is
+traced again, in turns. And the GPU work runs at most 30 times a second, with that long's worth of sounds: it
+takes about as long for one sound as for many (a path's bounces are traced one after the other, each waiting for
+what it reads), so at 60 fps it runs every 2nd frame, at 144 every 5th. What is heard eases towards the answers
+over 0.1 s anyway. A run traces one batch of sounds' paths while it connects the batch before (the paths leave the
+GPU waiting, the rest has plenty to do meanwhile), so answers come one run later; a hearing query runs alongside.
+A sound too quiet to be heard where it is, with nothing in the way (below -66 dB, or past its Max Distance), isn't
+traced. A sound's own paths stay on the GPU while it stays put (16 MB for them: 64 sounds' worth at Ultra, 128 at
+Low; past that the ones asked for the longest ago are traced again when needed), so walking past still sounds
+only costs connecting them. The listener's paths are kept too: from where it is only the first way out is traced,
+the rest is from a few centimetres back, traced anew two bounces a run as it goes; once it stops, its answers are
+asked for again from there.
+
+**Audio Echo Strength** = every echo's loudness times this (1 = as the room makes it, 0 = none). The engine's
+reverb can't ring shorter than ~0.6 s, so short echoes (small or open places) come out quiet: raise it to hear
+more of them.
+
+It needs what the GI needs (a RenderingDevice renderer, volumes) but not the GI itself: with **Gi Enabled** off
+it goes on. With no RCGI node, or **Raytraced Audio** off, an `AudioStreamPlayer3DRTA` plays like a plain 3D sound.
+It is heard from where the engine plays the sound from: the viewport's current `AudioListener3D`, else its camera.
+
+### Hearing queries
+
+For an NPC that reacts to what it hears: ask which of the `AudioStreamPlayer3DRTA` nodes playing now are heard at a
+place. Each is traced the same way as to the listener, but with an ear of its own (the listener's is left alone), and
+`done` gets them all at once as an `RTAGroup`, 2 frames or so later (main thread, never inside the call):
+
+```csharp
+RCGIRTA.Hear(at, done)                                // all of them
+RCGIRTA.HearByGroup(at, "alarms", done)               // in a node group
+RCGIRTA.HearByMeta(at, "npc_noise", done)             // with this metadata
+RCGIRTA.HearByName(at, "glass_break", done)           // stream file: "glass_break", "glass_break.ogg" or its res:// path
+RCGIRTA.HearByPlayer(at, player, done)                // this one
+
+RCGIRTA.HearByName(npc.GlobalPosition, "glass_break", group =>
+{
+    if (group.LouderThan(-40f).GetLoudest() is RTAHeardData h)
+        npc.Alert(h.From);                            // turn to where it came from
+});
+```
+
+Only the players playing now that could be heard from `at` in the open are traced (none: an empty group). By name, a
+randomizer or playlist counts when it or a stream in it is that file; a stream made in code has no file name (use
+`HearByPlayer`). Optional `atBody`: what the one hearing sits on, which isn't in the way (characters never are).
+`RCGIRTA` keeps every `AudioStreamPlayer3DRTA` in a static list of its own: each puts itself in when it is made and
+takes itself out when it leaves the tree (back in when it returns) or is freed.
+
+Each player heard is an `RTAHeardData`:
+- `Player`: the node. `LevelDb`: how loud it is at `at`, dB, with the player's own volume and fall-off with distance
+  and what is in the way.
+- `Low`, `High`: how much of it gets there, amplitude 0..1, bass and treble apart, against the same distance in the
+  open. The distance itself isn't in it (`Distance` is there for that).
+- `LossDb` (0 or less) how much quieter than in the open, `MuffleDb` / `Muffled` (0..1) how much more treble than bass
+  is lost: what sounds muffled.
+- `Clear`: nothing in between. `Apart`: 0 the same room, 1 another. `From`: which way it comes from, seen from `at`
+  (the doorway, when it is in another room).
+- `Traced`: false when it is only a guess by a straight line (no RCGI node, **Raytraced Audio** off, no GPU, no
+  answer within a second): clear, or a wall.
+
+`RTAGroup` goes through with `foreach`, `Count`, `[i]`, `Players`, or:
+- one of them (null when empty): `GetLoudest()`, `GetQuietest()`, `GetNearest()`, `GetFarthest()`, `GetClearest()`
+  (least muffled);
+- sorted: `SortByLoudness()` (loudest first), `SortByDistance()` (nearest first), `SortByMuffled()`, `Sort(by)`;
+- filtered: `LouderThan(db)`, `Within(metres)`, `ClearOnly()`, `SameRoom()`, `OtherRooms()`, `MuffledAtMost(m)`,
+  `InGroup(group)`, `WithMeta(meta)`, `Take(count)`, `Where(h => ...)`.
+
+Each gives a new group; they chain: `group.SameRoom().SortByDistance().Take(3)`.
+
+The audio is traced up to 30 times a second; each time, the queries heard at the same place (as many as **Audio Ray
+Budget** has room for, at least one) are traced together, so five heard at once answer within a few of those. Each
+costs a sound's rays times the sets of directions the quality has (about 0.2 ms of GPU at Low). Ask when something
+makes a noise, not every frame for every NPC: or let an `AudioListener3DRTA` do it.
+
+### Listeners
+
+`AudioListener3DRTA` (a `Node3D`) is an ear for an NPC: put it on its head and it tells when a player it listens for is heard
+there, without being asked:
+
+```csharp
+listener.AudioDetected += h => TurnTo(h.From);   // h: an RTAHeardData, with Player, LevelDb, From, Muffled...
+```
+
+`h` is an `RTAHeardData`, as from a hearing query. It comes on the main thread, from `RCGIRTA`'s `_Process`. The same
+in the editor: add an `AudioListener3DRTA` child, set it in the inspector, subscribe in `_Ready`. As a child it goes
+with the NPC; one that outlives the subscriber needs `-=` in its `_ExitTree`.
+
+- **Filter**: `All`, `Group`, `Meta`, `StreamName` (the group, metadata or stream file in **Match**) or `Player`
+  (**Player**).
+- **Min Level Db**: how loud a player must be there (`LevelDb`) to be heard.
+- **Recheck Interval**: how often a player near but too quiet (behind a closed door) is traced again while it plays,
+  so the door opening is heard.
+- **Listening**: off hears nothing.
+- **Report Interval**: 0 = off; 0.1 to 1 s: a player told is traced again this often while it plays (below).
+- **Output**: the game's sound is heard from here instead of the camera: the engine's (through an `AudioListener3D` of
+  its own, made current) and the raytraced audio's (what is in the way, the room's echo). One at a time: turning it
+  on takes it from the others, turning it off gives it back to the camera. Moving it far at once (to listen through
+  an NPC or a security camera) traces its paths anew: right a moment later.
+
+`AudioDetected` comes when a player starts playing within hearing, or comes within hearing while it plays (either of them
+moving), and is traced to be loud enough. Nothing is traced while nothing is near: the playing players are checked
+against the listeners by distance alone every frame (could it be heard that far in the open, as loud as **Min Level
+Db**?), and a pair is traced only when it starts, comes near, or is rechecked. Each is told once; again only when the
+player starts again, or one of them goes out of hearing and comes back. Fresh ones are traced before rechecks. With
+nothing subscribed (a listener there only for **Output**), it traces nothing.
+
+With **Report Interval**, a player told is traced again that often while it plays: `AudioStillHeard` (an
+`RTAHeardData`, how it is heard now: a door opened or shut, either of them moving) while it is loud enough,
+`AudioLost` once it isn't; then it is rechecked as before and `AudioDetected` comes again when it is loud enough.
+`AudioLost` also comes, with or without it, when a player told stops, goes out of hearing, leaves the tree or
+**Listening** goes off: an `RTAHeardData` with only `Player` set, the rest zero. Leaving the tree is told from its
+`_ExitTree`, so `Player` can still be read, also when it is being freed. Each report is a trace, as a hearing query.
+
+```csharp
+listener.ReportInterval = 0.25f;
+listener.AudioStillHeard += h => TurnTo(h.From);
+listener.AudioLost += h => StopLooking(h.Player);
+```
+
+## Materials
+
+Every surface RCGI traces shows a material that adds RCGI's indirect light: `core/rcgi_gi.gdshaderinc`,
+and the line `RCGI_APPLY;` at the end of `fragment()`.
+
+- `StandardMaterial3D` / `ORMMaterial3D` (**Engine Material Code**): the shader the engine itself generates
+  for the material, with RCGI's light added and every parameter copied across. Every feature (triplanar,
+  detail, ORM, parallax, rim...) looks as it does without RCGI. The engine hands that code out a frame
+  after it's asked (through `Material.inspect_native_shader_code`, `RCGINativeShader`); until then, and
+  if it doesn't, the minimal `rcgi_surface` stands in. Edits while running carry over: values within
+  15 frames, a switched feature (its new code) within a second.
+- Other spatial `ShaderMaterial`s (**Custom Shaders**): RCGI adds the include and `RCGI_APPLY;` to a copy
+  of the shader. Shaders that write `IRRADIANCE` / `RADIANCE` themselves, `return` inside `fragment()`
+  or `#include` by a relative path keep their look, without RCGI's light. Unshaded shaders, and
+  materials with the metadata `rcgi_ignore = true`, are left alone and not traced.
+- Opt in: a shader that includes it itself is used as it is, with nothing copied:
+
+  ```glsl
+  shader_type spatial;
+  #define RCGI_LIGHT        // RCGI's light() with contact shadows; leave out if the shader has its own
+  #define RCGI_ALPHA_BLEND  // only for alpha-blended shaders
+  #include "res://addons/rcgi/core/rcgi_gi.gdshaderinc"
+  void fragment() {
+  	ALBEDO = ...;
+  	RCGI_APPLY;           // last
+  }
+  // an own light(): multiply ATTENUATION by RCGI_CONTACT_SHADOW to keep contact shadows
+  ```
+  Everything in the include is named `rcgi_` / `rc_` (locals `rcl_`), so it can sit beside any uniforms.
+
+RCGI's `light()` (Lambert + Schlick-GGX: needed for contact shadows) is only added where it matches the
+material's own lighting: not with a `light()` of its own, toon / lambert-wrap / no specular, vertex
+lighting, rim, clearcoat, anisotropy, subsurface or backlight. Those keep the engine's lighting, without
+contact shadows.
+
+The GI traces a custom shader through a stand-in StandardMaterial3D: metadata `rcgi_albedo` (Color) on
+the material, else a uniform named `albedo` / `albedo_color` / `base_color` / `color` / `tint` and
+`texture_albedo` / `albedo_texture` / `albedo_tex` / `main_texture` / `texture`, else mid-grey. It glows
+with metadata `rcgi_emission` (Color) and `rcgi_emission_energy`; transparency and culling come from
+what the shader writes (`ALPHA`, `ALPHA_SCISSOR_THRESHOLD`) and its `render_mode`.
+
+Materials are converted when a mesh is registered: a material set on an already traced mesh afterwards
+is shown as it is.
+
+## Moving the addon
+
+Shaders are loaded from `RCGIPaths.Root` (`res://addons/rcgi`) and the material shaders `#include` that path
+literally. To put the addon elsewhere, change `RCGIPaths.Root` and the `#include` lines in
+`core/rcgi_surface.gdshader`, `core/rcgi_surface.gdshaderinc` and `core/rcgi_gi.gdshaderinc`.
