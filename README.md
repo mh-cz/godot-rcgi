@@ -171,3 +171,7 @@ For each sound you get the node (`Player`), how loud it is at that place (`Level
 
 If you want to put the addon somewhere other than `addons/rcgi`, change `RCGIPaths.Root` and the `#include` lines in `core/rcgi_surface.gdshader`, `core/rcgi_surface.gdshaderinc` and `core/rcgi_gi.gdshaderinc`.
 
+
+## License
+
+MIT, see [LICENSE](LICENSE).
