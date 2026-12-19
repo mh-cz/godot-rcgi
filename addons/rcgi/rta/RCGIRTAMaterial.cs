@@ -8,7 +8,7 @@ using System.Collections.Generic;
 /// directly below it, its StandardMaterial3D, or any node above it, in this order. Without one it is guessed from
 /// its material: see-through = glass, metallic = metal, else by its name or its texture's ("wood_planks"), else
 /// concrete; a terrain is dirt. Loose things (rigid bodies): see Loose.
-public sealed class RCGISoundMaterial
+public sealed class RCGIRTAMaterial
 {
 	public static readonly StringName Meta = "sound_material";
 
@@ -17,7 +17,7 @@ public sealed class RCGISoundMaterial
 	/// Decibels lost going through: for the surfaces, however thin, and for every metre inside.
 	public readonly float SkinLow, SkinHigh, MetreLow, MetreHigh;
 
-	private RCGISoundMaterial(float absorbLow, float absorbHigh, float skinLow, float skinHigh, float metreLow, float metreHigh)
+	private RCGIRTAMaterial(float absorbLow, float absorbHigh, float skinLow, float skinHigh, float metreLow, float metreHigh)
 	{
 		AbsorbLow = absorbLow;
 		AbsorbHigh = absorbHigh;
@@ -27,7 +27,7 @@ public sealed class RCGISoundMaterial
 		MetreHigh = metreHigh;
 	}
 
-	private static readonly Dictionary<string, RCGISoundMaterial> ByName = new()
+	private static readonly Dictionary<string, RCGIRTAMaterial> ByName = new()
 	{
 		//                  bounce       skin, dB     per metre, dB
 		["concrete"] = new(0.10f, 0.15f, 8f, 16f, 70f, 150f),
@@ -48,11 +48,11 @@ public sealed class RCGISoundMaterial
 		("curtain", "cloth"), ("concrete", "concrete"), ("brick", "concrete"), ("plaster", "concrete"), ("tile", "concrete"),
 	];
 
-	private static RCGISoundMaterial Fallback => ByName["concrete"];
-	public static RCGISoundMaterial Ground => ByName["dirt"];
+	private static RCGIRTAMaterial Fallback => ByName["concrete"];
+	public static RCGIRTAMaterial Ground => ByName["dirt"];
 
 	/// The one its metadata names, null without any.
-	public static RCGISoundMaterial Tagged(Node node, Material material)
+	public static RCGIRTAMaterial Tagged(Node node, Material material)
 	{
 		if (node.HasMeta(Meta))
 			return Named(node);
@@ -67,10 +67,10 @@ public sealed class RCGISoundMaterial
 		return null;
 	}
 
-	private static RCGISoundMaterial Named(GodotObject tagged)
+	private static RCGIRTAMaterial Named(GodotObject tagged)
 	{
 		string name = tagged.GetMeta(Meta).AsString();
-		if (ByName.TryGetValue(name, out RCGISoundMaterial found))
+		if (ByName.TryGetValue(name, out RCGIRTAMaterial found))
 			return found;
 		string who = tagged is Node n ? n.Name : (tagged as Resource)?.ResourceName;
 		GD.PushWarning($"GI: {who}: unknown {Meta} \"{name}\", taken for concrete. Known: {string.Join(", ", ByName.Keys)}");
@@ -78,7 +78,7 @@ public sealed class RCGISoundMaterial
 	}
 
 	/// What a material looks like it is.
-	public static RCGISoundMaterial Guess(BaseMaterial3D material)
+	public static RCGIRTAMaterial Guess(BaseMaterial3D material)
 	{
 		if (material == null)
 			return Fallback;
@@ -103,10 +103,10 @@ public sealed class RCGISoundMaterial
 	/// A crate, a barrel: free on all sides, so sound bends around it rather than going through. What it is made of
 	/// hardly matters, its size does: a little treble goes, more the larger it is. Being this mild, one carried
 	/// past doesn't make the sound jump either.
-	public static RCGISoundMaterial Loose(float size)
+	public static RCGIRTAMaterial Loose(float size)
 	{
-		RCGISoundMaterial wood = ByName["wood"];
+		RCGIRTAMaterial wood = ByName["wood"];
 		size = Mathf.Min(size, LooseMost);
-		return new RCGISoundMaterial(wood.AbsorbLow, wood.AbsorbHigh, LooseLow * size, LooseHigh * size, 0f, 0f);
+		return new RCGIRTAMaterial(wood.AbsorbLow, wood.AbsorbHigh, LooseLow * size, LooseHigh * size, 0f, 0f);
 	}
 }

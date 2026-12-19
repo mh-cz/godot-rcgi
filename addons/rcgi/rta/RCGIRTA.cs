@@ -4,10 +4,10 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
-/// Looks after the TracedSounds: hands them to the GI to trace (RCGIManager.Sound), a few every frame when there are
-/// many, and plays each as the answers say. There is one, made by the RCGI node or the first TracedSound; it goes by the current
+/// Looks after the AudioStreamPlayer3DRTA nodes: hands them to the GI to trace (RCGIManager.RTA), a few every frame when there are
+/// many, and plays each as the answers say. There is one, made by the RCGI node or the first AudioStreamPlayer3DRTA; it goes by the current
 /// camera. Without an RCGI node in the scene (or a GPU) sounds play plainly.
-public partial class RCGISound : Node
+public partial class RCGIRTA : Node
 {
 	/// The listener or a sound further than this from where it was: somewhere else, nothing to ease from.
 	private const float Jump = 3f;
@@ -28,12 +28,12 @@ public partial class RCGISound : Node
 	private const double SilenceLeast = 0.5;
 	private double Silence => Math.Max(SilenceLeast, 3.0 * _spread * _frameTime);
 
-	public static RCGISound inst { get; private set; }
+	public static RCGIRTA inst { get; private set; }
 
 	/// One frame's work for the GPU: the listener, then the sounds.
 	public sealed class Batch
 	{
-		public TracedSound[] Sounds;
+		public AudioStreamPlayer3DRTA[] Sounds;
 		public Vector3[] At;
 		public int[] Set; // which set of directions each sound was traced with
 		public Vector3 Ear;
@@ -47,10 +47,10 @@ public partial class RCGISound : Node
 		public int EarSet;
 		public byte[] Points;
 		public byte[] Results;
-		/// Render thread: the listener's paths were kept from a few steps away (RCGIManager.Sound): the answers are
+		/// Render thread: the listener's paths were kept from a few steps away (RCGIManager.RTA): the answers are
 		/// asked for again once they are traced from where it is.
 		public bool Rough;
-		/// A hearing query (RCGISound.Hear): its ear is who hears, the points are its sound in as many sets, of the
+		/// A hearing query (RCGIRTA.Hear): its ear is who hears, the points are its sound in as many sets, of the
 		/// ear's too (all of them traced anew).
 		internal Query Query;
 		public int EarSets;
@@ -66,7 +66,7 @@ public partial class RCGISound : Node
 		}
 	}
 
-	/// rcgi_sound.comp SoundResult.
+	/// rcgi_rta.comp SoundResult.
 	[StructLayout(LayoutKind.Sequential)]
 	public struct Answer
 	{
@@ -77,8 +77,8 @@ public partial class RCGISound : Node
 	}
 
 	private static readonly ConcurrentQueue<Batch> Answers = new();
-	public readonly List<TracedSound> Sounds = [];
-	public RCGISoundEchoes Echoes { get; private set; }
+	public readonly List<AudioStreamPlayer3DRTA> Sounds = [];
+	public RCGIRTAEchoes Echoes { get; private set; }
 
 	private RCGIRoomEcho _here = new() { Time = 0.3f, Damp = 0.5f };
 	private readonly Answer[] _rooms = new Answer[RCGIManager.SoundSetsMost]; // the last of the listener's
@@ -96,9 +96,9 @@ public partial class RCGISound : Node
 	private uint _earHave;
 	// nothing needed tracing (all known): not a silence
 	private bool _resting;
-	private readonly List<TracedSound> _due = [];
+	private readonly List<AudioStreamPlayer3DRTA> _due = [];
 	// what a batch traces: a sound and the set of directions, a sound more than once when the budget has room
-	private readonly List<(TracedSound Sound, Vector3 At, int Set)> _entries = [];
+	private readonly List<(AudioStreamPlayer3DRTA Sound, Vector3 At, int Set)> _entries = [];
 	private int _spread = 1;
 	private double _frameTime = 1.0 / 60.0;
 
@@ -109,11 +109,11 @@ public partial class RCGISound : Node
 	public static bool Wanted => IsInstanceValid(inst) && (inst.Sounds.Count > 0 || inst._toTrace.Count > 0);
 
 	/// The one there is, made when there is none yet.
-	public static RCGISound Of(Node node)
+	public static RCGIRTA Of(Node node)
 	{
 		if (IsInstanceValid(inst))
 			return inst;
-		inst = new RCGISound { Name = "RCGISound" };
+		inst = new RCGIRTA { Name = "RCGIRTA" };
 		// (the tree is busy while a scene is being added to it)
 		node.GetTree().Root.CallDeferred(Node.MethodName.AddChild, inst);
 		return inst;
@@ -121,7 +121,7 @@ public partial class RCGISound : Node
 
 	public override void _Ready()
 	{
-		Echoes = new RCGISoundEchoes();
+		Echoes = new RCGIRTAEchoes();
 	}
 
 	public override void _ExitTree()
@@ -131,13 +131,13 @@ public partial class RCGISound : Node
 			inst = null;
 	}
 
-	public void Add(TracedSound sound)
+	public void Add(AudioStreamPlayer3DRTA sound)
 	{
 		if (!Sounds.Contains(sound))
 			Sounds.Add(sound);
 	}
 
-	public void Remove(TracedSound sound) => Sounds.Remove(sound);
+	public void Remove(AudioStreamPlayer3DRTA sound) => Sounds.Remove(sound);
 
 	private static Vector3? Ear(Node node) => node.GetViewport()?.GetCamera3D()?.GlobalPosition;
 
@@ -155,7 +155,7 @@ public partial class RCGISound : Node
 		RCGI.SoundVersion now = IsInstanceValid(RCGI.SoundScene) ? RCGI.SoundScene.SoundVersionNow : traced;
 		_due.Clear();
 		bool known = false;
-		foreach (TracedSound s in Sounds)
+		foreach (AudioStreamPlayer3DRTA s in Sounds)
 		{
 			if (!s.IsInsideTree())
 				continue;
@@ -178,7 +178,7 @@ public partial class RCGISound : Node
 				known = true; // (too far to be heard: nothing to trace for it, not a silence)
 		}
 		int first = 0;
-		foreach (TracedSound s in _due)
+		foreach (AudioStreamPlayer3DRTA s in _due)
 			first += s.Path.Rank == 0 ? 1 : 0;
 		int rest = _due.Count - first;
 		// One a frame, more when they wouldn't all get their turn within `spread` frames (`frames` since the last).
@@ -195,7 +195,7 @@ public partial class RCGISound : Node
 		_entries.Clear();
 		for (int i = 0; i < count; i++)
 		{
-			TracedSound s = _due[i];
+			AudioStreamPlayer3DRTA s = _due[i];
 			int set = s.Path.NextSet >= 0 ? s.Path.NextSet : (int)(s.Path.Count % (uint)sets);
 			_entries.Add((s, s.GlobalPosition, set));
 			s.Path.Picked = 1u << set;
@@ -208,7 +208,7 @@ public partial class RCGISound : Node
 			more = false;
 			for (int i = 0; i < count && _entries.Count < amount; i++)
 			{
-				(TracedSound s, Vector3 at, _) = _entries[i];
+				(AudioStreamPlayer3DRTA s, Vector3 at, _) = _entries[i];
 				int set = s.Path.Stale(sets, at, ear, now, (int)(s.Path.Count % (uint)sets), _now, s.Path.Picked);
 				if (set < 0)
 					continue;
@@ -219,7 +219,7 @@ public partial class RCGISound : Node
 		}
 		int entries = _entries.Count;
 
-		var batch = new Batch { Sounds = new TracedSound[entries], At = new Vector3[entries], Set = new int[entries], Ear = ear, Sets = sets, Version = traced, Points = new byte[(entries + 1) * RCGIManager.SoundPointStride] };
+		var batch = new Batch { Sounds = new AudioStreamPlayer3DRTA[entries], At = new Vector3[entries], Set = new int[entries], Ear = ear, Sets = sets, Version = traced, Points = new byte[(entries + 1) * RCGIManager.SoundPointStride] };
 		Span<float> points = MemoryMarshal.Cast<byte, float>(batch.Points.AsSpan());
 		batch.Fresh = _now - _lastBatch > Silence || _batchEar.DistanceTo(ear) > 1f || sets != _batchSets;
 		_batchSets = sets;
@@ -257,7 +257,7 @@ public partial class RCGISound : Node
 		Put(points, ear, 0, _earSet);
 		for (int i = 0; i < entries; i++)
 		{
-			(TracedSound s, Vector3 at, int set) = _entries[i];
+			(AudioStreamPlayer3DRTA s, Vector3 at, int set) = _entries[i];
 			s.Path.Turn = ++_order;
 			s.Path.Asked = _now;
 			batch.Sounds[i] = s;
@@ -271,7 +271,7 @@ public partial class RCGISound : Node
 		return batch;
 	}
 
-	/// rcgi_sound.comp SoundPoint.
+	/// rcgi_rta.comp SoundPoint.
 	private static void Put(Span<float> dst, Vector3 p, uint owner, int set, int detail = 1)
 	{
 		dst[0] = p.X;
@@ -303,7 +303,7 @@ public partial class RCGISound : Node
 			return;
 
 		bool running = possible && _now - _lastAnswer < Silence;
-		foreach (TracedSound s in Sounds)
+		foreach (AudioStreamPlayer3DRTA s in Sounds)
 		{
 			if (!s.Sync())
 				continue;
@@ -360,7 +360,7 @@ public partial class RCGISound : Node
 	}
 
 	/// Whether what is known about a sound still holds, for one that starts.
-	public bool Knows(TracedSound s) =>
+	public bool Knows(AudioStreamPlayer3DRTA s) =>
 		s.Path.Measured && Ear(this) is Vector3 ear
 		&& ((_now - s.Path.Answered < KnownFor && s.Path.At.DistanceTo(s.GlobalPosition) < KnownWithin && s.Path.Ear.DistanceTo(ear) < KnownWithin)
 			|| (_batchSets > 0 && IsInstanceValid(RCGI.SoundScene)
@@ -438,7 +438,7 @@ public partial class RCGISound : Node
 		public RCGIRoomEcho Room;
 		public bool Measured;
 
-		/// How exact it is traced (rcgi_sound.comp SoundPoint detail): a sound heard this quiet (dB, as loud as it
+		/// How exact it is traced (rcgi_rta.comp SoundPoint detail): a sound heard this quiet (dB, as loud as it
 		/// would be in the open, times what got there last time) has every 2nd / 4th of the paths connected. A step
 		/// back takes this much louder, so it doesn't go to and fro.
 		private const float HalfDetailDb = -36f, QuarterDetailDb = -50f, DetailStepDb = 3f;

@@ -457,7 +457,7 @@ public partial class RCGI : Node
 	/// cheaper but distorts and can show a seam. Keep = each lamp's own setting.
 	[Export] public OmniShadowProjection OmniShadowMode = OmniShadowProjection.Keep;
 	[ExportGroup("Audio")]
-	/// TracedSound nodes (use them like AudioStreamPlayer3D) are traced through the scene the GI traces: walls
+	/// AudioStreamPlayer3DRTA nodes (use them like AudioStreamPlayer3D) are traced through the scene the GI traces: walls
 	/// and doors muffle them, they come from the doorway when they are in the next room, and every room has its
 	/// echo. Works with the GI switched off too (GiEnabled). Off = they play like plain 3D sounds.
 	/// What a surface does to sound follows from its material; the metadata sound_material (concrete, rock,
@@ -787,7 +787,7 @@ public partial class RCGI : Node
 		set
 		{
 			_structureChangedValue = value;
-			_soundPrimsDirty |= value; // what the primitives do to sound: the same slots (RCGI.Sound)
+			_soundPrimsDirty |= value; // what the primitives do to sound: the same slots (RCGI.RTA)
 		}
 	}
 	private bool _initialCollect;

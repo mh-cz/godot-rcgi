@@ -1,7 +1,7 @@
 using Godot;
 
 // A 3D sound that the level muffles and gives an echo: use it like an AudioStreamPlayer3D. Walls, doors and
-// distance are traced by the scene's RCGI node (RCGISound, RCGIManager.Sound); without one it plays plainly.
+// distance are traced by the scene's RCGI node (RCGIRTA, RCGIManager.RTA); without one it plays plainly.
 //
 // This node only says what should play and where it really is. What is heard is another player inside it (`voice`)
 // with the volume that is left, placed where the sound seems to come from: the doorway, when it is in another room.
@@ -9,7 +9,7 @@ using Godot;
 //
 // From GDScript use is_playing_traced(): `playing` is this node's own, which stays silent.
 [GlobalClass]
-public partial class TracedSound : AudioStreamPlayer3D
+public partial class AudioStreamPlayer3DRTA : AudioStreamPlayer3D
 {
 	// The muffling turns down the high frequencies from this one up: the more muffled, the lower it starts.
 	const float CUTOFF_CLEAR = 5000f;
@@ -29,10 +29,10 @@ public partial class TracedSound : AudioStreamPlayer3D
 	const float INAUDIBLE_DB = -66f;
 	static readonly StringName MASTER = "Master";
 
-	public readonly RCGISound.SoundPath Path = new();
+	public readonly RCGIRTA.SoundPath Path = new();
 	// the body it sits on (RCGI.SoundOwner), which doesn't muffle it
 	public uint Owner3D { get; private set; }
-	// which of the other rooms' echoes it has (RCGISoundEchoes), -1: only the listener's
+	// which of the other rooms' echoes it has (RCGIRTAEchoes), -1: only the listener's
 	public int Room = -1;
 
 	readonly AudioStreamPlayer3D voice = new()
@@ -60,21 +60,21 @@ public partial class TracedSound : AudioStreamPlayer3D
 
 		AddChild(voice, false, InternalMode.Back);
 		voice.Finished += () => EmitSignal(AudioStreamPlayer3D.SignalName.Finished);
-		RCGISound.Of(this).Add(this);
+		RCGIRTA.Of(this).Add(this);
 		// (Autoplay has started it already)
 		TakeOver();
 	}
 
 	public override void _ExitTree()
 	{
-		RCGISound.inst?.Remove(this);
+		RCGIRTA.inst?.Remove(this);
 	}
 
 	public override void _EnterTree()
 	{
 		// back in the tree after being taken out (_Ready only runs once)
 		if (IsNodeReady())
-			RCGISound.Of(this).Add(this);
+			RCGIRTA.Of(this).Add(this);
 	}
 
 	// Starts with the next frame when it is known what is in the way or plain to see that nothing is, else as soon as
@@ -83,7 +83,7 @@ public partial class TracedSound : AudioStreamPlayer3D
 	{
 		start_from = from_position;
 		// (known already when it is still playing)
-		if (!voice.Playing && RCGISound.inst?.Knows(this) != true) Path.Measured = false;
+		if (!voice.Playing && RCGIRTA.inst?.Knows(this) != true) Path.Measured = false;
 		waiting = true;
 		Waited = 0;
 		WaitedRunning = false;
@@ -118,9 +118,9 @@ public partial class TracedSound : AudioStreamPlayer3D
 	internal bool Waiting => waiting;
 
 	// Plays a sound once at a place and cleans up after itself.
-	public static TracedSound PlayAt(Node parent, AudioStream stream, Vector3 pos, float pitch = 1f, float volume_db = 0f)
+	public static AudioStreamPlayer3DRTA PlayAt(Node parent, AudioStream stream, Vector3 pos, float pitch = 1f, float volume_db = 0f)
 	{
-		var sound = new TracedSound { Stream = stream, PitchScale = pitch, VolumeDb = volume_db };
+		var sound = new AudioStreamPlayer3DRTA { Stream = stream, PitchScale = pitch, VolumeDb = volume_db };
 		parent.AddChild(sound);
 		sound.GlobalPosition = pos;
 		sound.Finished += sound.QueueFree;
@@ -136,7 +136,7 @@ public partial class TracedSound : AudioStreamPlayer3D
 	}
 
 	// Every frame, after `Path` is up to date: plays it as loud, as muffled and from where it gets to the ear.
-	public void Apply(Vector3 ear, RCGISoundEchoes echoes)
+	public void Apply(Vector3 ear, RCGIRTAEchoes echoes)
 	{
 		float low = Mathf.Max(Path.Low, SILENT);
 		float walls_db = Mathf.LinearToDb(Mathf.Max(Path.High, SILENT) / low);

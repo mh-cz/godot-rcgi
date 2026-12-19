@@ -3,7 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
-/// What one place hears of a sound at another (RCGISound.Hear): for an NPC that reacts to how muffled a sound is.
+/// What one place hears of a sound at another (RCGIRTA.Hear): for an NPC that reacts to how muffled a sound is.
 public readonly struct RCGIHearing
 {
 	/// How much of the sound gets there, amplitude 0..1, low and high frequencies apart: against how it would be at
@@ -37,8 +37,8 @@ public readonly struct RCGIHearing
 	public float LossDb => Mathf.LinearToDb(Mathf.Max(Low, Silent));
 	/// How much more of the high frequencies is lost than of the low, dB (0 or less): what makes it sound muffled.
 	public float MuffleDb => Mathf.LinearToDb(Mathf.Max(High, Silent) / Mathf.Max(Low, Silent));
-	/// 0: as clear as in the open, 1: as muffled as a TracedSound gets.
-	public float Muffled => Mathf.Clamp(MuffleDb / TracedSound.FULLY_MUFFLED_DB, 0f, 1f) + 0f; // (not -0)
+	/// 0: as clear as in the open, 1: as muffled as an AudioStreamPlayer3DRTA gets.
+	public float Muffled => Mathf.Clamp(MuffleDb / AudioStreamPlayer3DRTA.FULLY_MUFFLED_DB, 0f, 1f) + 0f; // (not -0)
 
 	/// For GDScript (RCGI.hear).
 	public Godot.Collections.Dictionary ToDictionary() => new()
@@ -48,9 +48,9 @@ public readonly struct RCGIHearing
 	};
 }
 
-/// Hearing queries: how a sound at one place is heard at another, traced like the TracedSounds are but with an ear
-/// of its own (RCGIManager.Sound), so the listener's is left alone. One a frame, next to the TracedSounds.
-public partial class RCGISound
+/// Hearing queries: how a sound at one place is heard at another, traced like the AudioStreamPlayer3DRTA nodes are but with an ear
+/// of its own (RCGIManager.RTA), so the listener's is left alone. One a frame, next to the AudioStreamPlayer3DRTA nodes.
+public partial class RCGIRTA
 {
 	/// A query without an answer after this long gets a rough one, seconds: the GI isn't running (yet).
 	private const double HearWaitMost = 1.0;
@@ -83,7 +83,7 @@ public partial class RCGISound
 			Callable.From(() => { q.Answered = true; Call(q, Guessed(q)); }).CallDeferred();
 			return;
 		}
-		RCGISound sound = Of(scene);
+		RCGIRTA sound = Of(scene);
 		q.Asked = sound._now;
 		sound._toTrace.Enqueue(q);
 		sound._unanswered.Add(q);
@@ -151,7 +151,7 @@ public partial class RCGISound
 		}
 		catch (Exception e)
 		{
-			GD.PushError($"RCGISound.Hear: {e}");
+			GD.PushError($"RCGIRTA.Hear: {e}");
 		}
 	}
 

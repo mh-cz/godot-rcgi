@@ -3,14 +3,14 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
-/// Raytraced audio on the GPU (sound/rcgi_sound.comp): through the same geometry buffers the GI traces, right
-/// after a frame's changes to them were uploaded. RCGISound says from where, and gets the answers a few frames
+/// Raytraced audio on the GPU (rta/rcgi_rta.comp): through the same geometry buffers the GI traces, right
+/// after a frame's changes to them were uploaded. RCGIRTA says from where, and gets the answers a few frames
 /// later (an asynchronous readback, nothing waits).
 public partial class RCGIManager
 {
-	/// What one trace of a sound is made of (rcgi_sound.comp): paths from the listener and from each sound, bounces
+	/// What one trace of a sound is made of (rcgi_rta.comp): paths from the listener and from each sound, bounces
 	/// of each, how many of the sound's spots each of the listener's is joined with and out of how many candidates,
-	/// and straight lines through the walls; and how many sets of directions take turns (RCGISound goes by the mean of
+	/// and straight lines through the walls; and how many sets of directions take turns (RCGIRTA goes by the mean of
 	/// as many answers).
 	private readonly record struct SoundSizes(int EarPaths, int SourcePaths, int Bounces, int Partners, int Direct, int Candidates, int Sets)
 	{
@@ -46,7 +46,7 @@ public partial class RCGIManager
 	/// other, each waiting for what it reads, and the rest of the GPU idles meanwhile. So it runs at most this often
 	/// (seconds; every frame at 30 fps, every 2nd at 60, every 5th at 144), with the frames' worth of sounds since:
 	/// each sound is traced as often, for a fraction of the time. Faster isn't heard: what is heard eases towards
-	/// the answers over 0.1 s (RCGISound.SoundPath).
+	/// the answers over 0.1 s (RCGIRTA.SoundPath).
 	private const double SoundEvery = 1.0 / 30.0;
 	/// (a frame's time early rather than one late)
 	private const double SoundEarly = 0.004;
@@ -69,13 +69,13 @@ public partial class RCGIManager
 	{
 		public Rid Points, Spots, Ways, Results, Plan, PathSet, ConnectSet, SumSet;
 		/// Render thread: its paths are traced, the rest waits for the next run.
-		public RCGISound.Batch Pending;
+		public RCGIRTA.Batch Pending;
 	}
 	private readonly SoundSlot[] _soundSlots = [new(), new(), new()];
 	private int _soundTurn; // render thread: the slot the next batch goes to (0 or 1)
 	private long _soundRun; // render thread: runs so far
 
-	// The sounds' paths kept on the GPU (rcgi_sound.comp sound_spots): an entry per sound (where it is, what it sits
+	// The sounds' paths kept on the GPU (rcgi_rta.comp sound_spots): an entry per sound (where it is, what it sits
 	// on) and set, through the scene it was traced through. Render thread: which is whose, when it was last asked
 	// for, and the run till which one is read (not to be handed out again before).
 	private const int SoundCacheBytes = 16 << 20;
@@ -86,12 +86,12 @@ public partial class RCGIManager
 	private long[] _cacheUsed = [], _cacheBusy = [];
 	private RCGI.SoundVersion _cacheVersion;
 
-	// The listener's paths kept on the GPU (rcgi_sound.comp ear_store), two of each set: the ones done, traced from
+	// The listener's paths kept on the GPU (rcgi_rta.comp ear_store), two of each set: the ones done, traced from
 	// `_earFrom`, and the ones being traced anew from `_buildFrom`, SoundBuildStep bounces a run. Render thread.
 	private const int SoundBuildStep = 2;
 	/// Kept paths are traced anew once the listener is this far from where they were traced from (metres); the
-	/// answers found with them farther than that are asked for again (RCGISound.Batch.Rough).
-	private const float EarRebuildAfter = RCGISound.StillWithin;
+	/// answers found with them farther than that are asked for again (RCGIRTA.Batch.Rough).
+	private const float EarRebuildAfter = RCGIRTA.StillWithin;
 	/// Farther than this, or through another scene, they are traced in full right away (metres).
 	private const float EarKeepWithin = 2f;
 	private Rid _earStore;
@@ -113,7 +113,7 @@ public partial class RCGIManager
 	// what goes with the geometry the GPU has (the last frame's that was submitted), sent or not yet
 	private byte[] _gpuSoundPrims;
 	// The scene's sound version (RCGI.SoundVersion) of what was packed with the GI's frame and of the captured
-	// primitives, and of what the GPU traces through: the sounds keep answers from the same one (RCGISound).
+	// primitives, and of what the GPU traces through: the sounds keep answers from the same one (RCGIRTA).
 	private int _inSoundPrimsVersion;
 	private RCGI.SoundVersion _packedSoundVersion, _gpuSoundVersion = new(-1, -1, -1, -1);
 	private byte[] _sentSoundPrims;
@@ -126,7 +126,7 @@ public partial class RCGIManager
 	/// Main thread: ready to trace sound (or not yet: shaders, probe layout).
 	public bool SoundReady => _gpuReady && !_soundFailed;
 
-	private bool SoundWanted => Active && _scene.RaytracedAudio && RCGISound.Wanted;
+	private bool SoundWanted => Active && _scene.RaytracedAudio && RCGIRTA.Wanted;
 
 	/// Main thread, once a drawn frame: the sounds where they are now. `fresh`: with the frame's geometry, just
 	/// submitted (and what its primitives do to sound); else through what the GPU has (the GI's frame is still
@@ -154,9 +154,9 @@ public partial class RCGIManager
 		int frames = (int)Math.Clamp(drawn - _soundLastRun, 1, 8);
 		SoundSizes sizes = SoundSizesFor(_scene.AudioRayQuality);
 		int budget = _scene.AudioRayBudget * frames;
-		RCGISound.Batch batch = RCGISound.inst.NextBatch(Math.Clamp((budget - sizes.EarRays) / sizes.RaysPerSound, 1, SoundsPerFrame), sizes.Sets, _scene.AudioRaySpreadFrames, frames, _gpuSoundVersion);
+		RCGIRTA.Batch batch = RCGIRTA.inst.NextBatch(Math.Clamp((budget - sizes.EarRays) / sizes.RaysPerSound, 1, SoundsPerFrame), sizes.Sets, _scene.AudioRaySpreadFrames, frames, _gpuSoundVersion);
 		// and one hearing query, in as many sets as the budget has room for
-		RCGISound.Batch query = RCGISound.inst.NextQuery(budget / (sizes.EarRays + sizes.RaysPerSound), sizes.Sets);
+		RCGIRTA.Batch query = RCGIRTA.inst.NextQuery(budget / (sizes.EarRays + sizes.RaysPerSound), sizes.Sets);
 		_soundLastRun = drawn;
 		_soundLastRunTime = time;
 		// (as long as one run takes, on the frames that run one)
@@ -173,7 +173,7 @@ public partial class RCGIManager
 	}
 
 
-	private void TraceSound(RCGISound.Batch batch, RCGISound.Batch query, byte[] prims, int firstTerrain, SoundSizes sizes, RCGI.SoundVersion version)
+	private void TraceSound(RCGIRTA.Batch batch, RCGIRTA.Batch query, byte[] prims, int firstTerrain, SoundSizes sizes, RCGI.SoundVersion version)
 	{
 		if (!_gpuReady || _soundFailed)
 			return;
@@ -214,7 +214,7 @@ public partial class RCGIManager
 		else if (_buildNext >= 0 && _earVersion == version)
 		{
 			// nothing to trace, but the listener's new paths go on (where it was in the last batch): until they are
-			// done, the answers found with the kept ones are rough (RCGISound asks for them again)
+			// done, the answers found with the kept ones are rough (RCGIRTA asks for them again)
 			builds = PlanEar(_earLast, version, sizes);
 			_rd.BufferUpdate(now.Points, 0, SoundPointStride, _earPoint);
 			_rd.BufferUpdate(now.Plan, 0, (uint)_plan.Length, _plan);
@@ -307,7 +307,7 @@ public partial class RCGIManager
 		return best; // (there are many more than three runs' worth: SoundCacheEntries)
 	}
 
-	/// How the listener's paths are traced in a run (`_plan`, rcgi_sound.comp EarPlan): kept, and as many of them
+	/// How the listener's paths are traced in a run (`_plan`, rcgi_rta.comp EarPlan): kept, and as many of them
 	/// traced anew as returned (paths); or in full, from where it is.
 	private int PlanEar(Vector3 ear, RCGI.SoundVersion version, SoundSizes sizes)
 	{
@@ -351,7 +351,7 @@ public partial class RCGIManager
 	}
 
 	/// A batch whose paths were traced (after a barrier, or in an earlier list): its ways.
-	private void Connect(long list, SoundSlot slot, RCGISound.Batch batch, int firstTerrain, SoundSizes sizes)
+	private void Connect(long list, SoundSlot slot, RCGIRTA.Batch batch, int firstTerrain, SoundSizes sizes)
 	{
 		Push(batch.Count + 1, firstTerrain);
 		_rd.ComputeListBindComputePipeline(list, _soundConnectPipeline);
@@ -361,7 +361,7 @@ public partial class RCGIManager
 	}
 
 	/// After its Connect and a barrier: one result per point.
-	private void Sum(long list, SoundSlot slot, RCGISound.Batch batch)
+	private void Sum(long list, SoundSlot slot, RCGIRTA.Batch batch)
 	{
 		Push(batch.Count + 1, 0);
 		_rd.ComputeListBindComputePipeline(list, _soundSumPipeline);
@@ -377,7 +377,7 @@ public partial class RCGIManager
 		BitConverter.TryWriteBytes(_push.AsSpan(4, 4), firstTerrain);
 	}
 
-	private void ReadBack(SoundSlot slot, RCGISound.Batch batch) =>
+	private void ReadBack(SoundSlot slot, RCGIRTA.Batch batch) =>
 		_rd.BufferGetDataAsync(slot.Results, Callable.From<byte[]>(batch.Answered), 0, (uint)((batch.Count + 1) * SoundResultStride));
 
 	private bool InitSound(SoundSizes s)
@@ -386,9 +386,9 @@ public partial class RCGIManager
 		string sizes = $"#define SOUND_EAR_PATHS {s.EarPaths}\n#define SOUND_SOURCE_PATHS {s.SourcePaths}\n#define SOUND_BOUNCES {s.Bounces}\n"
 			+ $"#define SOUND_PARTNERS {s.Partners}\n#define SOUND_DIRECT {s.Direct}\n#define SOUND_SETS {s.Sets}\n#define SOUND_CANDIDATES {s.Candidates}\n"
 			+ $"#define SOUND_BUILD_STEP {SoundBuildStep}\n";
-		_soundPathShader = CompileShader("rcgi_sound_paths", sizes + "#define SOUND_PATHS", "rc_common", "core/rcgi_geometry", "sound/rcgi_sound");
-		_soundConnectShader = CompileShader("rcgi_sound_connect", sizes + "#define SOUND_CONNECT", "rc_common", "core/rcgi_geometry", "sound/rcgi_sound");
-		_soundSumShader = CompileShader("rcgi_sound_sum", sizes + "#define SOUND_SUM", "sound/rcgi_sound");
+		_soundPathShader = CompileShader("rcgi_rta_paths", sizes + "#define SOUND_PATHS", "rc_common", "core/rcgi_geometry", "rta/rcgi_rta");
+		_soundConnectShader = CompileShader("rcgi_rta_connect", sizes + "#define SOUND_CONNECT", "rc_common", "core/rcgi_geometry", "rta/rcgi_rta");
+		_soundSumShader = CompileShader("rcgi_rta_sum", sizes + "#define SOUND_SUM", "rta/rcgi_rta");
 		if (!_soundPathShader.IsValid || !_soundConnectShader.IsValid || !_soundSumShader.IsValid)
 			return false;
 		_soundPathPipeline = _rd.ComputePipelineCreate(_soundPathShader);

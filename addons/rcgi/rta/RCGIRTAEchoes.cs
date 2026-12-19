@@ -16,14 +16,14 @@ public struct RCGIRoomEcho
 	const float COMB_LEAST = 0.7f;
 	const float COMB_RANGE = 0.28f;
 
-	// RCGI.AudioEchoStrength: every echo's loudness times this (at most 1), set every frame (RCGISound).
+	// RCGI.AudioEchoStrength: every echo's loudness times this (at most 1), set every frame (RCGIRTA).
 	public static float Strength = 1f;
 
 	public float Time;   // seconds it takes to die away (by 60 dB)
 	public float Wet;    // how loud it is, 0..1
 	public float Damp;   // how much quicker the high frequencies go, 0..1
 
-	public static RCGIRoomEcho Of(in RCGISound.Answer answer)
+	public static RCGIRoomEcho Of(in RCGIRTA.Answer answer)
 	{
 		float mean_path = answer.MeanPath;
 		float loss_low = Mathf.Clamp(answer.LossLow, 0.02f, 0.98f);
@@ -70,7 +70,7 @@ public struct RCGIRoomEcho
 // alike share one.
 //
 // A bus called "Raytraced Audio" in the project's bus layout is used as it is, with the reverb added.
-public sealed class RCGISoundEchoes
+public sealed class RCGIRTAEchoes
 {
 	public const string BUS = "Raytraced Audio";
 
@@ -100,7 +100,7 @@ public sealed class RCGISoundEchoes
 	readonly AudioEffectReverb reverb = new() { Dry = 1f, Wet = 0f, Hipass = 0.05f, Spread = 1f };
 	readonly Room[] rooms = new Room[ROOMS];
 
-	public RCGISoundEchoes()
+	public RCGIRTAEchoes()
 	{
 		if (AudioServer.GetBusIndex(BUS) < 0) AddBus(BUS, "Master");
 		AudioServer.AddBusEffect(AudioServer.GetBusIndex(BUS), reverb);

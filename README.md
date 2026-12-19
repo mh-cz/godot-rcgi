@@ -88,7 +88,7 @@ Both features can be switched off on the RCGI node: **Engine Material Code** and
 
 ## Raytraced audio
 
-RCGI can also trace sound through your level, using the same scene as the GI. Use a **`TracedSound`** node instead of `AudioStreamPlayer3D`. It works the same way, and the RCGI node does the rest:
+RCGI can also trace sound through your level, using the same scene as the GI. Use an **`AudioStreamPlayer3DRTA`** node (RTA: raytraced audio) instead of `AudioStreamPlayer3D`. It works the same way, and the RCGI node does the rest:
 
 - Walls and closed doors muffle the sound, depending on what they are made of and how thick they are. Bass gets through best.
 - Around a corner, you hear the sound coming from the doorway, not through the wall.
@@ -101,14 +101,14 @@ The settings are in the **Audio** group of the RCGI node:
 - **Audio Ray Spread Frames**: with many sounds playing, they take turns being traced. Higher is cheaper, but changes (a door shutting) are heard a little later.
 - **Audio Echo Strength**: makes every room's echo louder or quieter (1 = as the room makes it, 0 = no echo). Short echoes in small or open places come out quiet, so raise it if you want to hear more of them.
 
-Switch it on or off with **Raytraced Audio**. It works even with **Gi Enabled** off. Without an RCGI node, a `TracedSound` plays like a normal 3D sound. From GDScript, check `is_playing_traced()` instead of `playing`.
+Switch it on or off with **Raytraced Audio**. It works even with **Gi Enabled** off. Without an RCGI node, an `AudioStreamPlayer3DRTA` plays like a normal 3D sound. From GDScript, check `is_playing_traced()` instead of `playing`.
 
 ### NPCs that hear
 
 To make an NPC react to a sound, ask RCGI how that sound reaches the NPC. It is traced the same way, and the answer comes a couple of frames later:
 
 ```csharp
-RCGISound.Hear(noise_pos, npc.GlobalPosition, h =>
+RCGIRTA.Hear(noise_pos, npc.GlobalPosition, h =>
 {
     if (h.Muffled < 0.3f) npc.Alert(h.From); // heard it clearly: turn to where it came from
     else npc.Listen();                       // something, muffled

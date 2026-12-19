@@ -3,11 +3,11 @@ using System;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 
-/// Raytraced audio (Audio group): what the traced scene does to sound. RCGIManager.Sound traces it, RCGISound
+/// Raytraced audio (Audio group): what the traced scene does to sound. RCGIManager.RTA traces it, RCGIRTA
 /// looks after the sounds.
 public partial class RCGI
 {
-	public const int SoundPrimStride = 16; // rcgi_sound.comp SoundPrims
+	public const int SoundPrimStride = 16; // rcgi_rta.comp SoundPrims
 	private const uint SoundSmall = 0x80000000u;
 	/// Sound bends around small things: fixed objects shorter than this don't count, metres (a switch), and loose
 	/// ones (rigid bodies) whose middle dimension of height, width and depth is below the second (a plank, a bottle).
@@ -29,7 +29,7 @@ public partial class RCGI
 		_hasGpu = RenderingServer.GetRenderingDevice() != null;
 		SoundScene = this;
 		if (SoundPossible)
-			RCGISound.Of(this); // with the level, not with the first sound (its echo buses take a moment)
+			RCGIRTA.Of(this); // with the level, not with the first sound (its echo buses take a moment)
 	}
 
 	private void StopSound()
@@ -51,7 +51,7 @@ public partial class RCGI
 
 	/// What the sound is traced through, by versions: what blocks it moved, came or went (RefreshGeometry; characters
 	/// and colours don't count), a terrain changed, or what a primitive does to sound (PackSoundPrims). An answer
-	/// traced through the same version from the same places is what tracing again would find (RCGISound).
+	/// traced through the same version from the same places is what tracing again would find (RCGIRTA).
 	public readonly record struct SoundVersion(int Geometry, int Terrain, int Heights, int Prims);
 
 	private volatile int _soundGeometryVersion;
@@ -66,7 +66,7 @@ public partial class RCGI
 	private int _soundSlotBoxes = -1;
 	private byte[] _soundPrims = [];
 
-	/// What every traced primitive does to sound (boxes, meshes, then terrains), as rcgi_sound.comp reads it. Only
+	/// What every traced primitive does to sound (boxes, meshes, then terrains), as rcgi_rta.comp reads it. Only
 	/// slots whose object changed are worked out again; the same array while nothing did. Main thread, with the
 	/// geometry of the same frame (CaptureInputs).
 	public byte[] PackSoundPrims()
@@ -114,7 +114,7 @@ public partial class RCGI
 			return; // what a character wears and carries
 
 		BaseMaterial3D source = SourceMaterial(slot.Material);
-		RCGISoundMaterial m = RCGISoundMaterial.Tagged(slot.Node, source);
+		RCGIRTAMaterial m = RCGIRTAMaterial.Tagged(slot.Node, source);
 		float size = float.MaxValue, longest = float.MaxValue;
 		if (box is Aabb b)
 		{
@@ -130,7 +130,7 @@ public partial class RCGI
 			// See-through things without a body: water, fog cards, leaves.
 			if (source != null && source.Transparency != BaseMaterial3D.TransparencyEnum.Disabled && body == null && !hasBody)
 				return;
-			m = loose ? RCGISoundMaterial.Loose(size) : box == null ? RCGISoundMaterial.Ground : RCGISoundMaterial.Guess(source);
+			m = loose ? RCGIRTAMaterial.Loose(size) : box == null ? RCGIRTAMaterial.Ground : RCGIRTAMaterial.Guess(source);
 		}
 
 		Span<float> halves = stackalloc float[6] { m.AbsorbLow, m.AbsorbHigh, m.SkinLow, m.SkinHigh, m.MetreLow, m.MetreHigh };
@@ -139,7 +139,7 @@ public partial class RCGI
 		BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(12), SoundOwner(body) | (longest <= SoundSmallSize ? SoundSmall : 0u));
 	}
 
-	/// A body as rcgi_sound.comp knows it: 31 bits, 0 = none.
+	/// A body as rcgi_rta.comp knows it: 31 bits, 0 = none.
 	public static uint SoundOwner(PhysicsBody3D body)
 	{
 		if (body == null)
@@ -148,8 +148,8 @@ public partial class RCGI
 		return Math.Max((uint)(id ^ (id >> 31)) & ~SoundSmall, 1u);
 	}
 
-	/// For GDScript: RCGISound.Hear, `done` gets a Dictionary (RCGIHearing.ToDictionary).
-	public void hear(Vector3 from, Vector3 to, Callable done) => RCGISound.Hear(from, to, h => done.Call(h.ToDictionary()));
+	/// For GDScript: RCGIRTA.Hear, `done` gets a Dictionary (RCGIHearing.ToDictionary).
+	public void hear(Vector3 from, Vector3 to, Callable done) => RCGIRTA.Hear(from, to, h => done.Call(h.ToDictionary()));
 
 	// ---------------------------------------------------------------- a quick look
 

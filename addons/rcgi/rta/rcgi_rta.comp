@@ -1,4 +1,4 @@
-// Raytraced audio (RCGIManager.Sound): how every sound gets to the listener, and the room around each, traced
+// Raytraced audio (RCGIManager.RTA): how every sound gets to the listener, and the room around each, traced
 // through the same boxes / meshes / terrains the GI uses. Three passes, one compute source:
 //   SOUND_PATHS    from the ear and from every sound, paths go out and bounce off what they meet; where they
 //                  bounced is kept (spots)
@@ -7,17 +7,17 @@
 //                  through whatever is between, by the thickness of every wall
 //   SOUND_SUM      per point: adds it up to one result, read back by the CPU
 // There are SOUND_SETS fixed sets of directions. A sound goes through them in turn, one every time it is traced,
-// and RCGISound goes by the mean of as many answers: nothing flickers while nothing moves. The ear's paths of all
-// sets are in the batch's own buffers (RCGIManager.Sound runs two batches at once).
+// and RCGIRTA goes by the mean of as many answers: nothing flickers while nothing moves. The ear's paths of all
+// sets are in the batch's own buffers (RCGIManager.RTA runs two batches at once).
 // A path's bounces are traced one after the other, each waiting for what it reads, so a run takes as long as its
 // longest path; what is kept between runs is kept to keep the paths short:
 //   a sound's paths only depend on where it is, its set and the scene: they are kept on the GPU (sound_spots, an
-//   entry per sound and set, RCGIManager.Sound hands them out) and only traced where they aren't there yet;
+//   entry per sound and set, RCGIManager.RTA hands them out) and only traced where they aren't there yet;
 //   the ear moves all the time: its paths are kept (ear_store) from where it was a moment ago, only the first way
 //   out is traced from where it is now. Meanwhile they are traced anew from where it is, SOUND_BUILD_STEP bounces
 //   a run, and take over when they are done.
 //
-// Defined by RCGIManager.Sound: SOUND_EAR_PATHS, SOUND_SOURCE_PATHS, SOUND_BOUNCES, SOUND_PARTNERS, SOUND_DIRECT,
+// Defined by RCGIManager.RTA: SOUND_EAR_PATHS, SOUND_SOURCE_PATHS, SOUND_BOUNCES, SOUND_PARTNERS, SOUND_DIRECT,
 // SOUND_SETS, SOUND_CANDIDATES.
 
 // The sum: one group per point, as wide as it is worth (it goes through every way of the point several times).
@@ -44,7 +44,7 @@ struct SoundPoint {
 	int cache; // a sound's: its entry in sound_spots (for its set)
 	int trace; // a sound's: 1 = its paths aren't in the entry yet (paths)
 	// A sound's: only every that many of the ear's paths and of its own are connected (1, 2 or 4; 0 = 1), each
-	// counting as many: a quiet one needn't be as exact (RCGISound). Which ones goes by its set: the sets together
+	// counting as many: a quiet one needn't be as exact (RCGIRTA). Which ones goes by its set: the sets together
 	// have them all.
 	int detail;
 };
@@ -704,7 +704,7 @@ void main() {
 
 #ifdef SOUND_SUM
 
-// Read back (RCGISound.Answer).
+// Read back (RCGIRTA.Answer).
 struct SoundResult {
 	vec4 left; // x, y = amplitude left, low and high; z = focus (1 from one side, 0 from all around); w = 1 in sight
 	vec4 from; // xyz = the way it seems to come from (unit), w = how much the ear's and the sound's surroundings see of the other
