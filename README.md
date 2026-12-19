@@ -43,21 +43,6 @@ RCGI uses **volumes** and light probes in your level. Either place the volumes b
 4. Select the RCGI node and choose a **Quality**: Low, Medium, High or Ultra. Every other setting has a tooltip; hover over it to see what it does.
 5. To see the GI inside the editor, turn on the **RCGI preview** button in the 3D view toolbar.
 
-## Demo
-
-Open `addons/rcgi/demo/rcgi_demo.tscn` and press **Run Current Scene** (F6). It's a small sunlit hall with a back room behind a door, music playing in it, and a head that listens.
-
-- **WASD** fly, **Q / E** down / up, **Shift** faster, hold **right mouse** to look around
-- **G** GI on / off, **V** show only the GI
-- **R** raytraced audio on / off: listen to the music through the closed door, then open it
-- **F** open / close the door, **L** the lamp in the back room, **M** the music
-- **Z / X** turn the sun, **Y / C** lower / raise it
-- **Left mouse** clap: the head in the hall turns to you and shows how loud and how muffled it heard it
-
-The head in the hall listens with an `AudioListener3DRTA` (`demo/RCGIDemoEar.cs`) with **Traced Data Update Interval** set to 0.25 s. It looks at the music while it hears it clearly: open the door and it turns to the radio, close the door or stop the music and it looks away.
-
-You can delete the `demo` folder when you don't need it.
-
 ## Tips
 
 - **Materials:** any material works, including your own shaders. See [Materials](#materials) below.
@@ -195,11 +180,21 @@ RCGIRTA.HearByName(npc.GlobalPosition, "glass_break", group =>
 
 For each sound you get the node (`Player`), how loud it is at that place (`LevelDb`), how much bass and treble get through (`Low`, `High`, 0 to 1, not counting distance), how muffled it sounds (`Muffled`, 0 to 1), whether nothing is in the way (`Clear`), whether it's in another room (`Apart`), and which way it comes from (`From`: the doorway, when it's in another room).
 
+## Demo
+
+Open `addons/rcgi/demo/rcgi_demo.tscn` and press **Run Current Scene** (F6). It's a small sunlit hall with a back room behind a door, music playing in it, and a head that listens.
+
+- **WASD** fly, **Q / E** down / up, **Shift** faster, hold **right mouse** to look around
+- **G** GI on / off, **V** show only the GI
+- **R** raytraced audio on / off: listen to the music through the closed door, then open it
+- **F** open / close the door, **L** the lamp in the back room, **M** the music
+- **Z / X** turn the sun, **Y / C** lower / raise it
+- **Left mouse** clap: the head in the hall turns to you and shows how loud and how muffled it heard it
+
+The head in the hall listens with an `AudioListener3DRTA` (`demo/RCGIDemoEar.cs`) with **Traced Data Update Interval** set to 0.25 s. It looks at the music while it hears it clearly: open the door and it turns to the radio, close the door or stop the music and it looks away.
+
+You can delete the `demo` folder when you don't need it.
+
 ## Moving the addon
 
 If you want to put the addon somewhere other than `addons/rcgi`, change `RCGIPaths.Root` and the `#include` lines in `core/rcgi_surface.gdshader`, `core/rcgi_surface.gdshaderinc` and `core/rcgi_gi.gdshaderinc`.
-
-
-## License
-
-MIT, see [LICENSE](LICENSE).
