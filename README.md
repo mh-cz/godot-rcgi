@@ -107,9 +107,43 @@ Switch it on or off with **Raytraced Audio**. It works even with **Gi Enabled** 
 
 The easiest way is an **`AudioListener3DRTA`** node on the NPC's head. It tells you when a sound it listens for is heard there: when the sound starts playing nearby, or when it's already playing and the NPC (or the sound) comes close enough.
 
+A guard that hears the player:
+
 ```csharp
-listener.AudioHeard += h => npc.Alert(h.From); // turn to where it came from
+public partial class Guard : CharacterBody3D
+{
+    AudioListener3DRTA ear;
+    Vector3 look_at;
+    bool alert;
+
+    public override void _Ready()
+    {
+        // At head height; only what's in the "player_noise" group, at -45 dB or louder there.
+        ear = new AudioListener3DRTA
+        {
+            Position = new Vector3(0f, 1.6f, 0f),
+            Filter = AudioListener3DRTA.FilterMode.Group,
+            Match = "player_noise",
+            MinLevelDb = -45f,
+        };
+        AddChild(ear);
+        ear.AudioHeard += OnAudioHeard;
+    }
+
+    void OnAudioHeard(RTAHeardData h)
+    {
+        // Nothing in between: look at the sound. Otherwise look the way it came (the doorway).
+        look_at = h.Clear ? h.Player.GlobalPosition : ear.GlobalPosition + h.From * 3f;
+
+        if (h.LevelDb > -25f && h.Muffled < 0.4f)
+            alert = true;  // loud and clear: close, go and look
+        else
+            GD.Print($"{Name}: heard {h.Player.Name} ({h.LevelDb:0} dB, muffled {h.Muffled:0.0})");
+    }
+}
 ```
+
+You can also add the `AudioListener3DRTA` in the editor, set it up in the inspector and only subscribe in `_Ready`. If the listener can outlive the script that subscribed, unsubscribe with `-=` in `_ExitTree`.
 
 In the inspector:
 - **Filter**: listen to every sound, or only to a group, a metadata, a stream file name (in **Match**), or one **Player**.
