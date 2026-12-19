@@ -708,7 +708,8 @@ void main() {
 struct SoundResult {
 	vec4 left; // x, y = amplitude left, low and high; z = focus (1 from one side, 0 from all around); w = 1 in sight
 	vec4 from; // xyz = the way it seems to come from (unit), w = how much the ear's and the sound's surroundings see of the other
-	vec4 room; // around the point: x mean metres between bounces, y, z = share of the energy lost at each
+	vec4 room; // around the point: x mean metres between bounces, y, z = share of the energy lost at each; w = route
+	           // (sound_pack_dir, as uint bits): the way the first of it comes from, not its echoes off what is near
 };
 
 layout(set = 0, binding = 43, std430) restrict writeonly buffer Results {
@@ -718,6 +719,10 @@ layout(set = 0, binding = 43, std430) restrict writeonly buffer Results {
 // A sound seems to come from where it arrives first: what took this much longer a way than the first counts a
 // third for the direction, metres. The first is when this share of the energy has come.
 const float LATER = 2.0;
+// The route: metres later than the shortest way around, by which a way counts e times less (a wall beside the ear
+// echoes what came through a doorway a little later, from its side). Straight lines through something don't count:
+// short as they are, the way around is where it's heard from.
+const float ROUTE_LATER = 0.4;
 const float FIRST_SHARE = 0.02;
 // With nothing clear to go by it is where it is.
 const float TRUE_SHARE = 0.05;
@@ -729,6 +734,8 @@ shared vec4 sum_b[SUM_THREADS]; // looked, seen, of the sound and the ear by the
 shared vec4 sum_c[SUM_THREADS]; // room: metres, hits, paths that left; 1 = all straight lines clear
 shared vec2 sum_d[SUM_THREADS]; // room: absorbed low, high
 shared vec4 sum_from[SUM_THREADS];
+shared vec3 sum_route[SUM_THREADS];
+shared uint route_far; // float bits: the shortest way that goes around (not through anything)
 shared uint bins[BINS];
 shared float scan[SUM_THREADS]; // energy arrived by each thread's bins, then added up to there
 shared int first_bin;
@@ -866,23 +873,48 @@ void main() {
 	memoryBarrierShared();
 	barrier();
 
+	if (i == 0) {
+		route_far = floatBitsToUint(1e30);
+	}
+	memoryBarrierShared();
+	barrier();
+	float shortest = 1e30;
+	for (int at = i; point > 0 && at < SOUND_WAYS; at += SUM_THREADS) {
+		vec4 w = ways[base + at];
+		bool around = at < SOUND_JOINED + SOUND_TO_EAR || w.y >= 0.999;
+		if (w.w > 1.5 && around && way_energy(at, w) > 0.0) {
+			shortest = min(shortest, w.z);
+		}
+	}
+	atomicMin(route_far, floatBitsToUint(shortest)); // (positive floats order as their bits do)
+	memoryBarrierShared();
+	barrier();
+	float around_far = uintBitsToFloat(route_far);
+
 	vec4 from = vec4(0.0);
+	vec3 route = vec3(0.0);
 	for (int at = i; point > 0 && at < SOUND_WAYS; at += SUM_THREADS) {
 		vec4 w = ways[base + at];
 		if (w.w <= 1.5) {
 			continue;
 		}
-		float e = way_energy(at, w) * exp(min(0.0, first_far - w.z) / LATER);
+		float e = way_energy(at, w);
 		vec3 dir = at < SOUND_JOINED ? path_start(0, p.set, at / (SOUND_TRIES * SOUND_BOUNCES))
 			: at < SOUND_JOINED + SOUND_TO_EAR ? normalize(spot_of(point, p.set, at - SOUND_JOINED).pos - ear) : straight;
-		from += vec4(dir * e, e);
+		float late = min(0.0, first_far - w.z);
+		from += vec4(dir * e * exp(late / LATER), e * exp(late / LATER));
+		if (at < SOUND_JOINED + SOUND_TO_EAR || w.y >= 0.999) {
+			route += dir * e * exp(min(0.0, around_far - w.z) / ROUTE_LATER);
+		}
 	}
 	sum_from[i] = from;
+	sum_route[i] = route;
 	memoryBarrierShared();
 	barrier();
 	for (int half_n = SUM_THREADS / 2; half_n > 0; half_n >>= 1) {
 		if (i < half_n) {
 			sum_from[i] += sum_from[i + half_n];
+			sum_route[i] += sum_route[i + half_n];
 		}
 		memoryBarrierShared();
 		barrier();
@@ -905,6 +937,8 @@ void main() {
 	vec4 r = sum_c[0];
 	float bounces = max(r.y + r.z, 1.0);
 	res.room = r.y > 0.0 ? vec4(r.x / r.y, (sum_d[0] + r.z) / bounces, 0.0) : vec4(REACH, 1.0, 1.0, 0.0);
+	route = sum_route[0];
+	res.room.w = uintBitsToFloat(sound_pack_dir(clear_all || dot(route, route) < 1e-18 ? straight : normalize(route)));
 	results[point] = res;
 }
 

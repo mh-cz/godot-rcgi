@@ -108,7 +108,7 @@ Switch it on or off with **Raytraced Audio**. It works even with **Gi Enabled** 
 The easiest way is an **`AudioListener3DRTA`** node on the NPC's head. It tells you when a sound it listens for is heard there: when the sound starts playing nearby, or when it's already playing and the NPC (or the sound) comes close enough.
 
 ```csharp
-listener.Heard += h => npc.Alert(h.From); // turn to where it came from
+listener.SoundHeard += h => npc.Alert(h.From); // turn to where it came from
 ```
 
 In the inspector:

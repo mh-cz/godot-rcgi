@@ -14,7 +14,8 @@ public readonly struct RCGIRTAHearing
 	public readonly bool Clear;
 	/// 0: in the same room, 1: in another.
 	public readonly float Apart;
-	/// Which way it seems to come from, seen from where it is heard (unit): the doorway, when it is in another room.
+	/// Which way it comes from, seen from where it is heard (unit): by the first of it to get there, so the doorway when
+	/// it is in another room, not a wall beside the ear that echoes it.
 	public readonly Vector3 From;
 	/// Metres between the two.
 	public readonly float Distance;
@@ -235,7 +236,12 @@ public partial class RCGIRTA
 	{
 		if (q.Answered)
 			return;
-		Answer a = Mean(answers, out Vector3 from);
+		Answer a = Mean(answers, out _);
+		// which way it comes from: by the first of it in each set (an echo off a wall beside the ear would turn it
+		// to the wall), the louder sets counting more
+		Vector3 from = Vector3.Zero;
+		foreach (ref readonly Answer s in answers)
+			from += s.RouteDir * ((s.Low * s.Low) + (s.High * s.High) + 1e-9f);
 		Vector3 straight = q.From - q.To;
 		float far = straight.Length();
 		straight = far > 0.01f ? straight / far : Vector3.Forward;

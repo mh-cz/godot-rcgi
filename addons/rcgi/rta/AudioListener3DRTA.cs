@@ -1,7 +1,7 @@
 using Godot;
 using System;
 
-/// An ear for an NPC: put it where it hears (its head) and it tells, through Heard, when an AudioStreamPlayer3DRTA it
+/// An ear for an NPC: put it where it hears (its head) and it tells, through SoundHeard, when an AudioStreamPlayer3DRTA it
 /// listens for is heard here: when one starts playing within hearing, or comes within hearing while it plays (either
 /// of them moving), and is traced to be at least MinLevelDb loud here. Nothing is traced while nothing is near: the
 /// players are checked against it by distance alone, and a sound is traced only when it starts or comes near. One too
@@ -42,7 +42,7 @@ public partial class AudioListener3DRTA : Node3D
 
 	/// The game's sound is heard from here: the engine's (through an AudioListener3D of its own, made current) and
 	/// the raytraced audio's (what is in the way, the echo of the room), in place of the camera. One at a time, as
-	/// with the engine's listeners: on takes it from the others, off gives it back to the camera. Heard goes on as
+	/// with the engine's listeners: on takes it from the others, off gives it back to the camera. SoundHeard goes on as
 	/// before. Moving it far at once traces its paths anew: right a moment later.
 	[Export]
 	public bool Output
@@ -59,8 +59,11 @@ public partial class AudioListener3DRTA : Node3D
 	private bool _wantOutput;
 	private AudioListener3D _output;
 
-	/// A player was heard here. Main thread.
-	public event Action<RCGIRTAHearing> Heard;
+	/// A player it listens for was heard here, loud enough. Main thread. With nothing subscribed it traces nothing.
+	public event Action<RCGIRTAHearing> SoundHeard;
+
+	// anyone to tell: else nothing is traced for it
+	internal bool Wanted => SoundHeard != null;
 
 	// the body it sits on (RCGI.SoundOwner), which isn't in the way
 	internal uint Owner3D { get; private set; }
@@ -125,11 +128,11 @@ public partial class AudioListener3DRTA : Node3D
 	{
 		try
 		{
-			Heard?.Invoke(h);
+			SoundHeard?.Invoke(h);
 		}
 		catch (Exception e)
 		{
-			GD.PushError($"AudioListener3DRTA.Heard: {e}");
+			GD.PushError($"AudioListener3DRTA.SoundHeard: {e}");
 		}
 	}
 }

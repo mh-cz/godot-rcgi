@@ -73,7 +73,24 @@ public partial class RCGIRTA : Node
 		public float Low, High, Focus, Clear;
 		public Vector3 From;
 		public float Together;
-		public float MeanPath, LossLow, LossHigh, Unused;
+		public float MeanPath, LossLow, LossHigh;
+		public uint Route; // the way the first of it comes from (RouteDir), not its echoes off what is near the ear
+
+		/// Route as a unit vector (rcgi_rta.comp sound_unpack_dir).
+		public readonly Vector3 RouteDir
+		{
+			get
+			{
+				var n = new Vector3((short)(Route & 0xffff) / 32767f, (short)(Route >> 16) / 32767f, 0f);
+				n.X = Mathf.Max(n.X, -1f);
+				n.Y = Mathf.Max(n.Y, -1f);
+				n.Z = 1f - Mathf.Abs(n.X) - Mathf.Abs(n.Y);
+				float f = Mathf.Max(-n.Z, 0f);
+				n.X += n.X >= 0f ? -f : f;
+				n.Y += n.Y >= 0f ? -f : f;
+				return n.LengthSquared() > 1e-12f ? n.Normalized() : Vector3.Zero;
+			}
+		}
 	}
 
 	private static readonly ConcurrentQueue<Batch> Answers = new();

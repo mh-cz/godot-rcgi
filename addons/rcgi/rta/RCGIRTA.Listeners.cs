@@ -17,7 +17,7 @@ public partial class RCGIRTA
 	private sealed class Pair
 	{
 		public uint Start;     // the player's AudioStreamPlayer3DRTA.Starts when it came near
-		public bool Heard;     // told already
+		public bool Told;      // told already
 		public bool Asking;    // a trace on the way
 		public double Next;    // when to trace again, too quiet so far
 		public bool Checked;   // traced once already (and too quiet)
@@ -39,7 +39,7 @@ public partial class RCGIRTA
 				Vector3 from = p.GlobalPosition;
 				foreach (AudioListener3DRTA l in _listeners)
 				{
-					if (!l.Listening || !l.IsInsideTree() || !l.Takes(p))
+					if (!l.Listening || !l.Wanted || !l.IsInsideTree() || !l.Takes(p))
 						continue;
 					float far = from.DistanceTo(l.GlobalPosition);
 					// (quieter than it wants even with nothing in the way: not near)
@@ -49,7 +49,7 @@ public partial class RCGIRTA
 					if (!_pairs.TryGetValue(key, out Pair pair) || pair.Start != p.Starts)
 						_pairs[key] = pair = new Pair { Start = p.Starts, Next = _now };
 					pair.Seen = _frame;
-					if (!pair.Heard && !pair.Asking && _now >= pair.Next)
+					if (!pair.Told && !pair.Asking && _now >= pair.Next)
 						Check(l, p, pair, key);
 				}
 			}
@@ -72,7 +72,7 @@ public partial class RCGIRTA
 				return; // went out of hearing, stopped or started again meanwhile
 			if (h.LevelDb >= l.MinLevelDb)
 			{
-				pair.Heard = true;
+				pair.Told = true;
 				l.Tell(h);
 			}
 			else
