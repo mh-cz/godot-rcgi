@@ -8,106 +8,190 @@ This addon evolves as I keep working with it
 <img width="1748" height="1178" alt="Snímek obrazovky_20261211_230003" src="https://github.com/user-attachments/assets/392f4fb5-a9a3-4eb6-b941-f2296f3edec9" />  
 <img width="1748" height="1178" alt="Snímek obrazovky_20261211_225940" src="https://github.com/user-attachments/assets/f9272746-7d22-427d-b2b2-9d817b62974c" />  
   
-### How it works
+## What this addon does
 
-RCGI uses **volumes** and light probes in your level. Either place the volumes by hand or switch to a **Camera Volume** that will create a shifting volume around your camera automatically. Each probe looks around and records how much light reaches it from every direction. The probes are arranged in layers called **cascades**: close detail is captured finely and far-away light more coarsely. That is what keeps it fast. Surfaces then read the light from the nearest probes.
+This addon has two parts:
 
-## Requirements
+1. **Global illumination (GI).** Light bounces off walls, floors and objects, and lights up other places. For example, sunlight hits a red wall, and the floor next to it becomes a little red. Rooms without a lamp still get some light through the door.
+2. **Raytraced audio.** Sound travels through your level like in real life. Walls make sounds quieter and less clear (muffled). You hear a sound from another room through the door. Every room has its own echo.
 
-- Godot 4 or Redot, the **.NET / C#** MONO version
-- **.NET 8** or newer (the code uses C# 12)
-- The **Forward+** renderer. Mobile and Compatibility are not supported.
+Both parts work in C# projects only.
 
-## Installation
+## Words in this guide
 
-1. Download this repository (**Code → Download ZIP**) or clone it with git.
-2. Copy the `addons/rcgi` folder into your own project, so that you end up with:
+| Word | What it means |
+|------|---------------|
+| **GI** | Global illumination: light that bounces from surface to surface. |
+| **RCGI** | The name of this addon, and the name of its main node. |
+| **Volume** | A box in your level. RCGI makes GI only inside volumes. |
+| **Probe** | A point in a volume. It measures how much light comes to it from every direction. |
+| **Cascade** | A layer of probes. Near the camera, probes are close together (more detail). Far away, they are far apart (less detail, faster). |
+| **RTA** | Raytraced audio. Class names that end with `RTA` belong to this part. |
+| **Muffled** | A sound behind a wall: quieter, with less high sound (treble). |
+| **dB (decibel)** | How loud a sound is. 0 dB is very loud. Smaller numbers are quieter: −20 dB is quieter, −60 dB is very quiet. |
+| **Node group** | A name you give to a node in the **Node → Groups** tab of the editor. |
+| **Metadata** | A value you add to a node, mesh or material at the bottom of the inspector (**Add Metadata**). |
+| **Event** | A C# event. You connect a method with `+=`, and the addon calls your method when something happens. |
+
+## How the GI works
+
+1. RCGI places **probes** inside **volumes**. You can place the volumes yourself. Or you can use a **Camera Volume**: one volume that moves with the camera.
+2. Every probe looks in all directions and measures the light that comes to it.
+3. The probes are in layers (**cascades**). Close to the camera, there are many probes. Far away, there are few. This keeps it fast.
+4. Every surface takes its light from the probes near it.
+
+## What you need
+
+- Godot 4 or Redot, the **.NET** version (also called C# or Mono).
+- **.NET 8** or newer.
+- The **Forward+** renderer. The Mobile and Compatibility renderers do not work.
+
+## Install
+
+1. Download this repository: click **Code → Download ZIP**. Or clone it with git.
+2. Copy the `addons/rcgi` folder into your project. The path must be:
    ```
    res://addons/rcgi/
    ```
-3. If your project has no C# solution yet, create one: **Project → Tools → C# → Create C# solution**.
-4. Build the project (the hammer icon at the top right of the editor).
-5. Turn the plugin on: **Project → Project Settings → Plugins → Radiance Cascades GI → Enable**.
+3. Does your project have a C# solution? If not, create one: **Project → Tools → C# → Create C# solution**.
+4. Build the project. Click the hammer icon in the top right corner of the editor.
+5. Turn on the plugin: **Project → Project Settings → Plugins → Radiance Cascades GI → Enable**.
 
 > [!IMPORTANT]
-> Do not skip step 5. Without the plugin, the GI shaders are left out when you export your game, and the exported game will have no GI.
+> Do not skip step 5. Without the plugin, the exported game has no GI.
 
-## Quick start
+## Start
 
 1. Open your level scene.
-2. Add an **RCGI** node next to your level (**Add Node** → search for `RCGI`). RCGI lights everything that sits next to it or below it in the scene tree.
-3. Press **Play**. That is all you need to do. RCGI automatically:
-   - uses the first `DirectionalLight3D` as the sun
-   - takes the sky colours from the first `WorldEnvironment`
-   - covers the whole level with GI
-4. Select the RCGI node and choose a **Quality**: Low, Medium, High or Ultra. Every other setting has a tooltip; hover over it to see what it does.
-5. To see the GI inside the editor, turn on the **RCGI preview** button in the 3D view toolbar.
+2. Add an **RCGI** node. Click **Add Node** and search for `RCGI`. Put it next to your level in the scene tree. RCGI lights all nodes that are next to it or below it.
+3. Click **Play**. That is all. RCGI does these things by itself:
+   - It uses the first `DirectionalLight3D` as the sun.
+   - It takes the sky colours from the first `WorldEnvironment`.
+   - It puts GI in the whole level.
+4. Select the RCGI node. Choose a **Quality**: Low, Medium, High or Ultra.
+5. Every setting has a help text. Move the mouse over a setting to read it.
+6. To see the GI in the editor, click the **RCGI preview** button in the toolbar of the 3D view.
 
-## Tips
+## Settings for your level
 
-- **Materials:** any material works, including your own shaders. See [Materials](#materials) below.
-- **Indoor levels:** select the RCGI node and press **Generate GI volumes**. This creates one volume (a box) for each room, which gives better detail where it matters. You can drag the box faces in the 3D view to resize them. Hold <kbd>Ctrl</kbd> to snap.
-- **Big open worlds:** set **Volume Setup** to **Camera Volume**. The GI then follows the camera, so it stays fast however big the world is.
-- **Glass:** glass and other see-through materials let coloured light pass through. For example, red glass gives red light.
-- **Cache:** RCGI caches its loading work in `user://rcgi_cache`, so a level starts faster the second time. You can delete that folder at any time to clear the cache.
+| Your level | What to do |
+|------------|------------|
+| **Rooms and corridors** (indoor) | Select the RCGI node and click **Generate GI volumes**. RCGI makes one volume (box) for every room. This gives more detail. To change the size of a box, drag its sides in the 3D view. Hold <kbd>Ctrl</kbd> to snap. |
+| **Big open world** | Set **Volume Setup** to **Camera Volume**. The GI moves with the camera. It stays fast in a world of any size. |
+
+More things to know:
+
+- **Glass:** light goes through glass and other see-through materials, and takes their colour. Red glass makes red light.
+- **Cache:** RCGI saves some work in the folder `user://rcgi_cache`. The level loads faster the next time. You can delete this folder at any time.
 
 ### Node groups
 
-| Group | What it does |
-|-------|--------------|
-| `rcgi_ignore`  | Leaves this object out of the GI (first-person arms, HUD items) |
-| `rcgi_dynamic` | Put this on lights that move (flashlights) |
-| `rcgi_terrain` | Put this on ground meshes (faster and uses less memory) |
-| `rcgi`         | Includes an object that is outside the level |
+Put a node in one of these groups to change how RCGI uses it:
+
+| Group | Use it for |
+|-------|------------|
+| `rcgi_ignore`  | Objects that must not be in the GI. For example, first-person arms or HUD objects. |
+| `rcgi_dynamic` | Lights that move. For example, a flashlight. |
+| `rcgi_terrain` | Ground meshes. This is faster and uses less memory. |
+| `rcgi`         | Objects that are not below the RCGI node, but must be in the GI. |
 
 ## Materials
 
-Your materials keep their look. When the game starts, RCGI gives every mesh a copy of its material that also receives the GI.
+Your materials look the same as before. When the game starts, RCGI makes a copy of the material of every mesh. The copy also gets the GI.
 
-- **`StandardMaterial3D` / `ORMMaterial3D`:** RCGI takes the shader Godot itself makes for the material and adds the GI to it, so every feature works as usual (triplanar, detail, ORM, rim...). Changes you make to a material while the game runs carry over.
-- **Your own shaders** (`ShaderMaterial`, spatial): RCGI adds the GI to a copy of your shader. A few kinds of shader are left as they are, without GI: ones that `return` early in `fragment()`, ones that write `IRRADIANCE` or `RADIANCE` themselves, and ones that `#include` a file by a relative path.
-- **Unshaded shaders** and materials with the metadata `rcgi_ignore` set to `true` are left alone.
+| Material | What RCGI does |
+|----------|----------------|
+| `StandardMaterial3D`, `ORMMaterial3D` | Adds the GI. All features work as usual (triplanar, detail, ORM, rim and others). If you change the material while the game runs, the copy changes too. |
+| Your own shader (`ShaderMaterial`, spatial) | Adds the GI to a copy of your shader. |
+| Unshaded shaders | Nothing. No GI. |
+| A material with the metadata `rcgi_ignore` = `true` | Nothing. No GI. |
 
-You can also add the GI to your shader yourself. RCGI then uses it as it is:
+RCGI cannot add the GI to these shaders. They stay the same, without GI:
+
+- Shaders with a `return` in `fragment()` before the end.
+- Shaders that write `IRRADIANCE` or `RADIANCE`.
+- Shaders that `#include` a file with a relative path.
+
+### Add the GI to your shader yourself
+
+You can also add the GI to your shader yourself. Then RCGI uses your shader as it is:
 
 ```glsl
 shader_type spatial;
-#define RCGI_LIGHT        // optional: contact shadows (leave it out if your shader has its own light())
+#define RCGI_LIGHT        // optional: contact shadows. Remove this line if your shader has its own light().
 #define RCGI_ALPHA_BLEND  // only if your shader is alpha-blended
 #include "res://addons/rcgi/core/rcgi_gi.gdshaderinc"
 
 void fragment() {
 	ALBEDO = vec3(0.8);
-	RCGI_APPLY;           // the last line of fragment()
+	RCGI_APPLY;           // this must be the last line of fragment()
 }
 ```
 
-Light bounces off your own shaders in their colour. RCGI finds it in a uniform called `albedo`, `albedo_color`, `color` or `texture_albedo`, for example. If yours is named differently, set the metadata `rcgi_albedo` (a Color) on the material. To make a shader light up the room, set `rcgi_emission` (a Color) and `rcgi_emission_energy`.
+### Colour and light from your shader
 
-Both features can be switched off on the RCGI node: **Engine Material Code** and **Custom Shaders**.
+Light that bounces off a surface takes the colour of the surface. RCGI looks for the colour in a shader uniform with one of these names: `albedo`, `albedo_color`, `color`, `texture_albedo` and similar names.
+
+| Metadata on the material | Type | What it does |
+|--------------------------|------|--------------|
+| `rcgi_albedo` | Color | The colour of the surface. Use it when your uniform has a different name. |
+| `rcgi_emission` | Color | The surface gives light in this colour. It lights up the room. |
+| `rcgi_emission_energy` | float | How strong this light is. |
+
+You can turn off both features on the RCGI node: **Engine Material Code** (for `StandardMaterial3D`) and **Custom Shaders** (for your own shaders).
 
 ## Raytraced audio
 
-RCGI can also trace sound through your level, using the same scene as the GI. Use an **`AudioStreamPlayer3DRTA`** node (RTA: raytraced audio) instead of `AudioStreamPlayer3D`. It works the same way, and the RCGI node does the rest:
+RCGI can also trace sound through your level.
 
-- Walls and closed doors muffle the sound, depending on what they are made of and how thick they are. Bass gets through best.
-- Around a corner, you hear the sound coming from the doorway, not through the wall.
-- Every room has its own echo, and a sound in another room keeps the echo of its room.
+### How to use it
 
-What a surface does to sound comes from its material: see-through is glass, metallic is metal, otherwise it goes by the name of the material or its texture (wood, metal, rock, dirt, cloth...), and everything else is concrete. To choose it yourself, set the metadata `sound_material` (`concrete`, `rock`, `wood`, `metal`, `glass`, `dirt` or `cloth`) on the material, the mesh, or any node above it.
+Use an **`AudioStreamPlayer3DRTA`** node instead of an `AudioStreamPlayer3D`. It works the same way. You need an RCGI node in the scene. Then:
 
-The settings are in the **Audio** group of the RCGI node:
-- **Audio Ray Quality** (Low to Ultra): how many rays trace each sound. High sounds almost the same as Ultra. Low is for weak GPUs.
-- **Audio Ray Spread Frames**: with many sounds playing, they take turns being traced. Higher is cheaper, but changes (a door shutting) are heard a little later.
-- **Audio Echo Strength**: makes every room's echo louder or quieter (1 = as the room makes it, 0 = no echo). Short echoes in small or open places come out quiet, so raise it if you want to hear more of them.
+- Walls and closed doors make the sound quieter and muffled. Thick walls do this more. Bass (low sound) goes through walls best.
+- If a sound is around a corner, you hear it from the door, not through the wall.
+- Every room has its own echo. A sound in another room keeps the echo of that room.
 
-Switch it on or off with **Raytraced Audio**. It works even with **Gi Enabled** off. Without an RCGI node, an `AudioStreamPlayer3DRTA` plays like a normal 3D sound. The sound is heard from the current `AudioListener3D`, or from the camera if there is none.
+More details:
 
-### NPCs that hear
+- Turn it on or off with the **Raytraced Audio** setting on the RCGI node.
+- It works when **Gi Enabled** is off, too.
+- Without an RCGI node, an `AudioStreamPlayer3DRTA` plays like a normal 3D sound.
+- You hear the sound at the current `AudioListener3D`. If there is none, you hear it at the camera.
 
-The easiest way is an **`AudioListener3DRTA`** node on the NPC's head. It tells you when a sound it listens for is heard there: when the sound starts playing nearby, or when it's already playing and the NPC (or the sound) comes close enough.
+### Sound materials
 
-A guard that hears the player:
+The material of a surface changes what happens to sound. RCGI chooses the sound material like this:
+
+1. See-through material → **glass**
+2. Metallic material → **metal**
+3. The name of the material or its texture contains a word like wood, metal, rock, dirt or cloth → that material
+4. Everything else → **concrete**
+
+To choose the sound material yourself, add the metadata `sound_material` with one of these values: `concrete`, `rock`, `wood`, `metal`, `glass`, `dirt`, `cloth`. You can add it to the material, to the mesh, or to any node above the mesh.
+
+### Audio settings
+
+These settings are in the **Audio** group of the RCGI node:
+
+| Setting | What it does |
+|---------|--------------|
+| **Audio Ray Quality** | How many rays trace each sound (Low to Ultra). High sounds almost the same as Ultra. Use Low for weak graphics cards. |
+| **Audio Ray Spread Frames** | When many sounds play, RCGI traces only some of them in each frame. A higher number is faster. But changes (for example, a door closes) come a little later. |
+| **Audio Echo Strength** | Makes the echo of every room louder or quieter. 1 = normal echo. 0 = no echo. Small rooms and open places have a short, quiet echo. Make this number higher if you want to hear more echo. |
+
+## NPCs that hear
+
+An NPC can react to sounds. For example, a guard can hear the player.
+
+### The easy way: AudioListener3DRTA
+
+Add an **`AudioListener3DRTA`** node to the head of the NPC. It tells you when the NPC hears a sound. This happens when:
+
+- a sound starts to play near the NPC, or
+- a sound already plays, and the NPC comes near it (or the sound comes near the NPC).
+
+Example: a guard that hears the player.
 
 ```csharp
 public partial class Guard : CharacterBody3D
@@ -118,7 +202,9 @@ public partial class Guard : CharacterBody3D
 
     public override void _Ready()
     {
-        // At head height; only what's in the "player_noise" group, at -45 dB or louder there.
+        // The ear is at head height (1.6 m).
+        // It hears only sounds in the node group "player_noise".
+        // A sound must be -45 dB or louder at the ear.
         ear = new AudioListener3DRTA
         {
             Position = new Vector3(0f, 1.6f, 0f),
@@ -127,46 +213,104 @@ public partial class Guard : CharacterBody3D
             MinLevelDb = -45f,
         };
         AddChild(ear);
+
+        // Call OnAudioDetected when the guard hears a sound.
         ear.AudioDetected += OnAudioDetected;
     }
 
     void OnAudioDetected(RTAHeardData h)
     {
-        // Nothing in between: look at the sound. Otherwise look the way it came (the doorway)
-        look_at = h.Clear ? h.Player.GlobalPosition : ear.GlobalPosition + h.From * 3f;
+        // Nothing between the guard and the sound: look at the sound.
+        // Something is between them: look where the sound comes from (for example, the door).
+        if (h.Clear)
+            look_at = h.Player.GlobalPosition;
+        else
+            look_at = ear.GlobalPosition + h.From * 3f;
 
+        // Loud and clear: go and check.
         if (h.LevelDb > -25f && h.Muffled < 0.4f)
-            alert = true;  // loud and clear. Go check it out
+            alert = true;
     }
 }
 ```
 
-You can also add the `AudioListener3DRTA` in the editor, set it up in the inspector and only subscribe in `_Ready`. If the listener can outlive the script that subscribed, unsubscribe with `-=` in `_ExitTree`.
+You can also add the `AudioListener3DRTA` in the editor and change its settings in the inspector. Then in your script, only connect the events in `_Ready`.
 
-In the inspector:
-- **Filter**: listen to every sound, or only to a node group (in **Group Name**), a metadata (in **Meta Name**), a stream file name (in **Match**), or only the sounds you list in **Specific Stream Players**. The inspector only shows the setting for the filter you picked.
-- **Min Level Db**: how loud the sound has to be at the NPC.
-- **Recheck Interval**: a sound behind a closed door that's too quiet is checked again this often while it plays, so the NPC hears it when the door opens.
-- **Traced Data Update Interval** (0 = off, 0.1 to 1 s): keeps checking a sound it heard while it plays, see below. It's off (0) by default. Any other value is kept between 0.1 and 1 s (0.05 becomes 0.1, 3 becomes 1).
-- **Output**: makes this the place you hear the game from instead of the camera, for example to listen through an NPC or a security camera. Only one at a time.
+> [!NOTE]
+> Is it possible that the listener stays in the scene after your script is removed? Then disconnect the events with `-=` in `_ExitTree`.
 
-Nothing is traced while no sound is near a listener, so it's cheap to have many. Each sound is reported once, and again only when it starts again or comes back after going out of hearing. The `RTAHeardData` you get is not refreshed after that: if a door closes while the sound plays, the listener doesn't tell you, unless you set **Traced Data Update Interval**.
+### Listener settings
 
-When a sound it told you about stops, goes out of range, or is removed from the scene or freed, you get `AudioLost` once. If it was removed or freed, `AudioLost` comes right away, so you can still read `h.Player`.
+| Setting | What it does |
+|---------|--------------|
+| **Filter** | Which sounds the NPC listens to. See the table below. |
+| **Min Level Db** | How loud a sound must be at the NPC. Quieter sounds are not heard. |
+| **Recheck Interval** | A sound that is too quiet (for example, behind a closed door) is checked again after this many seconds. So the NPC hears it when the door opens. |
+| **Traced Data Update Interval** | 0 = off (this is the default). Otherwise, the NPC checks a sound again every 0.1 to 1 seconds while it hears it. See [Know if the NPC still hears a sound](#know-if-the-npc-still-hears-a-sound). |
+| **Output** | You hear the game from this listener, not from the camera. For example, to listen through an NPC or a security camera. Only one listener can do this at a time. |
 
-To know whether the NPC still hears a sound, set **Traced Data Update Interval**. While the sound plays, the listener checks it again that often and tells you how it hears it now with `AudioTracedDataUpdated` (a door opened or closed, the sound or the NPC moved). When it gets too quiet to hear, you also get `AudioLost`. When it's heard again, you get `AudioDetected` again.
+The **Filter** setting:
+
+| Filter | The NPC hears | Also set |
+|--------|---------------|----------|
+| **All** | every sound | — |
+| **Group** | sounds in a node group | **Group Name** |
+| **Meta** | sounds with a metadata | **Meta Name** |
+| **Stream Name** | sounds that play a file with this name (for example `glass_break`) | **Match** |
+| **Specific Stream Players** | only the sound nodes in a list | **Specific Stream Players** |
+
+The inspector shows only the setting for the filter you choose.
+
+### Events
+
+| Event | When it comes |
+|-------|---------------|
+| `AudioDetected` | The NPC starts to hear a sound. |
+| `AudioTracedDataUpdated` | The NPC still hears the sound. It comes every **Traced Data Update Interval** seconds. Only when the interval is not 0. |
+| `AudioLost` | The NPC does not hear the sound any more. |
+
+All events give you an `RTAHeardData` (see [What you know about a sound](#what-you-know-about-a-sound)).
+
+`AudioLost` comes once, when a sound that the NPC heard:
+
+- stops playing, or
+- is too far away, or
+- is removed from the scene or freed. Then `AudioLost` comes at once, so you can still use `h.Player`.
+
+In `AudioLost`, only `h.Player` has a value. All other values are zero.
+
+Many listeners are not a problem. When no sound is near a listener, RCGI traces nothing for it.
+
+### Know if the NPC still hears a sound
+
+When **Traced Data Update Interval** is **0** (off):
+
+- You get `AudioDetected` once for every sound.
+- The `RTAHeardData` does not change after that. For example, if a door closes, you do not get new data.
+- The sound is checked again only when it starts again, or when it comes near again.
+- `AudioTracedDataUpdated` never comes.
+- `AudioLost` comes when the sound stops, is too far away, or is removed. It does not come when the sound only becomes too quiet.
+
+When **Traced Data Update Interval** is **0.1 to 1** seconds:
+
+- While the sound plays, the listener checks it again at this interval.
+- You get the new data with `AudioTracedDataUpdated`. For example, when a door opens or closes, or when the sound or the NPC moves.
+- When the sound becomes too quiet, you get `AudioLost`.
+- When the NPC hears it again, you get `AudioDetected` again.
+
+Numbers outside 0.1 to 1 change to the nearest one: 0.05 becomes 0.1, and 3 becomes 1.
 
 ```csharp
 listener.TracedDataUpdateInterval = 0.25f;
-listener.AudioTracedDataUpdated += h => TurnTo(h.From);      // every 0.25 s while it's heard
-listener.AudioLost += h => StopLooking(h.Player);      // heard no more (only Player is set, the rest is zero)
+listener.AudioTracedDataUpdated += h => TurnTo(h.From);   // every 0.25 s while the NPC hears the sound
+listener.AudioLost += h => StopLooking(h.Player);         // the NPC does not hear it any more
 ```
 
-When it's 0 (off), you get `AudioDetected` once per sound, and that sound isn't checked again until it starts again or comes back into range. `AudioTracedDataUpdated` never comes. `AudioLost` still comes when the sound stops, goes out of range or is removed or freed, but not when it just gets too quiet.
+Every check costs some work for the graphics card. Use it only on listeners that need it.
 
-Each check costs a trace, so use it only on listeners that need it.
+### Ask yourself: RCGIRTA.Hear
 
-You can also ask yourself, when something makes a noise:
+You can also ask at any time: "What sounds can you hear at this place?"
 
 ```csharp
 RCGIRTA.HearByName(npc.GlobalPosition, "glass_break", group =>
@@ -176,25 +320,74 @@ RCGIRTA.HearByName(npc.GlobalPosition, "glass_break", group =>
 });
 ```
 
-`RCGIRTA.Hear` asks for every playing sound, `HearByGroup`, `HearByMeta`, `HearByName` and `HearByPlayer` only for some. You get an `RTAGroup` a couple of frames later, which you can go through with `foreach`, pick from (`GetLoudest`, `GetNearest`...), sort (`SortByLoudness`, `SortByDistance`...) or filter (`LouderThan`, `SameRoom`, `ClearOnly`...).
+| Method | It asks about |
+|--------|---------------|
+| `RCGIRTA.Hear` | every sound that plays |
+| `RCGIRTA.HearByGroup` | sounds in a node group |
+| `RCGIRTA.HearByMeta` | sounds with a metadata |
+| `RCGIRTA.HearByName` | sounds that play a file with this name |
+| `RCGIRTA.HearByPlayer` | one sound node |
 
-For each sound you get the node (`Player`), how loud it is at that place (`LevelDb`), how much bass and treble get through (`Low`, `High`, 0 to 1, not counting distance), how muffled it sounds (`Muffled`, 0 to 1), whether nothing is in the way (`Clear`), whether it's in another room (`Apart`), and which way it comes from (`From`: the doorway, when it's in another room).
+The answer is not instant. After a few frames, RCGI calls your method with an `RTAGroup`. With an `RTAGroup` you can:
 
-## Demo
+- go through all sounds with `foreach`
+- pick one: `GetLoudest`, `GetNearest`
+- sort: `SortByLoudness`, `SortByDistance`, `SortByMuffled`
+- keep only some: `LouderThan`, `SameRoom`, `ClearOnly`
 
-Open `addons/rcgi/demo/rcgi_demo.tscn` and press **Run Current Scene** (F6). It's a small sunlit hall with a back room behind a door, music playing in it, and a head that listens.
+### What you know about a sound
 
-- **WASD** fly, **Q / E** down / up, **Shift** faster, hold **right mouse** to look around
-- **G** GI on / off, **V** show only the GI
-- **R** raytraced audio on / off: listen to the music through the closed door, then open it
-- **F** open / close the door, **L** the lamp in the back room, **M** the music
-- **Z / X** turn the sun, **Y / C** lower / raise it
-- **Left mouse** clap: the head in the hall turns to you and shows how loud and how muffled it heard it
+`RTAHeardData` has these values:
 
-The head in the hall listens with an `AudioListener3DRTA` (`demo/RCGIDemoEar.cs`) with **Traced Data Update Interval** set to 0.25 s. It looks at the music while it hears it clearly: open the door and it turns to the radio, close the door or stop the music and it looks away.
+| Value | What it means |
+|-------|---------------|
+| `Player` | The sound node (`AudioStreamPlayer3DRTA`). |
+| `LevelDb` | How loud the sound is at this place, in dB. |
+| `Muffled` | How muffled the sound is. 0 = clear, 1 = very muffled. |
+| `Low`, `High` | How much bass and treble come through, from 0 to 1. Distance is not part of this number. |
+| `Clear` | `true` when nothing is between the sound and this place. |
+| `Apart` | 0 = the sound is in the same room. 1 = in another room. |
+| `From` | The direction the sound comes from. If the sound is in another room, this points to the door. |
+| `Distance` | The distance to the sound, in metres. |
 
-You can delete the `demo` folder when you don't need it.
+## Try the demo
 
-## Moving the addon
+The addon has a small demo scene.
 
-If you want to put the addon somewhere other than `addons/rcgi`, change `RCGIPaths.Root` and the `#include` lines in `core/rcgi_surface.gdshader`, `core/rcgi_surface.gdshaderinc` and `core/rcgi_gi.gdshaderinc`.
+1. Open `addons/rcgi/demo/rcgi_demo.tscn`.
+2. Press **F6** (Run Current Scene).
+
+In the demo there is a hall with sunlight, and a back room behind a door. Music plays in the back room. A head in the hall listens to sounds.
+
+| Key | What it does |
+|-----|--------------|
+| **W A S D** | Fly |
+| **Q / E** | Fly down / up |
+| **Shift** | Fly faster |
+| **Right mouse** (hold) | Look around |
+| **G** | GI on / off |
+| **V** | Show only the GI |
+| **R** | Raytraced audio on / off |
+| **F** | Open / close the door |
+| **L** | Lamp in the back room on / off |
+| **M** | Music on / off |
+| **Z / X** | Turn the sun |
+| **Y / C** | Move the sun down / up |
+| **Left mouse** | Clap |
+
+Things to try:
+
+- Close the door and listen to the music. Then open the door. The music is louder and clearer.
+- Open the door. The head turns to the radio. Close the door or stop the music. The head looks away.
+- Clap. The head turns to you. It shows how loud and how muffled the clap was.
+
+The head uses an `AudioListener3DRTA` (see [NPCs that hear](#npcs-that-hear)). Its code is in `demo/RCGIDemoEar.cs`.
+
+You can delete the `demo` folder when you do not need it.
+
+## Move the addon to a different folder
+
+Do you want the addon in a folder other than `addons/rcgi`? Then change these:
+
+- `RCGIPaths.Root` in the code
+- the `#include` lines in `core/rcgi_surface.gdshader`, `core/rcgi_surface.gdshaderinc` and `core/rcgi_gi.gdshaderinc`
