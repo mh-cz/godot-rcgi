@@ -74,10 +74,13 @@ Both parts work in C# projects only.
 
 ## Settings for your level
 
+> [!TIP]
+> Do you want the GI to just work, without any setup? Select the RCGI node and set **Volume Setup** to **Camera Volume**. It works in every level: indoor, outdoor, small or big.
+
 | Your level | What to do |
 |------------|------------|
 | **Rooms and corridors** (indoor) | Select the RCGI node and click **Generate GI volumes**. RCGI makes one volume (box) for every room. This gives more detail. To change the size of a box, drag its sides in the 3D view. Hold <kbd>Ctrl</kbd> to snap. |
-| **Big open world** | Set **Volume Setup** to **Camera Volume**. The GI moves with the camera. It stays fast in a world of any size. |
+| **Big open world**, or you do not want to set anything up | Set **Volume Setup** to **Camera Volume**. The GI moves with the camera. It stays fast in a world of any size. |
 
 More things to know:
 
