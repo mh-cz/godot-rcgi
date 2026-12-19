@@ -301,10 +301,9 @@ When **Traced Data Update Interval** is **0.1 to 1** seconds:
 - When the sound becomes too quiet, you get `AudioLost`.
 - When the NPC hears it again, you get `AudioDetected` again.
 
-Numbers outside 0.1 to 1 change to the nearest one: 0.05 becomes 0.1, and 3 becomes 1.
-
 ```csharp
 listener.TracedDataUpdateInterval = 0.25f;
+listener.AudioDetected += h => TurnTo(h.From);            // the NPC starts to hear the sound
 listener.AudioTracedDataUpdated += h => TurnTo(h.From);   // every 0.25 s while the NPC hears the sound
 listener.AudioLost += h => StopLooking(h.Player);         // the NPC does not hear it any more
 ```
