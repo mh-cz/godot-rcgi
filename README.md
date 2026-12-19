@@ -54,7 +54,7 @@ Open `addons/rcgi/demo/rcgi_demo.tscn` and press **Run Current Scene** (F6). It'
 - **Z / X** turn the sun, **Y / C** lower / raise it
 - **Left mouse** clap: the head in the hall turns to you and shows how loud and how muffled it heard it
 
-The head in the hall listens with an `AudioListener3DRTA` (`demo/RCGIDemoEar.cs`). It looks at the music while it hears it clearly: open the door and it turns to the radio, close the door or stop the music and it looks away.
+The head in the hall listens with an `AudioListener3DRTA` (`demo/RCGIDemoEar.cs`) with **Traced Data Update Interval** set to 0.25 s. It looks at the music while it hears it clearly: open the door and it turns to the radio, close the door or stop the music and it looks away.
 
 You can delete the `demo` folder when you don't need it.
 
@@ -165,9 +165,11 @@ In the inspector:
 - **Traced Data Update Interval** (0 = off, 0.1 to 1 s): keeps checking a sound it heard while it plays, see below.
 - **Output**: makes this the place you hear the game from instead of the camera, for example to listen through an NPC or a security camera. Only one at a time.
 
-Nothing is traced while no sound is near a listener, so it's cheap to have many. Each sound is reported once, and again only when it starts again or comes back after going out of hearing.
+Nothing is traced while no sound is near a listener, so it's cheap to have many. Each sound is reported once, and again only when it starts again or comes back after going out of hearing. The `RTAHeardData` you get is not refreshed after that: if a door closes while the sound plays, the listener doesn't tell you, unless you set **Traced Data Update Interval**.
 
-To know whether the NPC still hears a sound, set **Traced Data Update Interval**. While the sound plays, the listener checks it again that often and tells you how it hears it now (a door opened or closed). When it can't hear it anymore (too quiet, stopped, out of range, removed from the scene or freed), you get `AudioLost` once. If the sound was removed or freed, `AudioLost` comes right away, so you can still read `h.Player`. When it's heard again, you get `AudioDetected` again.
+When a sound it told you about stops, goes out of range, or is removed from the scene or freed, you get `AudioLost` once. If it was removed or freed, `AudioLost` comes right away, so you can still read `h.Player`.
+
+To know whether the NPC still hears a sound, set **Traced Data Update Interval**. While the sound plays, the listener checks it again that often and tells you how it hears it now with `AudioTracedDataUpdated` (a door opened or closed, the sound or the NPC moved). When it gets too quiet to hear, you also get `AudioLost`. When it's heard again, you get `AudioDetected` again.
 
 ```csharp
 listener.TracedDataUpdateInterval = 0.25f;
