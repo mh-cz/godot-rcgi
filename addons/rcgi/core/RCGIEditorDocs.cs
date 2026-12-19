@@ -20,22 +20,30 @@ public static class RCGIEditorDocs
 {
 	private static readonly Dictionary<string, (ulong Modified, Dictionary<string, string> Docs)> _cache = [];
 
-	public static string Describe(GodotObject obj, StringName property)
+	public static string Describe(GodotObject obj, StringName property) => Describe(obj, property, null);
+
+	/// The same, and for properties the script doesn't declare (inherited from an engine class), the text in `notes`
+	/// (keyed by the property's inspector name, snake_case). It goes above the engine's own description.
+	public static string Describe(GodotObject obj, StringName property, IReadOnlyDictionary<string, string> notes)
 	{
 		if (!Engine.IsEditorHint() || obj == null)
 			return "";
 		string name = property;
 		if (!IsHovered(name))
 			return "";
-		if (obj.GetScript().AsGodotObject() is not Script script || string.IsNullOrEmpty(script.ResourcePath))
-			return "";
-		Dictionary<string, string> docs = Load(script.ResourcePath);
-		if (docs == null || !docs.TryGetValue(name, out string text) || text.Length == 0)
+		string text = null;
+		if (notes != null && notes.TryGetValue(name, out string note))
+			text = Escape(note);
+		else if (obj.GetScript().AsGodotObject() is Script script && !string.IsNullOrEmpty(script.ResourcePath))
+			Load(script.ResourcePath)?.TryGetValue(name, out text);
+		if (string.IsNullOrEmpty(text))
 			return "";
 		// The inspector shows it as "[b][color=warning]" + text + "[/color][/b]": close those first and
 		// leave an empty pair for its closing tags.
 		return "[/color][/b]" + text + "[b][color=#00000000]";
 	}
+
+	private static string Escape(string text) => text.Replace("[", "[lb]");
 
 	private static bool IsHovered(string property)
 	{

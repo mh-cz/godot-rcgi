@@ -8,9 +8,42 @@ using Godot;
 // The distance filter is its own, and areas with an audio bus or reverb don't count for it.
 //
 // The node's own playback stays silent: `Playing` and Play()/Stop() here are this class's, which play the voice.
+[Tool] // (only for the inspector tooltips: it does nothing in the editor)
 [GlobalClass]
 public partial class AudioStreamPlayer3DRTA : AudioStreamPlayer3D
 {
+#if TOOLS
+	/// Inspector tooltips: how the raytraced audio treats the AudioStreamPlayer3D settings (see RCGIEditorDocs).
+	public string _get_property_warning(StringName property) => RCGIEditorDocs.Describe(this, property, Notes);
+
+	private const string AtStart = " Changes while it plays take effect the next time it starts.";
+
+	private static readonly System.Collections.Generic.Dictionary<string, string> Notes = new()
+	{
+		["stream"] = "Raytraced audio: the sound to play." + AtStart,
+		["volume_db"] = "Raytraced audio: its volume before distance and what is in the way. Walls, doors and distance make it quieter; changes apply at once.",
+		["unit_size"] = "Raytraced audio: also decides how far off it can be heard at all, and farther than that it isn't traced (costs nothing)." + AtStart,
+		["max_db"] = "Raytraced audio: the loudest it plays; a muffled sound is held a little below 0 dB, or the engine's filter would do nothing." + AtStart,
+		["pitch_scale"] = "Raytraced audio: changes apply at once.",
+		["playing"] = "Raytraced audio: works as usual. It starts a frame or two later, once it is known what is in the way (no moment at full volume through a wall). In C#, Play(), Stop() and Playing of AudioStreamPlayer3DRTA do the same.",
+		["autoplay"] = "Raytraced audio: works as usual (it starts once it is known what is in the way).",
+		["stream_paused"] = "Raytraced audio: changes apply at once.",
+		["max_distance"] = "Raytraced audio: farther than this it isn't heard and isn't traced (costs nothing). 0 = no limit, but then quiet far-off sounds are still traced until they drop below -66 dB." + AtStart,
+		["max_polyphony"] = "Raytraced audio:" + AtStart,
+		["panning_strength"] = "Raytraced audio: lowered when the sound comes from all around (a big echoing room); changes apply at once.",
+		["bus"] = "Raytraced audio: on Master it gets the room's echo (through buses of its own). On any other bus it stays on that bus, without the echo. Read when it starts.",
+		["area_mask"] = "Raytraced audio: ignored. Area3D audio bus and reverb overrides don't apply to it; the echo comes from the traced rooms instead.",
+		["emission_angle_enabled"] = "Raytraced audio: works; it turns along with where the sound seems to come from (the doorway)." + AtStart,
+		["emission_angle_degrees"] = "Raytraced audio:" + AtStart,
+		["emission_angle_filter_attenuation_db"] = "Raytraced audio:" + AtStart,
+		["attenuation_model"] = "Raytraced audio: also decides how far off it can be heard at all (and is traced)." + AtStart,
+		["attenuation_filter_cutoff_hz"] = "Raytraced audio: ignored. The muffling by walls and doors, and the air over distance, set this filter instead.",
+		["attenuation_filter_db"] = "Raytraced audio: ignored. The muffling by walls and doors, and the air over distance, set this filter instead.",
+		["doppler_tracking"] = "Raytraced audio:" + AtStart,
+		["playback_type"] = "Raytraced audio:" + AtStart,
+	};
+#endif
+
 	// The muffling turns down the high frequencies from this one up: the more muffled, the lower it starts.
 	const float CUTOFF_CLEAR = 5000f;
 	const float CUTOFF_MUFFLED = 900f;
@@ -55,7 +88,11 @@ public partial class AudioStreamPlayer3DRTA : AudioStreamPlayer3D
 	internal uint Starts;
 	internal bool WaitedRunning;
 
-	public AudioStreamPlayer3DRTA() => RCGIRTA.Register(this);
+	public AudioStreamPlayer3DRTA()
+	{
+		if (!Engine.IsEditorHint())
+			RCGIRTA.Register(this);
+	}
 
 	public override void _Notification(int what)
 	{
@@ -65,6 +102,8 @@ public partial class AudioStreamPlayer3DRTA : AudioStreamPlayer3D
 
 	public override void _Ready()
 	{
+		if (Engine.IsEditorHint())
+			return;
 		for (Node n = GetParent(); n != null && Owner3D == 0; n = n.GetParent())
 			if (n is PhysicsBody3D body) Owner3D = RCGI.SoundOwner(body);
 
@@ -77,6 +116,8 @@ public partial class AudioStreamPlayer3DRTA : AudioStreamPlayer3D
 
 	public override void _ExitTree()
 	{
+		if (Engine.IsEditorHint())
+			return;
 		if (IsInstanceValid(RCGIRTA.inst))
 			RCGIRTA.inst.Forget(this); // AudioLost while it is still whole
 		RCGIRTA.inst?.Remove(this);
@@ -85,6 +126,8 @@ public partial class AudioStreamPlayer3DRTA : AudioStreamPlayer3D
 
 	public override void _EnterTree()
 	{
+		if (Engine.IsEditorHint())
+			return;
 		RCGIRTA.Register(this);
 		// back in the tree after being taken out (_Ready only runs once)
 		if (IsNodeReady())

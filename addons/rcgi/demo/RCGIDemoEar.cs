@@ -24,7 +24,7 @@ public partial class RCGIDemoEar : Node3D
 		public double LastClear = double.NegativeInfinity;
 	}
 
-	private readonly System.Collections.Generic.Dictionary<AudioStreamPlayer3DRTA, Sound> _sounds = [];
+	private readonly System.Collections.Generic.Dictionary<AudioStreamPlayer3DRTA, Sound> detectedSounds = [];
 	private float _restYaw;
 
 	private AudioListener3DRTA _ear;
@@ -60,7 +60,7 @@ public partial class RCGIDemoEar : Node3D
 	private void OnAudioDetected(RTAHeardData h)
 	{
 		var s = new Sound { Short = h.Player.Stream is AudioStream stream && stream.GetLength() < Hold };
-		_sounds[h.Player] = s;
+		detectedSounds[h.Player] = s;
 		Update(s, h);
 		_flash = 1f;
 	}
@@ -68,14 +68,14 @@ public partial class RCGIDemoEar : Node3D
 	// How it hears it now (the door opened or shut).
 	private void OnAudioTracedDataUpdated(RTAHeardData h)
 	{
-		if (_sounds.TryGetValue(h.Player, out Sound s))
+		if (detectedSounds.TryGetValue(h.Player, out Sound s))
 			Update(s, h);
 	}
 
 	// Heard no more: stopped, too quiet, gone. A short one is kept for its hold.
 	private void OnAudioLost(RTAHeardData h)
 	{
-		if (_sounds.TryGetValue(h.Player, out Sound s))
+		if (detectedSounds.TryGetValue(h.Player, out Sound s))
 			s.Lost = true;
 	}
 
@@ -92,7 +92,7 @@ public partial class RCGIDemoEar : Node3D
 		double now = Now;
 		Sound best = null;
 		var gone = new System.Collections.Generic.List<AudioStreamPlayer3DRTA>();
-		foreach (var (player, s) in _sounds)
+		foreach (var (player, s) in detectedSounds)
 		{
 			bool held = s.Short && now - s.LastClear <= Hold;
 			if (!IsInstanceValid(player) || (s.Lost && !held))
@@ -105,7 +105,7 @@ public partial class RCGIDemoEar : Node3D
 				best = s;
 		}
 		foreach (var player in gone)
-			_sounds.Remove(player);
+			detectedSounds.Remove(player);
 		return best;
 	}
 

@@ -138,7 +138,7 @@ public partial class Guard : CharacterBody3D
         {
             Position = new Vector3(0f, 1.6f, 0f),
             Filter = AudioListener3DRTA.FilterMode.Group,
-            Match = "player_noise",
+            GroupName = "player_noise",
             MinLevelDb = -45f,
         };
         AddChild(ear);
@@ -159,7 +159,7 @@ public partial class Guard : CharacterBody3D
 You can also add the `AudioListener3DRTA` in the editor, set it up in the inspector and only subscribe in `_Ready`. If the listener can outlive the script that subscribed, unsubscribe with `-=` in `_ExitTree`.
 
 In the inspector:
-- **Filter**: listen to every sound, or only to a group, a metadata, a stream file name (in **Match**), or one **Player**.
+- **Filter**: listen to every sound, or only to a node group (in **Group Name**), a metadata (in **Meta Name**), a stream file name (in **Match**), or only the sounds you list in **Specific Stream Players**. The inspector only shows the setting for the filter you picked.
 - **Min Level Db**: how loud the sound has to be at the NPC.
 - **Recheck Interval**: a sound behind a closed door that's too quiet is checked again this often while it plays, so the NPC hears it when the door opens.
 - **Traced Data Update Interval** (0 = off, 0.1 to 1 s): keeps checking a sound it heard while it plays, see below. It's off (0) by default. Any other value is kept between 0.1 and 1 s (0.05 becomes 0.1, 3 becomes 1).

@@ -232,8 +232,9 @@ listener.AudioDetected += h => TurnTo(h.From);   // h: an RTAHeardData, with Pla
 in the editor: add an `AudioListener3DRTA` child, set it in the inspector, subscribe in `_Ready`. As a child it goes
 with the NPC; one that outlives the subscriber needs `-=` in its `_ExitTree`.
 
-- **Filter**: `All`, `Group`, `Meta`, `StreamName` (the group, metadata or stream file in **Match**) or `Player`
-  (**Player**).
+- **Filter**: `All`, `Group` (the node group in **Group Name**), `Meta` (the metadata in **Meta Name**), `StreamName`
+  (the stream file in **Match**) or `SpecificStreamPlayers` (the players listed in **Specific Stream Players**). The inspector shows only the
+  setting the chosen filter uses.
 - **Min Level Db**: how loud a player must be there (`LevelDb`) to be heard.
 - **Recheck Interval**: how often a player near but too quiet (behind a closed door) is traced again while it plays,
   so the door opening is heard.

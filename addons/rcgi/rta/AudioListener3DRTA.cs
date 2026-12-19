@@ -9,40 +9,70 @@ using System;
 /// heard. Each player is told once a time it starts or comes near; again only after it stops or goes out of
 /// hearing. With TracedDataUpdateInterval set, a player told is traced again that often while it plays: AudioTracedDataUpdated while
 /// it is loud enough, AudioLost once it isn't (or stops, or goes out of hearing).
+[Tool] // (only for the inspector tooltips: it does nothing in the editor)
 [GlobalClass]
 public partial class AudioListener3DRTA : Node3D
 {
+#if TOOLS
+	/// Inspector tooltips from the /// comments above each setting (see RCGIEditorDocs).
+	public string _get_property_warning(StringName property) => RCGIEditorDocs.Describe(this, property);
+#endif
+
 	public enum FilterMode
 	{
 		/// Every player.
 		All,
-		/// The players in the node group Match.
+		/// The players in the node group GroupName.
 		Group,
-		/// The players with the metadata Match.
+		/// The players with the metadata MetaName.
 		Meta,
 		/// The players whose stream is the file Match: "door.ogg", "door" or "res://sfx/door.ogg" (a randomizer or
 		/// playlist when it or a stream in it is).
 		StreamName,
-		/// Only Player.
-		Player,
+		/// Only the ones in SpecificStreamPlayers.
+		SpecificStreamPlayers,
 	}
 
-	/// Which players it listens for.
-	[Export] public FilterMode Filter = FilterMode.All;
-	/// The group, metadata or stream name, with Filter.
+	/// Which AudioStreamPlayer3DRTA nodes it listens for.
+	/// All: every one. Group: the ones in the node group Group Name. Meta: the ones with the metadata Meta Name.
+	/// Stream Name: the ones playing the sound file in Match ("door.ogg", "door" or "res://sfx/door.ogg"; a
+	/// randomizer or playlist counts when it holds that file). Specific Stream Players: only the ones listed in
+	/// Specific Stream Players. The inspector shows only the setting the chosen filter uses.
+	[Export]
+	public FilterMode Filter
+	{
+		get => _filter;
+		set
+		{
+			_filter = value;
+			NotifyPropertyListChanged();
+		}
+	}
+
+	private FilterMode _filter = FilterMode.All;
+
+	/// With Filter Group: the node group the AudioStreamPlayer3DRTA nodes it listens for are in.
+	[Export] public StringName GroupName = "";
+	/// With Filter Meta: the metadata the AudioStreamPlayer3DRTA nodes it listens for have (any value).
+	[Export] public StringName MetaName = "";
+	/// With Filter Stream Name: the sound file the AudioStreamPlayer3DRTA nodes it listens for play: "door.ogg",
+	/// "door" or "res://sfx/door.ogg" (a randomizer or playlist counts when it holds that file).
 	[Export] public string Match = "";
-	/// The player, with Filter Player.
-	[Export] public AudioStreamPlayer3DRTA Player;
-	/// How loud a player must be here to be heard, dB (RTAHeardData.LevelDb: its volume, its fall-off with
-	/// distance and what is in the way).
+	/// With Filter Specific Stream Players: the AudioStreamPlayer3DRTA nodes it listens for.
+	[Export] public AudioStreamPlayer3DRTA[] SpecificStreamPlayers = [];
+	/// How loud a sound must be here to count as heard, in dB: its volume, minus its fall-off with distance and
+	/// what is in the way (RTAHeardData.LevelDb). Quieter sounds are ignored.
 	[Export(PropertyHint.Range, "-66,0,1,suffix:dB")] public float MinLevelDb = -50f;
-	/// A player near but too quiet here (behind a wall) is traced again this often while it plays, seconds.
+	/// A sound that is near but too quiet here (behind a closed door) is checked again this often while it plays,
+	/// in seconds, so the listener notices when the door opens.
 	[Export(PropertyHint.Range, "0.1,5,0.05,or_greater,suffix:s")] public float RecheckInterval = 0.5f;
-	/// Off: hears nothing (and forgets what it heard: a player still playing is heard again when it is back on).
+	/// Off: hears nothing. Sounds it had heard are lost (AudioLost), and ones still playing are heard again when it is
+	/// turned back on.
 	[Export] public bool Listening = true;
-	/// 0 = off. 0.1 to 1: a player heard is traced again this often while it plays, seconds, and AudioTracedDataUpdated says
-	/// how it is heard now (a door opened or closed, either of them moving); AudioLost when it is no longer loud
-	/// enough. Each costs a trace, as a hearing query does.
+	/// 0 = off (default): each sound is told once (AudioDetected), and its data isn't refreshed while it plays.
+	/// 0.1 to 1: a sound it heard is checked again this often while it plays, in seconds: AudioTracedDataUpdated with
+	/// how it is heard now (a door opened or closed, the sound or the listener moved), and AudioLost once it is too
+	/// quiet. Each check costs a trace, like a hearing query.
 	[Export(PropertyHint.Range, "0,1,0.05,suffix:s")]
 	public float TracedDataUpdateInterval
 	{
@@ -52,18 +82,19 @@ public partial class AudioListener3DRTA : Node3D
 
 	private float _tracedDataUpdateInterval;
 
-	/// The game's sound is heard from here: the engine's (through an AudioListener3D of its own, made current) and
-	/// the raytraced audio's (what is in the way, the echo of the room), in place of the camera. One at a time, as
-	/// with the engine's listeners: on takes it from the others, off gives it back to the camera. AudioDetected goes on as
-	/// before. Moving it far at once traces its paths anew: right a moment later.
+	/// The game's sound is heard from here instead of from the camera: both the engine's 3D audio and the raytraced
+	/// audio (what is in the way, the room's echo). For example, to listen through an NPC or a security camera.
+	/// Only one listener at a time: turning it on takes it from the others, turning it off gives it back to the
+	/// camera. Its events keep working either way.
 	[Export]
 	public bool Output
 	{
-		get => IsNodeReady() ? _output != null && IsInsideTree() && GetViewport().GetAudioListener3D() == _output : _wantOutput;
+		// (in the editor: only the setting, nothing is made current there)
+		get => !Engine.IsEditorHint() && IsNodeReady() ? _output != null && IsInsideTree() && GetViewport().GetAudioListener3D() == _output : _wantOutput;
 		set
 		{
 			_wantOutput = value;
-			if (IsNodeReady())
+			if (IsNodeReady() && !Engine.IsEditorHint())
 				SetOutput(value);
 		}
 	}
@@ -93,6 +124,8 @@ public partial class AudioListener3DRTA : Node3D
 
 	public override void _EnterTree()
 	{
+		if (Engine.IsEditorHint())
+			return;
 		Owner3D = 0;
 		for (Node n = GetParent(); n != null && Owner3D == 0; n = n.GetParent())
 			if (n is PhysicsBody3D body) Owner3D = RCGI.SoundOwner(body);
@@ -101,11 +134,15 @@ public partial class AudioListener3DRTA : Node3D
 
 	public override void _Ready()
 	{
-		if (_wantOutput)
+		if (_wantOutput && !Engine.IsEditorHint())
 			SetOutput(true);
 	}
 
-	public override void _ExitTree() => RCGIRTA.Unregister(this);
+	public override void _ExitTree()
+	{
+		if (!Engine.IsEditorHint())
+			RCGIRTA.Unregister(this);
+	}
 
 	private void SetOutput(bool on)
 	{
@@ -138,12 +175,28 @@ public partial class AudioListener3DRTA : Node3D
 		_output = null;
 	}
 
+	/// Inspector: only the setting the chosen Filter uses.
+	public override void _ValidateProperty(Godot.Collections.Dictionary property)
+	{
+		string name = property["name"].AsString();
+		bool hide = name switch
+		{
+			nameof(GroupName) => _filter != FilterMode.Group,
+			nameof(MetaName) => _filter != FilterMode.Meta,
+			nameof(Match) => _filter != FilterMode.StreamName,
+			nameof(SpecificStreamPlayers) => _filter != FilterMode.SpecificStreamPlayers,
+			_ => false,
+		};
+		if (hide)
+			property["usage"] = (int)PropertyUsageFlags.NoEditor; // still saved
+	}
+
 	internal bool Takes(AudioStreamPlayer3DRTA p) => Filter switch
 	{
-		FilterMode.Group => !string.IsNullOrEmpty(Match) && p.IsInGroup(Match),
-		FilterMode.Meta => !string.IsNullOrEmpty(Match) && p.HasMeta(Match),
+		FilterMode.Group => GroupName is { IsEmpty: false } && p.IsInGroup(GroupName),
+		FilterMode.Meta => MetaName is { IsEmpty: false } && p.HasMeta(MetaName),
 		FilterMode.StreamName => RCGIRTA.StreamNamed(p.Stream, Match),
-		FilterMode.Player => p == Player,
+		FilterMode.SpecificStreamPlayers => SpecificStreamPlayers != null && Array.IndexOf(SpecificStreamPlayers, p) >= 0,
 		_ => true,
 	};
 
