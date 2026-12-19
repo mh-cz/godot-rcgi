@@ -3,7 +3,8 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
-/// What one place hears of a sound at another (RCGIRTA.Hear): for an NPC that reacts to how muffled a sound is.
+/// How one playing AudioStreamPlayer3DRTA is heard at a place (an entry of RTAGroup, from RCGIRTA.Hear and the rest): for an
+/// NPC that reacts to what it hears.
 public readonly struct RCGIRTAHearing
 {
 	/// How much of the sound gets there, amplitude 0..1, low and high frequencies apart: against how it would be at
@@ -19,8 +20,13 @@ public readonly struct RCGIRTAHearing
 	public readonly float Distance;
 	/// False: a rough guess by a straight line (no RCGI node, raytraced audio off, no GPU, or no answer in time).
 	public readonly bool Traced;
+	/// The player heard.
+	public readonly AudioStreamPlayer3DRTA Player;
+	/// How loud it is where it is heard, dB: the sound's volume, its fall-off with distance and what is in the way.
+	public readonly float LevelDb;
 
-	public RCGIRTAHearing(float low, float high, bool clear, float apart, Vector3 from, float distance, bool traced)
+	public RCGIRTAHearing(float low, float high, bool clear, float apart, Vector3 from, float distance, bool traced,
+		AudioStreamPlayer3DRTA player = null)
 	{
 		Low = low;
 		High = high;
@@ -29,7 +35,13 @@ public readonly struct RCGIRTAHearing
 		From = from;
 		Distance = distance;
 		Traced = traced;
+		Player = player;
+		float through = Mathf.LinearToDb(Mathf.Max(Mathf.Max(low, high), Silent));
+		LevelDb = GodotObject.IsInstanceValid(player) ? player.HeardDb(distance) + through : through;
 	}
+
+	/// The same, of this player.
+	internal RCGIRTAHearing Of(AudioStreamPlayer3DRTA player) => new(Low, High, Clear, Apart, From, Distance, Traced, player);
 
 	private const float Silent = 0.0001f;
 
@@ -40,12 +52,6 @@ public readonly struct RCGIRTAHearing
 	/// 0: as clear as in the open, 1: as muffled as an AudioStreamPlayer3DRTA gets.
 	public float Muffled => Mathf.Clamp(MuffleDb / AudioStreamPlayer3DRTA.FULLY_MUFFLED_DB, 0f, 1f) + 0f; // (not -0)
 
-	/// For GDScript (RCGI.hear).
-	public Godot.Collections.Dictionary ToDictionary() => new()
-	{
-		["low"] = Low, ["high"] = High, ["clear"] = Clear, ["apart"] = Apart, ["from"] = From, ["distance"] = Distance,
-		["traced"] = Traced, ["loss_db"] = LossDb, ["muffle_db"] = MuffleDb, ["muffled"] = Muffled,
-	};
 }
 
 /// Hearing queries: how a sound at one place is heard at another, traced like the AudioStreamPlayer3DRTA nodes are but with an ear
@@ -62,21 +68,106 @@ public partial class RCGIRTA
 		public Vector3 From, To;
 		public uint FromOwner, ToOwner;
 		public Action<RCGIRTAHearing> Done;
+		public AudioStreamPlayer3DRTA Player;
+		public bool Recheck; // AudioListener3DRTA tracing one again that was too quiet: after the rest
 		public double Asked;
 		public bool Answered;
 	}
 
-	private readonly Queue<Query> _toTrace = new();
+	private readonly List<Query> _toTrace = [], _rechecks = [];
 	private readonly List<Query> _unanswered = [];
 	private int _hearSet;
 
-	/// Traces how a sound at `from` is heard at `to` and calls `done` with it, main thread, a few frames later (never
-	/// right inside this call). `fromBody` / `toBody`: what the sound and who hears it sit on, which isn't in the way.
-	/// Characters never are. Without tracing the answer is a rough guess (RCGIRTAHearing.Traced).
-	public static void Hear(Vector3 from, Vector3 to, Action<RCGIRTAHearing> done, PhysicsBody3D fromBody = null, PhysicsBody3D toBody = null)
+	/// The AudioStreamPlayer3DRTA nodes playing now that can be heard at `at`, each traced the way the listener's sounds are, but
+	/// with an ear of its own (the listener's is left alone): `done` gets them all at once as an RTAGroup (in no order: sort or pick from it), main thread, a few frames
+	/// later (never right inside this call). None: an empty group. Only the ones that could be heard from that far in
+	/// the open are traced. `atBody`: what the one hearing sits on. One player is traced a frame, so many at once take
+	/// as many frames.
+	public static void Hear(Vector3 at, Action<RTAGroup> done, PhysicsBody3D atBody = null) =>
+		Gather(at, null, done, atBody);
+
+	/// Hear, of the players in this group (Node.AddToGroup, or Groups in the editor).
+	public static void HearByGroup(Vector3 at, StringName group, Action<RTAGroup> done, PhysicsBody3D atBody = null) =>
+		Gather(at, p => p.IsInGroup(group), done, atBody);
+
+	/// Hear, of the players with this metadata.
+	public static void HearByMeta(Vector3 at, StringName meta, Action<RTAGroup> done, PhysicsBody3D atBody = null) =>
+		Gather(at, p => p.HasMeta(meta), done, atBody);
+
+	/// Hear, of the players whose stream is this file: its name ("door.ogg"), its name without the extension ("door")
+	/// or its path ("res://sfx/door.ogg"). A randomizer or playlist counts when it or a stream in it is.
+	public static void HearByName(Vector3 at, string stream_name, Action<RTAGroup> done, PhysicsBody3D atBody = null) =>
+		Gather(at, p => StreamNamed(p.Stream, stream_name), done, atBody);
+
+	/// Hear, of this one player: a group of it, or empty when it isn't playing or can't be heard from that far.
+	public static void HearByPlayer(Vector3 at, AudioStreamPlayer3DRTA player, Action<RTAGroup> done, PhysicsBody3D atBody = null) =>
+		Gather(at, p => p == player, done, atBody);
+
+	private static void Gather(Vector3 at, Func<AudioStreamPlayer3DRTA, bool> takes, Action<RTAGroup> done, PhysicsBody3D atBody)
 	{
 		ArgumentNullException.ThrowIfNull(done);
-		var q = new Query { From = from, To = to, FromOwner = RCGI.SoundOwner(fromBody), ToOwner = RCGI.SoundOwner(toBody), Done = done };
+		var found = new List<AudioStreamPlayer3DRTA>();
+		foreach (AudioStreamPlayer3DRTA p in _players)
+			if (IsInstanceValid(p) && p.IsInsideTree() && p.Active && p.Audible(p.GlobalPosition.DistanceTo(at)) && (takes == null || takes(p)))
+				found.Add(p);
+		if (found.Count == 0)
+		{
+			Callable.From(() => Give(done, new RTAGroup([]))).CallDeferred();
+			return;
+		}
+		var heard = new RCGIRTAHearing[found.Count];
+		int left = found.Count;
+		uint atOwner = RCGI.SoundOwner(atBody);
+		for (int i = 0; i < found.Count; i++)
+		{
+			int k = i;
+			AudioStreamPlayer3DRTA p = found[i];
+			Ask(new Query { From = p.GlobalPosition, To = at, FromOwner = p.Owner3D, ToOwner = atOwner, Player = p, Done = h =>
+			{
+				heard[k] = h;
+				if (--left == 0)
+					Give(done, new RTAGroup(heard));
+			} });
+		}
+	}
+
+	private static void Give(Action<RTAGroup> done, RTAGroup group)
+	{
+		try
+		{
+			done(group);
+		}
+		catch (Exception e)
+		{
+			GD.PushError($"RCGIRTA.Hear: {e}");
+		}
+	}
+
+	internal static bool StreamNamed(AudioStream stream, string name)
+	{
+		if (stream == null || string.IsNullOrEmpty(name))
+			return false;
+		string path = stream.ResourcePath;
+		if (!string.IsNullOrEmpty(path) && (path == name || path.GetFile() == name || path.GetFile().GetBaseName() == name))
+			return true;
+		switch (stream)
+		{
+			case AudioStreamRandomizer r:
+				for (int i = 0; i < r.StreamsCount; i++)
+					if (StreamNamed(r.GetStream(i), name))
+						return true;
+				break;
+			case AudioStreamPlaylist l:
+				for (int i = 0; i < l.StreamCount; i++)
+					if (StreamNamed(l.GetListStream(i), name))
+						return true;
+				break;
+		}
+		return false;
+	}
+
+	private static void Ask(Query q)
+	{
 		RCGI scene = IsInstanceValid(RCGI.SoundScene) ? RCGI.SoundScene : null;
 		if (scene is not { SoundPossible: true })
 		{
@@ -85,31 +176,58 @@ public partial class RCGIRTA
 		}
 		RCGIRTA sound = Of(scene);
 		q.Asked = sound._now;
-		sound._toTrace.Enqueue(q);
+		(q.Recheck ? sound._rechecks : sound._toTrace).Add(q);
 		sound._unanswered.Add(q);
 	}
 
-	/// Main thread, with NextBatch: the next query, in `most` sets of directions (of `sets`) at most. Null: none
-	/// waiting.
-	public Batch NextQuery(int most, int sets)
+	/// Main thread, with NextBatch: the next queries, all heard at the same place (the first waiting, and the others
+	/// heard where it is: an AudioListener3DRTA's, or Hear's), in as many sets of directions (of `sets`) as `budget` rays have
+	/// room for, and as many of them as are left room for. Rechecks after the rest. Null: none waiting.
+	public Batch NextQuery(int budget, int earRays, int raysPerSound, int sets)
 	{
-		while (_toTrace.TryDequeue(out Query q))
-		{
-			if (q.Answered)
-				continue;
-			// all sets, as many paths as the listener's mean of them has, unless RCGI.AudioRayBudget hasn't room
-			int n = Math.Clamp(most, 1, Math.Min(sets, RCGIManager.SoundsPerFrame));
-			// the next sets every time: two queries from the same place don't find the same
-			int first = _hearSet;
-			_hearSet = (_hearSet + n) % sets;
-			var batch = new Batch { Query = q, Sounds = [], Ear = q.To, Sets = sets, EarSets = n, Points = new byte[(n + 1) * RCGIManager.SoundPointStride] };
-			Span<float> points = MemoryMarshal.Cast<byte, float>(batch.Points.AsSpan());
-			Put(points, q.To, q.ToOwner, first);
+		Query q = First(_toTrace) ?? First(_rechecks);
+		if (q == null)
+			return null;
+		// all sets, as many paths as the listener's mean of them has, unless RCGI.AudioRayBudget hasn't room
+		int n = Math.Clamp(budget / (earRays + raysPerSound), 1, Math.Min(sets, RCGIManager.SoundsPerFrame));
+		int room = Math.Clamp((budget - n * earRays) / (n * raysPerSound), 1, RCGIManager.SoundsPerFrame / n);
+		var group = new List<Query>(room) { q };
+		Gather(_toTrace, q, group, room);
+		Gather(_rechecks, q, group, room);
+		// the next sets every time: two queries from the same place don't find the same
+		int first = _hearSet;
+		_hearSet = (_hearSet + n) % sets;
+		var batch = new Batch { Queries = [.. group], Sounds = [], Ear = q.To, Sets = sets, EarSets = n, Points = new byte[(group.Count * n + 1) * RCGIManager.SoundPointStride] };
+		Span<float> points = MemoryMarshal.Cast<byte, float>(batch.Points.AsSpan());
+		Put(points, q.To, q.ToOwner, first);
+		for (int j = 0; j < group.Count; j++)
 			for (int k = 0; k < n; k++)
-				Put(points.Slice((k + 1) * RCGIManager.SoundPointStride / 4), q.From, q.FromOwner, (first + k) % sets);
-			return batch;
+				Put(points.Slice((j * n + k + 1) * RCGIManager.SoundPointStride / 4), group[j].From, group[j].FromOwner, (first + k) % sets);
+		return batch;
+	}
+
+	// The first not answered yet (taken out), the answered ones before it dropped.
+	private static Query First(List<Query> queue)
+	{
+		int i = 0;
+		while (i < queue.Count && queue[i].Answered)
+			i++;
+		Query q = i < queue.Count ? queue[i] : null;
+		queue.RemoveRange(0, Math.Min(i + 1, queue.Count));
+		return q;
+	}
+
+	// The others heard where `q` is, taken out, up to `room` in all.
+	private static void Gather(List<Query> queue, Query q, List<Query> group, int room)
+	{
+		for (int i = 0; i < queue.Count && group.Count < room; i++)
+		{
+			Query o = queue[i];
+			if (o.Answered || o.To != q.To || o.ToOwner != q.ToOwner)
+				continue;
+			group.Add(o);
+			queue.RemoveAt(i--);
 		}
-		return null;
 	}
 
 	/// The query's answers in all its sets.
@@ -147,7 +265,7 @@ public partial class RCGIRTA
 	{
 		try
 		{
-			q.Done(h);
+			q.Done(q.Player != null ? h.Of(q.Player) : h);
 		}
 		catch (Exception e)
 		{

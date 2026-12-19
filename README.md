@@ -101,21 +101,37 @@ The settings are in the **Audio** group of the RCGI node:
 - **Audio Ray Spread Frames**: with many sounds playing, they take turns being traced. Higher is cheaper, but changes (a door shutting) are heard a little later.
 - **Audio Echo Strength**: makes every room's echo louder or quieter (1 = as the room makes it, 0 = no echo). Short echoes in small or open places come out quiet, so raise it if you want to hear more of them.
 
-Switch it on or off with **Raytraced Audio**. It works even with **Gi Enabled** off. Without an RCGI node, an `AudioStreamPlayer3DRTA` plays like a normal 3D sound. From GDScript, check `is_playing_traced()` instead of `playing`.
+Switch it on or off with **Raytraced Audio**. It works even with **Gi Enabled** off. Without an RCGI node, an `AudioStreamPlayer3DRTA` plays like a normal 3D sound. The sound is heard from the current `AudioListener3D`, or from the camera if there is none.
 
 ### NPCs that hear
 
-To make an NPC react to a sound, ask RCGI how that sound reaches the NPC. It is traced the same way, and the answer comes a couple of frames later:
+The easiest way is an **`AudioListener3DRTA`** node on the NPC's head. It tells you when a sound it listens for is heard there: when the sound starts playing nearby, or when it's already playing and the NPC (or the sound) comes close enough.
 
 ```csharp
-RCGIRTA.Hear(noise_pos, npc.GlobalPosition, h =>
+listener.Heard += h => npc.Alert(h.From); // turn to where it came from
+```
+
+In the inspector:
+- **Filter**: listen to every sound, or only to a group, a metadata, a stream file name (in **Match**), or one **Player**.
+- **Min Level Db**: how loud the sound has to be at the NPC.
+- **Recheck Interval**: a sound behind a closed door that's too quiet is checked again this often while it plays, so the NPC hears it when the door opens.
+- **Output**: makes this the place you hear the game from instead of the camera, for example to listen through an NPC or a security camera. Only one at a time.
+
+Nothing is traced while no sound is near a listener, so it's cheap to have many. Each sound is reported once, and again only when it starts again or comes back after going out of hearing.
+
+You can also ask yourself, when something makes a noise:
+
+```csharp
+RCGIRTA.HearByName(npc.GlobalPosition, "glass_break", group =>
 {
-    if (h.Muffled < 0.3f) npc.Alert(h.From); // heard it clearly: turn to where it came from
-    else npc.Listen();                       // something, muffled
+    if (group.LouderThan(-40f).GetLoudest() is RCGIRTAHearing h)
+        npc.Alert(h.From);
 });
 ```
 
-You get how much bass and treble get through (`Low`, `High`, 0 to 1, not counting distance), how muffled it sounds (`Muffled`, 0 to 1), whether nothing is in the way (`Clear`), whether it's in another room (`Apart`), and which way it comes from (`From`: the doorway, when it's in another room). From GDScript, call `hear(from, to, callback)` on the RCGI node; you get a Dictionary. Ask when something makes a noise, not every frame for every NPC.
+`RCGIRTA.Hear` asks for every playing sound, `HearByGroup`, `HearByMeta`, `HearByName` and `HearByPlayer` only for some. You get an `RTAGroup` a couple of frames later, which you can go through with `foreach`, pick from (`GetLoudest`, `GetNearest`...), sort (`SortByLoudness`, `SortByDistance`...) or filter (`LouderThan`, `SameRoom`, `ClearOnly`...).
+
+For each sound you get the node (`Player`), how loud it is at that place (`LevelDb`), how much bass and treble get through (`Low`, `High`, 0 to 1, not counting distance), how muffled it sounds (`Muffled`, 0 to 1), whether nothing is in the way (`Clear`), whether it's in another room (`Apart`), and which way it comes from (`From`: the doorway, when it's in another room).
 
 ## Moving the addon
 

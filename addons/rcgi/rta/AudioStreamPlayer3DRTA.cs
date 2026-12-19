@@ -7,7 +7,7 @@ using Godot;
 // with the volume that is left, placed where the sound seems to come from: the doorway, when it is in another room.
 // The distance filter is its own, and areas with an audio bus or reverb don't count for it.
 //
-// From GDScript use is_playing_traced(): `playing` is this node's own, which stays silent.
+// The node's own playback stays silent: `Playing` and Play()/Stop() here are this class's, which play the voice.
 [GlobalClass]
 public partial class AudioStreamPlayer3DRTA : AudioStreamPlayer3D
 {
@@ -51,7 +51,17 @@ public partial class AudioStreamPlayer3DRTA : AudioStreamPlayer3D
 	bool waiting;
 	// how long it has waited to start, seconds, and whether with the tracing already running
 	internal double Waited;
+	// how many times it has been started (AudioListener3DRTA: each start is heard anew)
+	internal uint Starts;
 	internal bool WaitedRunning;
+
+	public AudioStreamPlayer3DRTA() => RCGIRTA.Register(this);
+
+	public override void _Notification(int what)
+	{
+		if (what == NotificationPredelete)
+			RCGIRTA.Unregister(this);
+	}
 
 	public override void _Ready()
 	{
@@ -68,10 +78,12 @@ public partial class AudioStreamPlayer3DRTA : AudioStreamPlayer3D
 	public override void _ExitTree()
 	{
 		RCGIRTA.inst?.Remove(this);
+		RCGIRTA.Unregister(this);
 	}
 
 	public override void _EnterTree()
 	{
+		RCGIRTA.Register(this);
 		// back in the tree after being taken out (_Ready only runs once)
 		if (IsNodeReady())
 			RCGIRTA.Of(this).Add(this);
@@ -81,6 +93,7 @@ public partial class AudioStreamPlayer3DRTA : AudioStreamPlayer3D
 	// it has been traced, a few frames later (a first moment at full volume would be heard).
 	public new void Play(float from_position = 0f)
 	{
+		Starts++;
 		start_from = from_position;
 		// (known already when it is still playing)
 		if (!voice.Playing && RCGIRTA.inst?.Knows(this) != true) Path.Measured = false;
@@ -95,7 +108,7 @@ public partial class AudioStreamPlayer3DRTA : AudioStreamPlayer3D
 		voice.Stop();
 	}
 
-	// Started by something that doesn't know this class (Autoplay, an animation, GDScript): the voice plays instead.
+	// Started by something that doesn't know this class (Autoplay, an animation): the voice plays instead.
 	void TakeOver()
 	{
 		if (!base.Playing) return;
@@ -110,7 +123,6 @@ public partial class AudioStreamPlayer3DRTA : AudioStreamPlayer3D
 		set { if (value) Play(); else Stop(); }
 	}
 
-	public bool is_playing_traced() => Active;
 
 	public new float GetPlaybackPosition() => voice.GetPlaybackPosition();
 

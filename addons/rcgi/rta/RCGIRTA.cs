@@ -50,9 +50,9 @@ public partial class RCGIRTA : Node
 		/// Render thread: the listener's paths were kept from a few steps away (RCGIManager.RTA): the answers are
 		/// asked for again once they are traced from where it is.
 		public bool Rough;
-		/// A hearing query (RCGIRTA.Hear): its ear is who hears, the points are its sound in as many sets, of the
-		/// ear's too (all of them traced anew).
-		internal Query Query;
+		/// Hearing queries (RCGIRTA.Hear, AudioListener3DRTA), all heard at the same place: the ear is there, the points are
+		/// each query's player in EarSets sets, of the ear's too (all of them traced anew).
+		internal Query[] Queries;
 		public int EarSets;
 
 		/// Points after the ear.
@@ -78,6 +78,13 @@ public partial class RCGIRTA : Node
 
 	private static readonly ConcurrentQueue<Batch> Answers = new();
 	public readonly List<AudioStreamPlayer3DRTA> Sounds = [];
+	// Every AudioStreamPlayer3DRTA there is, in the tree or not (Hear(at, ...) and the rest look through it): each puts itself in when it
+	// is made and takes itself out when it leaves the tree (back in when it comes back) or is freed. Main thread.
+	private static readonly HashSet<AudioStreamPlayer3DRTA> _players = [];
+
+	internal static void Register(AudioStreamPlayer3DRTA player) => _players.Add(player);
+
+	internal static void Unregister(AudioStreamPlayer3DRTA player) => _players.Remove(player);
 	public RCGIRTAEchoes Echoes { get; private set; }
 
 	private RCGIRoomEcho _here = new() { Time = 0.3f, Damp = 0.5f };
@@ -106,7 +113,7 @@ public partial class RCGIRTA : Node
 	public float Traced { get; private set; }
 
 	/// Something for the GI to do.
-	public static bool Wanted => IsInstanceValid(inst) && (inst.Sounds.Count > 0 || inst._toTrace.Count > 0);
+	public static bool Wanted => IsInstanceValid(inst) && (inst.Sounds.Count > 0 || inst._toTrace.Count + inst._rechecks.Count > 0);
 
 	/// The one there is, made when there is none yet.
 	public static RCGIRTA Of(Node node)
@@ -139,7 +146,15 @@ public partial class RCGIRTA : Node
 
 	public void Remove(AudioStreamPlayer3DRTA sound) => Sounds.Remove(sound);
 
-	private static Vector3? Ear(Node node) => node.GetViewport()?.GetCamera3D()?.GlobalPosition;
+	// Where the sound is heard from: as the engine plays it, the viewport's current AudioListener3D (an AudioListener3DRTA
+	// with Output on has one), else its camera.
+	private static Vector3? Ear(Node node)
+	{
+		Viewport view = node.GetViewport();
+		if (view?.GetAudioListener3D() is AudioListener3D listener && listener.IsInsideTree() && listener.IsCurrent())
+			return listener.GlobalPosition;
+		return view?.GetCamera3D()?.GlobalPosition;
+	}
 
 	// ---------------------------------------------------------------- to the GPU
 
@@ -299,6 +314,7 @@ public partial class RCGIRTA : Node
 		RCGI scene = IsInstanceValid(RCGI.SoundScene) ? RCGI.SoundScene : null;
 		bool possible = scene is { SoundPossible: true };
 		HearLate(possible);
+		Listen();
 		if (Ear(this) is not Vector3 ear)
 			return;
 
@@ -334,10 +350,11 @@ public partial class RCGIRTA : Node
 		while (Answers.TryDequeue(out Batch b))
 		{
 			ReadOnlySpan<Answer> answers = MemoryMarshal.Cast<byte, Answer>(b.Results.AsSpan());
-			if (b.Query != null)
+			if (b.Queries != null)
 			{
 				if (answers.Length > b.Count)
-					Reply(b.Query, answers.Slice(1, b.Count));
+					for (int j = 0; j < b.Queries.Length; j++)
+						Reply(b.Queries[j], answers.Slice(1 + j * b.EarSets, b.EarSets));
 				continue;
 			}
 			if (answers.Length <= b.Sounds.Length)

@@ -156,7 +156,7 @@ public partial class RCGIManager
 		int budget = _scene.AudioRayBudget * frames;
 		RCGIRTA.Batch batch = RCGIRTA.inst.NextBatch(Math.Clamp((budget - sizes.EarRays) / sizes.RaysPerSound, 1, SoundsPerFrame), sizes.Sets, _scene.AudioRaySpreadFrames, frames, _gpuSoundVersion);
 		// and one hearing query, in as many sets as the budget has room for
-		RCGIRTA.Batch query = RCGIRTA.inst.NextQuery(budget / (sizes.EarRays + sizes.RaysPerSound), sizes.Sets);
+		RCGIRTA.Batch query = RCGIRTA.inst.NextQuery(budget, sizes.EarRays, sizes.RaysPerSound, sizes.Sets);
 		_soundLastRun = drawn;
 		_soundLastRunTime = time;
 		// (as long as one run takes, on the frames that run one)
