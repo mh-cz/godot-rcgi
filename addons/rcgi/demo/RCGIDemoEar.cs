@@ -1,8 +1,8 @@
 using Godot;
 
-/// The demo's "NPC": a head with an AudioListener3DRTA. The listener reports a sound when it starts within hearing
-/// (AudioDetected), then how it hears it every ReportInterval while it plays (AudioStillHeard), and when it hears it no
-/// more (AudioLost). The head looks where the loudest sound it hears clearly enough comes from (the doorway, when it
+/// The demo's "NPC": a head with an AudioListener3DRTA. The listener tells when a sound starts within hearing
+/// (AudioDetected), then how it hears it every TracedDataUpdateInterval while it plays (AudioTracedDataUpdated), and
+/// when it hears it no more (AudioLost). The head looks where the loudest sound it hears clearly enough comes from (the doorway, when it
 /// is in the other room), and looks away when that sound is muffled (the door shut) or stops. A short sound (a clap)
 /// holds its attention for a moment.
 public partial class RCGIDemoEar : Node3D
@@ -11,8 +11,8 @@ public partial class RCGIDemoEar : Node3D
 	[Export] public float HearDb = -50f;
 	/// The most muffled a sound may be (0..1) for the head to look at it.
 	[Export] public float MaxMuffled = 0.6f;
-	/// How often the listener reports a sound it hears, s.
-	[Export] public float ReportInterval = 0.25f;
+	/// How often the listener updates what it knows of a sound it hears (its TracedDataUpdateInterval), s.
+	[Export] public float TracedDataUpdateInterval = 0.25f;
 	/// How long a short sound (shorter than this, a clap) holds the head's attention after it was heard, s: it is over
 	/// before the head has turned. Longer sounds hold it only while they are heard clearly.
 	[Export] public float Hold = 1.5f;
@@ -47,10 +47,10 @@ public partial class RCGIDemoEar : Node3D
 		AddChild(_label);
 		// (The node is in the rcgi_ignore group in the scene: a marker, not part of the level the GI traces.)
 
-		_ear = new AudioListener3DRTA { Name = "Listener", MinLevelDb = HearDb, ReportInterval = ReportInterval };
+		_ear = new AudioListener3DRTA { Name = "Listener", MinLevelDb = HearDb, TracedDataUpdateInterval = TracedDataUpdateInterval };
 		AddChild(_ear);
 		_ear.AudioDetected += OnAudioDetected;
-		_ear.AudioStillHeard += OnAudioStillHeard;
+		_ear.AudioTracedDataUpdated += OnAudioTracedDataUpdated;
 		_ear.AudioLost += OnAudioLost;
 	}
 
@@ -66,7 +66,7 @@ public partial class RCGIDemoEar : Node3D
 	}
 
 	// How it hears it now (the door opened or shut).
-	private void OnAudioStillHeard(RTAHeardData h)
+	private void OnAudioTracedDataUpdated(RTAHeardData h)
 	{
 		if (_sounds.TryGetValue(h.Player, out Sound s))
 			Update(s, h);

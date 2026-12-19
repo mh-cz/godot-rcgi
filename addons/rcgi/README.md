@@ -18,7 +18,7 @@ Run `demo/rcgi_demo.tscn` (after setup step 1): a sunlit hall with red and green
 room behind a sliding door with a glowing panel, a lamp and music. WASD / Q / E fly, right mouse looks; the keys on
 screen switch the GI (G), the GI-only view (V), the raytraced audio (R), the door (F), the lamp (L), the music (M) and
 turn the sun (Z / X, Y / C). The head in the hall (`RCGIDemoEar`) listens with an `AudioListener3DRTA` and
-**Report Interval**: it looks at the radio while it hears it clearly (door open), away when the door shuts or the
+**Traced Data Update Interval**: it looks at the radio while it hears it clearly (door open), away when the door shuts or the
 music stops, and at the camera for a moment on a clap (left mouse).
 
 ## Setup
@@ -238,7 +238,7 @@ with the NPC; one that outlives the subscriber needs `-=` in its `_ExitTree`.
 - **Recheck Interval**: how often a player near but too quiet (behind a closed door) is traced again while it plays,
   so the door opening is heard.
 - **Listening**: off hears nothing.
-- **Report Interval**: 0 = off; 0.1 to 1 s: a player told is traced again this often while it plays (below).
+- **Traced Data Update Interval**: 0 = off; 0.1 to 1 s: a player told is traced again this often while it plays (below).
 - **Output**: the game's sound is heard from here instead of the camera: the engine's (through an `AudioListener3D` of
   its own, made current) and the raytraced audio's (what is in the way, the room's echo). One at a time: turning it
   on takes it from the others, turning it off gives it back to the camera. Moving it far at once (to listen through
@@ -251,16 +251,16 @@ Db**?), and a pair is traced only when it starts, comes near, or is rechecked. E
 player starts again, or one of them goes out of hearing and comes back. Fresh ones are traced before rechecks. With
 nothing subscribed (a listener there only for **Output**), it traces nothing.
 
-With **Report Interval**, a player told is traced again that often while it plays: `AudioStillHeard` (an
+With **Traced Data Update Interval**, a player told is traced again that often while it plays: `AudioTracedDataUpdated` (an
 `RTAHeardData`, how it is heard now: a door opened or shut, either of them moving) while it is loud enough,
 `AudioLost` once it isn't; then it is rechecked as before and `AudioDetected` comes again when it is loud enough.
 `AudioLost` also comes, with or without it, when a player told stops, goes out of hearing, leaves the tree or
 **Listening** goes off: an `RTAHeardData` with only `Player` set, the rest zero. Leaving the tree is told from its
-`_ExitTree`, so `Player` can still be read, also when it is being freed. Each report is a trace, as a hearing query.
+`_ExitTree`, so `Player` can still be read, also when it is being freed. Each update is a trace, as a hearing query.
 
 ```csharp
-listener.ReportInterval = 0.25f;
-listener.AudioStillHeard += h => TurnTo(h.From);
+listener.TracedDataUpdateInterval = 0.25f;
+listener.AudioTracedDataUpdated += h => TurnTo(h.From);
 listener.AudioLost += h => StopLooking(h.Player);
 ```
 

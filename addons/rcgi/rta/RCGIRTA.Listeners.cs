@@ -3,8 +3,8 @@ using System.Collections.Generic;
 
 /// The AudioListener3DRTA nodes: every frame, by distance alone, which players they listen for are playing within hearing; each
 /// such pair is traced when it starts (the player starting, or coming near) and again every RecheckInterval while it
-/// is too quiet, and the listener is told once it is loud enough. With the listener's ReportInterval, one told is traced
-/// again that often (AudioStillHeard), until it is too quiet (AudioLost, then rechecked as before); one told that
+/// is too quiet, and the listener is told once it is loud enough. With the listener's TracedDataUpdateInterval, one told is traced
+/// again that often (AudioTracedDataUpdated), until it is too quiet (AudioLost, then rechecked as before); one told that
 /// is forgotten (stopped, out of hearing) is AudioLost too, and one leaving the tree at once (Forget).
 public partial class RCGIRTA
 {
@@ -21,7 +21,7 @@ public partial class RCGIRTA
 		public uint Start;     // the player's AudioStreamPlayer3DRTA.Starts when it came near
 		public bool Told;      // told already
 		public bool Asking;    // a trace on the way
-		public double Next;    // when to trace again: too quiet so far, or the next report
+		public double Next;    // when to trace again: too quiet so far, or the next traced data update
 		public bool Checked;   // traced once already (and too quiet)
 		public long Seen;      // the last frame it was near
 	}
@@ -51,7 +51,7 @@ public partial class RCGIRTA
 					if (!_pairs.TryGetValue(key, out Pair pair) || pair.Start != p.Starts)
 						_pairs[key] = pair = new Pair { Start = p.Starts, Next = _now };
 					pair.Seen = _frame;
-					if (!pair.Asking && _now >= pair.Next && (!pair.Told || l.Reports))
+					if (!pair.Asking && _now >= pair.Next && (!pair.Told || l.UpdatesTracedData))
 						Check(l, p, pair, key);
 				}
 			}
@@ -98,7 +98,7 @@ public partial class RCGIRTA
 				return; // went out of hearing, stopped or started again meanwhile
 			if (h.LevelDb >= l.MinLevelDb)
 			{
-				pair.Next = _now + l.ReportInterval;
+				pair.Next = _now + l.TracedDataUpdateInterval;
 				if (pair.Told)
 					l.TellStill(h);
 				else
