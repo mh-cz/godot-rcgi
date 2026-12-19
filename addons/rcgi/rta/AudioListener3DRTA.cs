@@ -1,13 +1,14 @@
 using Godot;
 using System;
 
-/// An ear for an NPC: put it where it hears (its head) and it tells, through AudioHeard, when an AudioStreamPlayer3DRTA it
+/// An ear for an NPC: put it where it hears (its head) and it tells, through AudioDetected, when an AudioStreamPlayer3DRTA it
 /// listens for is heard here: when one starts playing within hearing, or comes within hearing while it plays (either
 /// of them moving), and is traced to be at least MinLevelDb loud here. Nothing is traced while nothing is near: the
 /// players are checked against it by distance alone, and a sound is traced only when it starts or comes near. One too
 /// quiet behind a wall is traced again every RecheckInterval while it stays near and plays, so an opened door is
 /// heard. Each player is told once a time it starts or comes near; again only after it stops or goes out of
-/// hearing.
+/// hearing. With ReportInterval set, a player told is traced again that often while it plays: AudioStillHeard while
+/// it is loud enough, AudioLost once it isn't (or stops, or goes out of hearing).
 [GlobalClass]
 public partial class AudioListener3DRTA : Node3D
 {
@@ -39,10 +40,21 @@ public partial class AudioListener3DRTA : Node3D
 	[Export(PropertyHint.Range, "0.1,5,0.05,or_greater,suffix:s")] public float RecheckInterval = 0.5f;
 	/// Off: hears nothing (and forgets what it heard: a player still playing is heard again when it is back on).
 	[Export] public bool Listening = true;
+	/// 0 = off. 0.1 to 1: a player heard is traced again this often while it plays, seconds, and AudioStillHeard says
+	/// how it is heard now (a door opened or closed, either of them moving); AudioLost when it is no longer loud
+	/// enough. Each costs a trace, as a hearing query does.
+	[Export(PropertyHint.Range, "0,1,0.05,suffix:s")]
+	public float ReportInterval
+	{
+		get => _reportInterval;
+		set => _reportInterval = value <= 0f ? 0f : Mathf.Clamp(value, 0.1f, 1f);
+	}
+
+	private float _reportInterval;
 
 	/// The game's sound is heard from here: the engine's (through an AudioListener3D of its own, made current) and
 	/// the raytraced audio's (what is in the way, the echo of the room), in place of the camera. One at a time, as
-	/// with the engine's listeners: on takes it from the others, off gives it back to the camera. AudioHeard goes on as
+	/// with the engine's listeners: on takes it from the others, off gives it back to the camera. AudioDetected goes on as
 	/// before. Moving it far at once traces its paths anew: right a moment later.
 	[Export]
 	public bool Output
@@ -60,10 +72,21 @@ public partial class AudioListener3DRTA : Node3D
 	private AudioListener3D _output;
 
 	/// A player it listens for was heard here, loud enough. Main thread. With nothing subscribed it traces nothing.
-	public event Action<RTAHeardData> AudioHeard;
+	public event Action<RTAHeardData> AudioDetected;
+	/// ReportInterval: a player told by AudioDetected is still heard, loud enough; how, now. Every ReportInterval while
+	/// it plays.
+	public event Action<RTAHeardData> AudioStillHeard;
+	/// A player told by AudioDetected is heard no more: it stopped, went out of hearing, left the tree (told right
+	/// then, from its _ExitTree: Player is still whole, also when it is being freed) or this stopped listening; with
+	/// ReportInterval also when it became too quiet here (a door shut). Once; AudioDetected again when it is heard
+	/// again. Only Player is set: the rest is zero.
+	public event Action<RTAHeardData> AudioLost;
 
 	// anyone to tell: else nothing is traced for it
-	internal bool Wanted => AudioHeard != null;
+	internal bool Wanted => AudioDetected != null || AudioStillHeard != null || AudioLost != null;
+
+	// traced again while heard
+	internal bool Reports => _reportInterval > 0f && (AudioStillHeard != null || AudioLost != null);
 
 	// the body it sits on (RCGI.SoundOwner), which isn't in the way
 	internal uint Owner3D { get; private set; }
@@ -128,11 +151,35 @@ public partial class AudioListener3DRTA : Node3D
 	{
 		try
 		{
-			AudioHeard?.Invoke(h);
+			AudioDetected?.Invoke(h);
 		}
 		catch (Exception e)
 		{
-			GD.PushError($"AudioListener3DRTA.AudioHeard: {e}");
+			GD.PushError($"AudioListener3DRTA.AudioDetected: {e}");
+		}
+	}
+
+	internal void TellStill(in RTAHeardData h)
+	{
+		try
+		{
+			AudioStillHeard?.Invoke(h);
+		}
+		catch (Exception e)
+		{
+			GD.PushError($"AudioListener3DRTA.AudioStillHeard: {e}");
+		}
+	}
+
+	internal void TellLost(AudioStreamPlayer3DRTA p)
+	{
+		try
+		{
+			AudioLost?.Invoke(RTAHeardData.Lost(p));
+		}
+		catch (Exception e)
+		{
+			GD.PushError($"AudioListener3DRTA.AudioLost: {e}");
 		}
 	}
 }

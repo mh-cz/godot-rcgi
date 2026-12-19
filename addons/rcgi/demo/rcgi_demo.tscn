@@ -1,0 +1,260 @@
+[gd_scene load_steps=34 format=3 uid="uid://dhtxhlnrk1b3u"]
+
+[ext_resource type="Script" uid="uid://d38e3ek8u3u0s" path="res://addons/rcgi/demo/RCGIDemoScene.cs" id="1_scene"]
+[ext_resource type="Script" uid="uid://cs38gtuafvlyf" path="res://addons/rcgi/core/RCGI.cs" id="2_rcgi"]
+[ext_resource type="Script" uid="uid://crrqlq80p8y32" path="res://addons/rcgi/demo/RCGIDemoSpeaker.cs" id="3_speaker"]
+[ext_resource type="Script" uid="uid://bbr8v0n058udc" path="res://addons/rcgi/demo/RCGIDemoEar.cs" id="4_ear"]
+
+[sub_resource type="ProceduralSkyMaterial" id="SkyMat"]
+
+[sub_resource type="Sky" id="Sky"]
+sky_material = SubResource("SkyMat")
+
+[sub_resource type="Environment" id="Env"]
+background_mode = 2
+sky = SubResource("Sky")
+tonemap_mode = 2
+
+[sub_resource type="StandardMaterial3D" id="Ground"]
+resource_name = "dirt ground"
+albedo_color = Color(0.45, 0.42, 0.38, 1)
+
+[sub_resource type="BoxMesh" id="Box0"]
+material = SubResource("Ground")
+size = Vector3(40, 0.2, 40)
+
+[sub_resource type="StandardMaterial3D" id="Red"]
+resource_name = "concrete red"
+albedo_color = Color(0, 1, 0, 1)
+
+[sub_resource type="BoxMesh" id="Box1"]
+material = SubResource("Red")
+size = Vector3(0.3, 4, 8)
+
+[sub_resource type="StandardMaterial3D" id="Green"]
+resource_name = "concrete green"
+
+[sub_resource type="BoxMesh" id="Box2"]
+material = SubResource("Green")
+size = Vector3(0.3, 1, 8)
+
+[sub_resource type="BoxMesh" id="Box3"]
+material = SubResource("Green")
+size = Vector3(0.3, 2, 2.5)
+
+[sub_resource type="StandardMaterial3D" id="Concrete"]
+resource_name = "concrete"
+albedo_color = Color(0.75, 0.74, 0.72, 1)
+
+[sub_resource type="BoxMesh" id="Box4"]
+material = SubResource("Concrete")
+size = Vector3(2.8, 4, 0.3)
+
+[sub_resource type="BoxMesh" id="Box5"]
+material = SubResource("Concrete")
+size = Vector3(5, 0.8, 0.3)
+
+[sub_resource type="BoxMesh" id="Box6"]
+material = SubResource("Concrete")
+size = Vector3(4.3, 4, 0.3)
+
+[sub_resource type="BoxMesh" id="Box7"]
+material = SubResource("Concrete")
+size = Vector3(2, 1.5, 0.3)
+
+[sub_resource type="BoxMesh" id="Box8"]
+material = SubResource("Concrete")
+size = Vector3(10.6, 0.3, 8.6)
+
+[sub_resource type="BoxMesh" id="Box9"]
+material = SubResource("Concrete")
+
+[sub_resource type="StandardMaterial3D" id="Glass"]
+resource_name = "glass"
+transparency = 1
+albedo_color = Color(0, 0, 1, 0.4745098)
+roughness = 0.05
+
+[sub_resource type="BoxMesh" id="Box11"]
+material = SubResource("Glass")
+size = Vector3(0.05, 2, 3)
+
+[sub_resource type="BoxShape3D" id="GlassShape"]
+size = Vector3(0.05, 2, 3)
+
+[sub_resource type="StandardMaterial3D" id="Wood"]
+resource_name = "wood"
+albedo_color = Color(0.55, 0.38, 0.22, 1)
+
+[sub_resource type="BoxMesh" id="Box12"]
+material = SubResource("Wood")
+size = Vector3(0.3, 4, 5.7)
+
+[sub_resource type="BoxMesh" id="Box13"]
+material = SubResource("Wood")
+size = Vector3(10.6, 4, 0.3)
+
+[sub_resource type="BoxMesh" id="Box14"]
+material = SubResource("Wood")
+size = Vector3(10.6, 0.3, 6)
+
+[sub_resource type="BoxMesh" id="Box15"]
+material = SubResource("Wood")
+size = Vector3(2, 2.5, 0.15)
+
+[sub_resource type="StandardMaterial3D" id="Glow"]
+resource_name = "glow panel"
+albedo_color = Color(1, 0.55, 0.2, 1)
+emission_enabled = true
+emission = Color(1, 0.5, 0.15, 1)
+emission_energy_multiplier = 6.0
+
+[sub_resource type="BoxMesh" id="Box16"]
+material = SubResource("Glow")
+size = Vector3(2.5, 1, 0.05)
+
+[sub_resource type="StandardMaterial3D" id="SpeakerMat"]
+resource_name = "speaker"
+albedo_color = Color(0.1, 0.1, 0.12, 1)
+
+[sub_resource type="BoxMesh" id="Box17"]
+material = SubResource("SpeakerMat")
+size = Vector3(0.6, 1, 0.5)
+
+[node name="RCGIDemo" type="Node3D"]
+script = ExtResource("1_scene")
+
+[node name="RCGI" type="Node" parent="."]
+script = ExtResource("2_rcgi")
+VolumeSetup = 1
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Env")
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+transform = Transform3D(0.7168505, -0.32733712, 0.61560804, 2.8082923e-09, 0.8829462, 0.46947443, -0.6972293, -0.33654153, 0.6329405, 0, 8, 0)
+light_energy = 2.0
+shadow_enabled = true
+
+[node name="Ground" type="MeshInstance3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -0.1, 0)
+mesh = SubResource("Box0")
+
+[node name="Hall" type="Node3D" parent="."]
+
+[node name="WallWest" type="MeshInstance3D" parent="Hall"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -5.15, 2, 0)
+mesh = SubResource("Box1")
+
+[node name="WallEastLow" type="MeshInstance3D" parent="Hall"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 5.15, 0.5, 0)
+mesh = SubResource("Box2")
+
+[node name="WallEastHigh" type="MeshInstance3D" parent="Hall"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 5.15, 3.5, 0)
+mesh = SubResource("Box2")
+
+[node name="WallEastN" type="MeshInstance3D" parent="Hall"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 5.15, 2, -2.75)
+mesh = SubResource("Box3")
+
+[node name="WallEastS" type="MeshInstance3D" parent="Hall"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 5.15, 2, 2.75)
+mesh = SubResource("Box3")
+
+[node name="WallSouthW" type="MeshInstance3D" parent="Hall"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -3.9, 2, 4.15)
+mesh = SubResource("Box4")
+
+[node name="WallSouthE" type="MeshInstance3D" parent="Hall"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 3.9, 2, 4.15)
+mesh = SubResource("Box4")
+
+[node name="WallSouthTop" type="MeshInstance3D" parent="Hall"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 3.6, 4.15)
+mesh = SubResource("Box5")
+
+[node name="WallNorthW" type="MeshInstance3D" parent="Hall"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -3.15, 2, -4.15)
+mesh = SubResource("Box6")
+
+[node name="WallNorthE" type="MeshInstance3D" parent="Hall"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 3.15, 2, -4.15)
+mesh = SubResource("Box6")
+
+[node name="WallNorthTop" type="MeshInstance3D" parent="Hall"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 3.25, -4.15)
+mesh = SubResource("Box7")
+
+[node name="Ceiling" type="MeshInstance3D" parent="Hall"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 4.15, 0)
+mesh = SubResource("Box8")
+
+[node name="Crate" type="MeshInstance3D" parent="Hall"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -2.5, 0.5, -1.5)
+mesh = SubResource("Box9")
+
+[node name="Window" type="StaticBody3D" parent="Hall"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 5.15, 2, 0)
+
+[node name="Glass" type="MeshInstance3D" parent="Hall/Window"]
+mesh = SubResource("Box11")
+
+[node name="Shape" type="CollisionShape3D" parent="Hall/Window"]
+shape = SubResource("GlassShape")
+
+[node name="Ear" type="Node3D" parent="Hall" groups=["rcgi_ignore"]]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 3, 1.6, -1.5)
+script = ExtResource("4_ear")
+
+[node name="BackRoom" type="Node3D" parent="."]
+
+[node name="WallWest" type="MeshInstance3D" parent="BackRoom"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -5.15, 2, -7.15)
+mesh = SubResource("Box12")
+
+[node name="WallEast" type="MeshInstance3D" parent="BackRoom"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 5.15, 2, -7.15)
+mesh = SubResource("Box12")
+
+[node name="WallNorth" type="MeshInstance3D" parent="BackRoom"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2, -10.15)
+mesh = SubResource("Box13")
+
+[node name="Ceiling" type="MeshInstance3D" parent="BackRoom"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 4.15, -7.3)
+mesh = SubResource("Box14")
+
+[node name="Door" type="MeshInstance3D" parent="BackRoom"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.25, -4.15)
+mesh = SubResource("Box15")
+
+[node name="GlowPanel" type="MeshInstance3D" parent="BackRoom"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 2.5, -9.97)
+mesh = SubResource("Box16")
+
+[node name="Lamp" type="OmniLight3D" parent="BackRoom"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 3, 3.2, -7.5)
+light_color = Color(0.6, 0.8, 1, 1)
+light_energy = 2.0
+shadow_enabled = true
+omni_range = 8.0
+
+[node name="Speaker" type="AudioStreamPlayer3D" parent="BackRoom"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -3, 0.5, -8)
+script = ExtResource("3_speaker")
+
+[node name="Box" type="MeshInstance3D" parent="BackRoom/Speaker"]
+mesh = SubResource("Box17")
+
+[node name="Camera" type="Camera3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 0.98481, 0.17365, 0, -0.17365, 0.98481, 0, 2, 10)
+current = true
+
+[node name="HUD" type="CanvasLayer" parent="."]
+
+[node name="Help" type="Label" parent="HUD"]
+offset_left = 12.0
+offset_top = 8.0
+theme_override_colors/font_outline_color = Color(0, 0, 0, 1)
+theme_override_constants/outline_size = 6

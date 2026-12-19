@@ -77,6 +77,8 @@ public partial class AudioStreamPlayer3DRTA : AudioStreamPlayer3D
 
 	public override void _ExitTree()
 	{
+		if (IsInstanceValid(RCGIRTA.inst))
+			RCGIRTA.inst.Forget(this); // AudioLost while it is still whole
 		RCGIRTA.inst?.Remove(this);
 		RCGIRTA.Unregister(this);
 	}

@@ -43,6 +43,21 @@ RCGI uses **volumes** and light probes in your level. Either place the volumes b
 4. Select the RCGI node and choose a **Quality**: Low, Medium, High or Ultra. Every other setting has a tooltip; hover over it to see what it does.
 5. To see the GI inside the editor, turn on the **RCGI preview** button in the 3D view toolbar.
 
+## Demo
+
+Open `addons/rcgi/demo/rcgi_demo.tscn` and press **Run Current Scene** (F6). It's a small sunlit hall with a back room behind a door, music playing in it, and a head that listens.
+
+- **WASD** fly, **Q / E** down / up, **Shift** faster, hold **right mouse** to look around
+- **G** GI on / off, **V** show only the GI
+- **R** raytraced audio on / off: listen to the music through the closed door, then open it
+- **F** open / close the door, **L** the lamp in the back room, **M** the music
+- **Z / X** turn the sun, **Y / C** lower / raise it
+- **Left mouse** clap: the head in the hall turns to you and shows how loud and how muffled it heard it
+
+The head in the hall listens with an `AudioListener3DRTA` (`demo/RCGIDemoEar.cs`). It looks at the music while it hears it clearly: open the door and it turns to the radio, close the door or stop the music and it looks away.
+
+You can delete the `demo` folder when you don't need it.
+
 ## Tips
 
 - **Materials:** any material works, including your own shaders. See [Materials](#materials) below.
@@ -127,10 +142,10 @@ public partial class Guard : CharacterBody3D
             MinLevelDb = -45f,
         };
         AddChild(ear);
-        ear.AudioHeard += OnAudioHeard;
+        ear.AudioDetected += OnAudioDetected;
     }
 
-    void OnAudioHeard(RTAHeardData h)
+    void OnAudioDetected(RTAHeardData h)
     {
         // Nothing in between: look at the sound. Otherwise look the way it came (the doorway)
         look_at = h.Clear ? h.Player.GlobalPosition : ear.GlobalPosition + h.From * 3f;
@@ -147,9 +162,20 @@ In the inspector:
 - **Filter**: listen to every sound, or only to a group, a metadata, a stream file name (in **Match**), or one **Player**.
 - **Min Level Db**: how loud the sound has to be at the NPC.
 - **Recheck Interval**: a sound behind a closed door that's too quiet is checked again this often while it plays, so the NPC hears it when the door opens.
+- **Report Interval** (0 = off, 0.1 to 1 s): keeps checking a sound it heard while it plays, see below.
 - **Output**: makes this the place you hear the game from instead of the camera, for example to listen through an NPC or a security camera. Only one at a time.
 
 Nothing is traced while no sound is near a listener, so it's cheap to have many. Each sound is reported once, and again only when it starts again or comes back after going out of hearing.
+
+To know whether the NPC still hears a sound, set **Report Interval**. While the sound plays, the listener checks it again that often and tells you how it hears it now (a door opened or closed). When it can't hear it anymore (too quiet, stopped, out of range, removed from the scene or freed), you get `AudioLost` once. If the sound was removed or freed, `AudioLost` comes right away, so you can still read `h.Player`. When it's heard again, you get `AudioDetected` again.
+
+```csharp
+listener.ReportInterval = 0.25f;
+listener.AudioStillHeard += h => TurnTo(h.From);      // every 0.25 s while it's heard
+listener.AudioLost += h => StopLooking(h.Player);      // heard no more (only Player is set, the rest is zero)
+```
+
+Each check costs a trace, so use it only on listeners that need it.
 
 You can also ask yourself, when something makes a noise:
 

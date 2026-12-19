@@ -98,7 +98,7 @@ struct MeshInstance {
 
 #define TEX_AVERAGE 0u // colours.albedo: albedo colour x the texture's average
 #define TEX_TRIANGLE 1u // the texture averaged over each triangle (a mip level as big as the triangle)
-#define TEX_FULL 2u // the texture at the hit point (a mip level as big as the ray's footprint)
+#define TEX_TEXTURE 2u // the texture at the hit point (a mip level as big as the ray's footprint)
 
 // Albedo textures of traced meshes (RCGI.TracedTextures): one layer each, sRGB, mipmapped, repeating.
 layout(set = 0, binding = 37) uniform sampler2DArray traced_textures;
@@ -349,7 +349,7 @@ vec3 hit_normal_facing(uint id, vec3 p, vec3 d) {
 }
 
 // Albedo at hit `id`, point p. footprint = the ray's width there (m): picks the texture's mip level
-// with TEX_FULL. Boxes and terrains (no texture coordinates) use their average colour.
+// with TEX_TEXTURE. Boxes and terrains (no texture coordinates) use their average colour.
 vec3 hit_albedo(uint id, vec3 p, float footprint) {
 	if (is_terrain_id(id)) {
 		return colors_albedo(terrains[id - GEO_TERRAIN_BASE].colors);

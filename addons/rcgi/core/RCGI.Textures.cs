@@ -8,7 +8,7 @@ using System.Collections.Generic;
 /// instance records its layer, UV scale / offset and untextured albedo colour (PackTexture).
 public partial class RCGI
 {
-	public enum TracedTextureMode { Average, PerTriangle, Full }
+	public enum TracedTextureMode { Average, PerTriangle, Texture }
 
 	/// Layers the texture array can hold (Vulkan guarantees 256; desktop GPUs 2048). Textures past it are
 	/// traced with their average colour.

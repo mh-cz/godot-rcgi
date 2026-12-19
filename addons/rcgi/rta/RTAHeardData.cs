@@ -38,6 +38,14 @@ public readonly struct RTAHeardData
 		LevelDb = GodotObject.IsInstanceValid(player) ? player.HeardDb(distance) + through : through;
 	}
 
+	/// Only the player, everything else zero (LevelDb too): AudioListener3DRTA.AudioLost.
+	internal static RTAHeardData Lost(AudioStreamPlayer3DRTA player) => new(player);
+
+	private RTAHeardData(AudioStreamPlayer3DRTA player)
+	{
+		Player = player;
+	}
+
 	/// The same, of this player.
 	internal RTAHeardData Of(AudioStreamPlayer3DRTA player) => new(Low, High, Clear, Apart, From, Distance, Traced, player);
 

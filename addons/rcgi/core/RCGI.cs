@@ -220,13 +220,13 @@ public partial class RCGI : Node
 	[Export(PropertyHint.Range, "1,4,1")] public int ContactShadowResolution = 2;
 	/// Steps marched towards each light per pixel. Fewer = cheaper; too few can step over thin occluders.
 	[Export(PropertyHint.Range, "2,32,1")] public int ContactShadowSteps = 8;
-	[ExportSubgroup("Reflections")]
-	/// Traced reflections on smooth surfaces (roughness up to ReflectionMaxRoughness): per pixel one ray
+	[ExportSubgroup("Reflections (experimental)")]
+	/// Experimental, off by default. Traced reflections on smooth surfaces (roughness up to ReflectionMaxRoughness): per pixel one ray
 	/// along the mirror direction through the GI's traced scene, its hit lit by the same lights and GI.
 	/// Sharp and stable, but a simplified scene: one colour per object (no textures), flat-shaded
 	/// faces, no highlights, nothing the GI doesn't trace. Rougher surfaces reflect the GI's diffuse
 	/// light, as with this off. Costs only where surfaces are smooth enough.
-	[Export] public bool Reflections = true;
+	[Export] public bool Reflections;
 	/// The roughest surface that gets traced reflections; towards it they fade into the diffuse stand-in.
 	[Export(PropertyHint.Range, "0,1,0.05")] public float ReflectionMaxRoughness = 0.4f;
 	/// How far (m) reflection rays look; past it they see the sky.
@@ -264,14 +264,14 @@ public partial class RCGI : Node
 	/// The colour traced rays (bounce light and reflections) see on a textured mesh. Average: one colour per
 	/// mesh surface, its albedo colour x the texture's average. Per Triangle: the texture averaged over each
 	/// triangle - clothing, skin and hair get their own colours on detailed meshes, big flat surfaces don't
-	/// change. Full: the texture itself at the hit point, at a mip level matching the ray's width (sharp
-	/// in mirror-like reflections, soft in the GI). Per Triangle and Full keep the albedo textures in video
+	/// change. Texture: the texture itself at the hit point, at a mip level matching the ray's width (sharp
+	/// in mirror-like reflections, soft in the GI). Per Triangle and Texture keep the albedo textures in video
 	/// memory (TracedTextureSize). Boxes and terrains always use their average colour.
-	[Export] public TracedTextureMode TracedTextures = TracedTextureMode.Average;
-	/// Per Triangle / Full: each albedo texture is kept at this size (pixels per side, power of two) with its
+	[Export] public TracedTextureMode TracedTextures = TracedTextureMode.PerTriangle;
+	/// Per Triangle / Texture: each albedo texture is kept at this size (pixels per side, power of two) with its
 	/// mipmaps: 256 = 0.35 MB per texture. Bigger: sharper textures in close reflections.
 	[Export(PropertyHint.Range, "32,2048,1")] public int TracedTextureSize = 256;
-	/// Full: softens the traced textures by this many mip levels (each one halves their detail). 0 = as sharp
+	/// Texture: softens the traced textures by this many mip levels (each one halves their detail). 0 = as sharp
 	/// as the ray's width allows; 2-4 = smooth colour regions without Per Triangle's steps between triangles.
 	[Export(PropertyHint.Range, "0,8,0.25")] public float TracedTextureBlur = 0f;
 	/// Traced meshes are shaded with their vertex normals blended across each triangle, like the rendered
