@@ -1667,6 +1667,7 @@ public partial class RCGI : Node
 		}
 		var info = new byte[Math.Max(_terrains.Count, 1) * RCGITerrain.InfoStride];
 		int offset = 0;
+		Span<float> halves = stackalloc float[8];
 		for (int k = 0; k < _terrains.Count; k++)
 		{
 			TerrainSource ts = _terrains[k];
@@ -1678,7 +1679,8 @@ public partial class RCGI : Node
 			BinaryPrimitives.WriteSingleLittleEndian(d.Slice(12), t.MinY);
 			BinaryPrimitives.WriteSingleLittleEndian(d.Slice(16), t.MaxY);
 			TracedColors(true, ts.Albedo, ts.Emission, ts.EmissionEnergy, out Color albedo, out Color emission);
-			Span<float> halves = stackalloc float[8] { albedo.R, albedo.G, albedo.B, emission.R, emission.G, emission.B, 0, 0 };
+			halves[0] = albedo.R; halves[1] = albedo.G; halves[2] = albedo.B;
+			halves[3] = emission.R; halves[4] = emission.G; halves[5] = emission.B;
 			for (int h = 0; h < 8; h++)
 				BinaryPrimitives.WriteHalfLittleEndian(d.Slice(32 + h * 2), (Half)Mathf.Min(halves[h], 65000f));
 			BinaryPrimitives.WriteUInt32LittleEndian(d.Slice(44), ts.Spec); // colors.w
