@@ -1,7 +1,7 @@
 # Godot/Redot 3D Radiance Cascades Global Illumination + raytraced audio  
 Fast & noise free global illumination  
 Raytraced audio: walls muffle sounds, you hear them through doorways and every room has its own echo  
-Built and optimized by Claude Opus 5.5 (ew AI, am I right?)  
+Built and optimized by Claude
   
 This addon evolves as I keep working with it  
   
