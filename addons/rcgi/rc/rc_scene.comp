@@ -222,6 +222,9 @@ vec3 direct_light(uint hit, vec3 p, vec3 n, float footprint) {
 // Multi-bounce part of the outgoing radiance (arriving along ray direction d): last frame's RC
 // irradiance at the hit. Reflectance capped below 1.
 vec3 bounce_light(uint hit, vec3 p, vec3 n, vec3 d, float footprint) {
+	if (params.bias.z <= 0.0) {
+		return vec3(0.0); // RCGI.SingleBounce (or BounceEnergy 0): no lookup
+	}
 	vec3 bounce_albedo = min(hit_albedo(hit, p, footprint) * params.bias.z, vec3(0.95));
 	return bounce_albedo * (params.misc2.z > 0.5 ? sample_rc_base(p, n, -d) : sample_rc(p, n, -d));
 }

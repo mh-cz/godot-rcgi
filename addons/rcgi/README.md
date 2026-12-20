@@ -59,7 +59,12 @@ Building the level:
 - Any material works; RCGI gives each surface a copy that adds its light, at start (see Materials below).
   `BoxMesh` instances are traced as exact boxes (cheapest), any other mesh as triangles.
 - Groups: `rcgi` traces a subtree outside the level, `rcgi_ignore` leaves one out (view models, HUD props),
-  `rcgi_dynamic` on a light marks it as moving (flashlights).
+  `rcgi_dynamic` on a light marks it as moving (flashlights). Its bounce light is then drawn straight
+  from points its light lands on (`DynamicLightBounceRays` rays traced every frame, up to 4 lights): it
+  follows the light at once, one bounce, unshadowed. `DynamicLightsInProbes` relights the probes for it
+  instead (every bounce, shadowed, but it lags).
+- `SingleBounce`: light bounces once only (darker where light arrives only indirectly, cheaper, changes
+  settle in one update).
 - Omni / spot lights take part unless their bake mode is Disabled; glowing (emissive) materials light
   the level too.
 - Ground meshes: put them in the `rcgi_terrain` group (or set bool metadata `rcgi_terrain`) and they are

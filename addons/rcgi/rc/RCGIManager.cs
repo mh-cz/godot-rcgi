@@ -72,7 +72,9 @@ public partial class RCGIManager : Node
 	public bool SleepWhenSettled { get => Scene?.SleepWhenSettled ?? true; set { if (Scene != null) Scene.SleepWhenSettled = value; } }
 	public int SettleUpdates { get => Scene?.SettleUpdates ?? 4; set { if (Scene != null) Scene.SettleUpdates = value; } }
 	public float Energy { get => Scene?.Energy ?? 1.5f; set { if (Scene != null) Scene.Energy = value; } }
-	public float BounceEnergy { get => Scene?.BounceEnergy ?? 2f; set { if (Scene != null) Scene.BounceEnergy = value; } }
+	// SingleBounce: no light from the probes at ray hits (rc_scene bounce_light scales it by this).
+	public float BounceEnergy { get => Scene == null ? 2f : Scene.SingleBounce ? 0f : Scene.BounceEnergy; set { if (Scene != null) Scene.BounceEnergy = value; } }
+	private bool SingleBounce => Scene?.SingleBounce ?? false;
 	public float NormalBias { get => Scene?.NormalBias ?? 0.25f; set { if (Scene != null) Scene.NormalBias = value; } }
 	public float ViewBias { get => Scene?.ViewBias ?? 0.25f; set { if (Scene != null) Scene.ViewBias = value; } }
 	public float SkeletonMeshClearance { get => Scene?.SkeletonMeshClearance ?? 0.5f; set { if (Scene != null) Scene.SkeletonMeshClearance = value; } }
@@ -3338,7 +3340,7 @@ public partial class RCGIManager : Node
 				_mergePending = true;
 			}
 		}
-		else if (traced && gen > 1)
+		else if (traced && gen > 1 && !SingleBounce) // (single bounce: no brick's light depends on another's)
 		{
 			WakeForBounce(b, gen - 1);
 		}
@@ -4316,7 +4318,7 @@ public partial class RCGIManager : Node
 	{
 		BrickChangeData read = Interlocked.Exchange(ref _brickChanges, null);
 		float threshold = _scene.SettleThreshold;
-		if (read == null || !SleepWhenSettled || threshold <= 0f)
+		if (read == null || !SleepWhenSettled || threshold <= 0f || SingleBounce)
 			return;
 		uint limit = (uint)Mathf.Clamp(threshold * 65535f, 1f, 65535f);
 		int n = Math.Min(_level0Bricks.Count, read.Data.Length / 4);

@@ -31,37 +31,69 @@ public partial class RCGIManager
 			_reflectPipeline[m] = _rd.ComputePipelineCreate(_reflectShader[m]);
 		}
 		if (!_reflectSet[m].IsValid || !_rd.UniformSetIsValid(_reflectSet[m]))
-		{
-			RDUniform U(RenderingDevice.UniformType type, int binding, Rid rid)
-			{
-				var u = new RDUniform { UniformType = type, Binding = binding };
-				u.AddId(rid);
-				return u;
-			}
-			RDUniform Sampled(int binding, Rid sampler, Rid texture)
-			{
-				var u = new RDUniform { UniformType = RenderingDevice.UniformType.SamplerWithTexture, Binding = binding };
-				u.AddId(sampler);
-				u.AddId(texture);
-				return u;
-			}
-			const RenderingDevice.UniformType Ubo = RenderingDevice.UniformType.UniformBuffer;
-			const RenderingDevice.UniformType Ssbo = RenderingDevice.UniformType.StorageBuffer;
-			// The trace pass's set without its ray outputs and caches.
-			_reflectSet[m] = _rd.UniformSetCreate(
-			[
-				U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer),
-				U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer),
-				U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer), Sampled(37, _texSampler, _texAtlas),
-				Sampled(3, _linearSampler, _irrTex), Sampled(4, _nearestSampler, _visTex), U(Ssbo, 5, _cascadeBuffer),
-				U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 8, _lightBuffer), U(Ssbo, 14, _regionBuffer),
-			], _reflectShader[m], 0);
-		}
+			_reflectSet[m] = SceneSet(_reflectShader[m]);
 		shader = _reflectShader[m];
 		pipeline = _reflectPipeline[m];
 		set0 = _reflectSet[m];
 		return set0.IsValid;
 	}
 
-	private Rid[] ReflectRids() => [.. _reflectSet, .. _reflectPipeline, .. _reflectShader];
+	// The trace pass's set without its ray outputs and caches: the scene, its lights and the probes.
+	private Rid SceneSet(Rid shader)
+	{
+		RDUniform U(RenderingDevice.UniformType type, int binding, Rid rid)
+		{
+			var u = new RDUniform { UniformType = type, Binding = binding };
+			u.AddId(rid);
+			return u;
+		}
+		RDUniform Sampled(int binding, Rid sampler, Rid texture)
+		{
+			var u = new RDUniform { UniformType = RenderingDevice.UniformType.SamplerWithTexture, Binding = binding };
+			u.AddId(sampler);
+			u.AddId(texture);
+			return u;
+		}
+		const RenderingDevice.UniformType Ubo = RenderingDevice.UniformType.UniformBuffer;
+		const RenderingDevice.UniformType Ssbo = RenderingDevice.UniformType.StorageBuffer;
+		return _rd.UniformSetCreate(
+		[
+			U(Ubo, 0, _paramsBuffer), U(Ssbo, 1, _boxBuffer), U(Ssbo, 15, _bvhBuffer), U(Ssbo, 16, _bvhPrimBuffer), U(Ssbo, 19, _instanceBuffer),
+			U(Ssbo, 20, _blasBuffer), U(Ssbo, 21, _triBuffer), U(Ssbo, 23, _hitPageBuffer), U(Ssbo, 25, _terrainBuffer),
+			U(Ssbo, 26, _terrainHeightBuffer), U(Ssbo, 29, _tbvhBuffer), U(Ssbo, 30, _tbvhPrimBuffer), Sampled(37, _texSampler, _texAtlas),
+			Sampled(3, _linearSampler, _irrTex), Sampled(4, _nearestSampler, _visTex), U(Ssbo, 5, _cascadeBuffer),
+			U(Ssbo, 6, _probeDataBuffer), U(Ssbo, 8, _lightBuffer), U(Ssbo, 14, _regionBuffer),
+		], shader, 0);
+	}
+
+	// Moving lights' bounce (RCGI.DynamicLightsInProbes off, core/rcgi_vpl.comp): rays from each light into
+	// the scene, their hits the points the screen GI pass lights from. Compiled like the reflection pass.
+	private Rid _vplShader, _vplPipeline, _vplSet;
+	private bool _vplFailed;
+
+	/// Render thread: the moving-light bounce pass's shader, pipeline and set 0 (as ReflectBindings).
+	public bool VplBindings(out Rid shader, out Rid pipeline, out Rid set0)
+	{
+		shader = pipeline = set0 = new Rid();
+		if (!_gpuReady || _rd == null || _vplFailed)
+			return false;
+		if (!_vplShader.IsValid)
+		{
+			_vplShader = CompileShader("rcgi_vpl", "#define GEO_REFLECTIONS", "rc_common", "rc_regions", "core/rcgi_geometry", "rc_scene", "core/rcgi_vpl");
+			if (!_vplShader.IsValid)
+			{
+				_vplFailed = true;
+				return false;
+			}
+			_vplPipeline = _rd.ComputePipelineCreate(_vplShader);
+		}
+		if (!_vplSet.IsValid || !_rd.UniformSetIsValid(_vplSet))
+			_vplSet = SceneSet(_vplShader);
+		shader = _vplShader;
+		pipeline = _vplPipeline;
+		set0 = _vplSet;
+		return set0.IsValid;
+	}
+
+	private Rid[] ReflectRids() => [.. _reflectSet, .. _reflectPipeline, .. _reflectShader, _vplSet, _vplPipeline, _vplShader];
 }

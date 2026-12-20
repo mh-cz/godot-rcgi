@@ -515,7 +515,7 @@ void consider_mesh(inout Query q, int inst, vec3 o, vec3 d) {
 		return;
 	}
 #endif
-	if (q.kind == Q_ANY && ((uint(m.blas.z) >> 8u) & geo_caster_mask) == 0u) {
+	if (((uint(m.blas.z) >> 8u) & geo_caster_mask) == 0u) { // (only shadow rays and rcgi_vpl.comp set a mask)
 		return;
 	}
 #ifdef GEO_STATIC_ONLY

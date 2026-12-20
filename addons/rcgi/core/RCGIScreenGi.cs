@@ -60,6 +60,17 @@ public partial class RCGIScreenGi : CompositorEffect
 	public volatile int MoversCurrent; // the first ones, where they are now; the rest where they were lately
 	public const int MaxMovers = 16;
 
+	/// Moving lights for their bounce (RCGI.DynamicLightsInProbes off; main thread, RCGI.PackDynamicLights):
+	/// 20 floats each (layout in core/rcgi_vpl.comp), at most MaxDynLights; DynRays rays each.
+	public volatile float[] DynLights = [];
+	public volatile int DynRays = 64;
+	/// The bounce's brightness (vpl flux scale) and the screen pass's factor to the probes' units.
+	public volatile float DynStrength = 1f;
+	public const int MaxDynLights = 4, MaxDynRays = 256;
+	private const int VplBytes = 48;
+	private Rid _vplParams, _vplBuf, _vplSet1Shader;
+	private Godot.Collections.Array<RDUniform> _vplUniforms;
+
 	private RenderingDevice _rd;
 	private Rid _giTex, _nTex, _fullTex, _reflTex, _nearest, _linear;
 	// Glossy reflections: each texel's blur radius, and the horizontal pass's output (rcgi_reflect_blur.comp).
@@ -210,8 +221,17 @@ public partial class RCGIScreenGi : CompositorEffect
 		// Params UBO (layout in rcgi_screen_gi.comp and rcgi_reflect.comp), one per view.
 		float[] movers = Movers;
 		int moverCount = Math.Min(movers.Length / 12, MaxMovers);
-		var f = new float[16 + 16 + 256 + 4 + 4 + 4 + 4 + 4 + 16 + 4 + 4 + MaxMovers * 12];
-		Array.Copy(movers, 0, f, f.Length - MaxMovers * 12, moverCount * 12); // movers[], after misc6
+		var f = new float[16 + 16 + 256 + 4 + 4 + 4 + 4 + 4 + 16 + 4 + 4 + MaxMovers * 12 + 4];
+		Array.Copy(movers, 0, f, f.Length - 4 - MaxMovers * 12, moverCount * 12); // movers[], after misc6
+
+		// Moving lights' bounce: this view's vpls, traced below before the GI passes.
+		float[] dyn = DynLights;
+		int dynCount = Math.Min(dyn.Length / 20, MaxDynLights);
+		int dynRays = Math.Clamp(DynRays, 1, MaxDynRays);
+		bool vplOn = dynCount > 0 && inp.Rc is RCGIManager vrc && IsInstanceValid(vrc)
+			&& vrc.VplBindings(out _, out _, out _);
+		f[^4] = vplOn ? dynCount * dynRays : 0; // vpl_info
+		f[^3] = 1.4f / Mathf.Pi; // irradiance from radiance x area in the probes' units, x1.4 for the further bounces the probes add (measured)
 		for (int c = 0; c < 4; c++)
 		{
 			Vector4 col = c switch { 0 => proj.X, 1 => proj.Y, 2 => proj.Z, _ => proj.W };
@@ -259,7 +279,8 @@ public partial class RCGIScreenGi : CompositorEffect
 
 		// Uniform descriptions rebuilt only when a texture changes (see RCGIContactShadows), per view.
 		Rid depth = buffers.GetDepthLayer(0, msaa);
-		Rid[] now = [depth, normal, _giTex, _nTex, _fullTex, _reflTex, _reflRadius, _reflTmp, probeData, irradiance, visibility, view.Params,
+		EnsureVplBuffers();
+		Rid[] now = [_vplBuf, depth, normal, _giTex, _nTex, _fullTex, _reflTex, _reflRadius, _reflTmp, probeData, irradiance, visibility, view.Params,
 			view.Hist[0], view.Hist[1], view.HistRadius[0], view.HistRadius[1]];
 		if (view.Uniforms == null || !now.AsSpan().SequenceEqual(view.Bound))
 		{
@@ -279,8 +300,10 @@ public partial class RCGIScreenGi : CompositorEffect
 			}
 			var paramsU = new RDUniform { UniformType = RenderingDevice.UniformType.UniformBuffer, Binding = 7 };
 			paramsU.AddId(view.Params);
+			var vplU = new RDUniform { UniformType = RenderingDevice.UniformType.StorageBuffer, Binding = 9 };
+			vplU.AddId(_vplBuf);
 			view.Uniforms = [Tex(0, _nearest, depth), Tex(1, _nearest, normal), Img(2, _giTex), Img(3, _nTex),
-				Tex(4, _nearest, probeData), Tex(5, _linear, irradiance), Tex(6, _nearest, visibility), paramsU];
+				Tex(4, _nearest, probeData), Tex(5, _linear, irradiance), Tex(6, _nearest, visibility), paramsU, vplU];
 			view.ResolveUniforms = [.. view.Uniforms, Img(8, _fullTex)];
 			var reflParams = new RDUniform { UniformType = RenderingDevice.UniformType.UniformBuffer, Binding = 3 };
 			reflParams.AddId(view.Params);
@@ -304,7 +327,36 @@ public partial class RCGIScreenGi : CompositorEffect
 			}
 		}
 
+		Rid vplShader = default, vplPipeline = default, vplSet0 = default;
+		vplOn = vplOn && inp.Rc.VplBindings(out vplShader, out vplPipeline, out vplSet0);
+		if (vplOn)
+		{
+			// Params: info, then the lights (core/rcgi_vpl.comp). (Not inside the compute list: RD forbids it.)
+			var vf = new float[4 + MaxDynLights * 20];
+			vf[0] = dynCount; vf[1] = dynRays; vf[2] = Math.Max(DynStrength, 0f);
+			Array.Copy(dyn, 0, vf, 4, dynCount * 20);
+			byte[] vb = new byte[vf.Length * 4];
+			Buffer.BlockCopy(vf, 0, vb, 0, vb.Length);
+			_rd.BufferUpdate(_vplParams, 0, (uint)vb.Length, vb);
+		}
 		long list = _rd.ComputeListBegin();
+		if (vplOn)
+		{
+			if (_vplUniforms == null || _vplSet1Shader != vplShader)
+			{
+				_vplSet1Shader = vplShader;
+				var pu = new RDUniform { UniformType = RenderingDevice.UniformType.UniformBuffer, Binding = 0 };
+				pu.AddId(_vplParams);
+				var bu = new RDUniform { UniformType = RenderingDevice.UniformType.StorageBuffer, Binding = 1 };
+				bu.AddId(_vplBuf);
+				_vplUniforms = [pu, bu];
+			}
+			_rd.ComputeListBindComputePipeline(list, vplPipeline);
+			_rd.ComputeListBindUniformSet(list, vplSet0, 0);
+			_rd.ComputeListBindUniformSet(list, UniformSetCacheRD.GetCache(vplShader, 1, _vplUniforms), 1);
+			_rd.ComputeListDispatch(list, (uint)dynCount, (uint)((dynRays + 63) / 64), 1);
+			_rd.ComputeListAddBarrier(list);
+		}
 		if (scale > 1)
 		{
 			_rd.ComputeListBindComputePipeline(list, _pipeline[m]);
@@ -356,6 +408,15 @@ public partial class RCGIScreenGi : CompositorEffect
 		view.PrevWorldToClip = worldToClip;
 		view.PrevCamPos = cam.Origin;
 		view.Frame++;
+	}
+
+	// The vpl buffers (render thread), made once at their largest.
+	private void EnsureVplBuffers()
+	{
+		if (_vplBuf.IsValid)
+			return;
+		_vplBuf = _rd.StorageBufferCreate((uint)(MaxDynLights * MaxDynRays * VplBytes), new byte[MaxDynLights * MaxDynRays * VplBytes]);
+		_vplParams = _rd.UniformBufferCreate((uint)((4 + MaxDynLights * 20) * 4), new byte[(4 + MaxDynLights * 20) * 4]);
 	}
 
 	/// Views not drawn for a while (their viewport went away) lose their params buffers (render thread;
@@ -522,7 +583,7 @@ public partial class RCGIScreenGi : CompositorEffect
 		Reflection.TextureRdRid = new Rid();
 		RenderingDevice rd = _rd;
 		var rids = new List<Rid> { _giTex, _nTex, _fullTex, _reflTex, _reflRadius, _reflTmp, _nearest, _linear,
-			_blurPipelineH, _blurPipelineV, _blurShaderH, _blurShaderV };
+			_blurPipelineH, _blurPipelineV, _blurShaderH, _blurShaderV, _vplBuf, _vplParams };
 		rids.AddRange(_resolvePipeline);
 		rids.AddRange(_pipeline);
 		rids.AddRange(_resolveShader);
@@ -535,7 +596,7 @@ public partial class RCGIScreenGi : CompositorEffect
 		_retired.Clear();
 		_views.Clear();
 		_giTex = _nTex = _fullTex = _reflTex = _reflRadius = _reflTmp = _nearest = _linear = new Rid();
-		_blurPipelineH = _blurPipelineV = _blurShaderH = _blurShaderV = new Rid();
+		_blurPipelineH = _blurPipelineV = _blurShaderH = _blurShaderV = _vplBuf = _vplParams = new Rid();
 		Array.Clear(_shader);
 		Array.Clear(_pipeline);
 		Array.Clear(_resolveShader);

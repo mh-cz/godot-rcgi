@@ -49,8 +49,40 @@ layout(set = 0, binding = 7, std140) uniform Params {
 	vec4 misc5;
 	vec4 misc6; // w: how many of movers are where they are now (the rest: where they were lately)
 	vec4 movers[48]; // moving objects (RCGIScreenGi.Movers): 3 rows of world -> box space each
+	vec4 vpl_info; // x: how many vpls (moving lights' bounce, rcgi_vpl.comp; 0 = none)
 }
 p;
+
+// Moving lights' bounce (rcgi_vpl.comp): points lit by them, each a small light (no shadows).
+struct Vpl {
+	vec4 pos; // w: footprint area
+	vec4 nrm;
+	vec4 flux; // a = 0: none
+};
+layout(set = 0, binding = 9, std430) restrict readonly buffer Vpls {
+	Vpl vpls[];
+};
+
+// Irradiance at P (normal N) from the vpls, in the probes' units (rc_sample). A vpl lights only what is in
+// front of it and faces it. Each stands for a patch of its footprint's area: the angles are taken from a
+// point lifted off its surface by the patch's radius, so what is right next to it (a wall above a floor vpl)
+// gets a soft glow the patch's size instead of a hot spot, and the falloff never goes below the patch's area.
+vec3 rcgi_vpl_irradiance(vec3 P, vec3 N) {
+	vec3 e = vec3(0.0);
+	int n = int(p.vpl_info.x + 0.5);
+	for (int i = 0; i < n; i++) {
+		vec4 f = vpls[i].flux;
+		if (f.a <= 0.0) {
+			continue;
+		}
+		vec3 vn = vpls[i].nrm.xyz;
+		vec3 d = vpls[i].pos.xyz - P;
+		vec3 l = normalize(d + vn * sqrt(vpls[i].pos.w * 0.3183)); // angles: from the lifted point
+		float c = max(dot(N, l), 0.0) * max(-dot(vn, l), 0.0);
+		e += f.rgb * (c / (dot(d, d) + vpls[i].pos.w + 0.25)); // falloff: the patch's own size keeps it finite
+	}
+	return e * p.vpl_info.y;
+}
 
 float view_z(float d) {
 	return p.proj[3][3] == 0.0 ? -p.proj[3][2] / (d + p.proj[2][2]) : (d - p.proj[3][2]) / p.proj[2][2];
@@ -154,7 +186,7 @@ void main() {
 	vec3 N = normalize(mat3(p.view_to_world) * Nv);
 	vec3 V = normalize(mat3(p.view_to_world) * -Pv);
 	vec4 rc = rc_sample(P, N, N, V);
-	imageStore(out_full, px, rc.a > 0.0 ? vec4(rc.rgb, -Pv.z) : vec4(0.0, 0.0, 0.0, Pv.z));
+	imageStore(out_full, px, rc.a > 0.0 ? vec4(rc.rgb + rcgi_vpl_irradiance(P, N), -Pv.z) : vec4(0.0, 0.0, 0.0, Pv.z));
 }
 #else
 void main() {
@@ -178,7 +210,7 @@ void main() {
 	vec3 N = normalize(mat3(p.view_to_world) * Nv);
 	vec3 V = normalize(mat3(p.view_to_world) * -Pv);
 	vec4 rc = rc_sample(P, N, N, V);
-	imageStore(out_gi, q, rc.a > 0.0 ? vec4(rc.rgb, -Pv.z) : vec4(-1.0, 0.0, 0.0, -Pv.z));
+	imageStore(out_gi, q, rc.a > 0.0 ? vec4(rc.rgb + rcgi_vpl_irradiance(P, N), -Pv.z) : vec4(-1.0, 0.0, 0.0, -Pv.z));
 	imageStore(out_n, q, vec4(Nv * 0.5 + 0.5, 1.0));
 }
 #endif

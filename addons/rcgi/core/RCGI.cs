@@ -85,6 +85,11 @@ public partial class RCGI : Node
 	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float Energy = 1f;
 	/// Indirect at each bounce; reflectance (albedo x this) is capped at 0.95.
 	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float BounceEnergy = 1f;
+	/// Light bounces only once: a ray's hit counts only the light shining on it directly (sun, lamps,
+	/// glowing things), not the light it got from other surfaces. Darker, mostly in places lit only
+	/// indirectly, and cheaper: changes settle in one update, with no bounce waves spreading from them.
+	/// Off = light keeps bouncing (each further bounce scaled by BounceEnergy again).
+	[Export] public bool SingleBounce;
 	/// Multiplier on every traced material's emission, both on screen and as a GI light source.
 	[Export(PropertyHint.Range, "0,4,0.05,or_greater")]
 	public float EmissionScale
@@ -357,6 +362,31 @@ public partial class RCGI : Node
 	/// shadow lags slightly in fast motion.
 	[Export(PropertyHint.Range, "1,15")] public int SkinnedUpdateInterval = 3;
 	[ExportGroup("Dynamic")]
+	/// Lights flagged as moving (group "rcgi_dynamic", or metadata rcgi_dynamic = true; a flashlight, a
+	/// headlamp). Off (default): the probes never see them; their bounce light is drawn straight from a few
+	/// points where their light lands (DynamicLightBounceRays per light, traced every frame), so it follows
+	/// the light at once and smoothly, at no probe cost. One bounce, unshadowed, opaque surfaces only, at
+	/// most 4 lights (the nearest to the camera). On: the probes are relit for them as they move
+	/// (DynamicLightReach, DynamicLightStep, DynamicLightTurn, DynamicLightMaxWait): every bounce and
+	/// shadowed, but it lags and updates in patches.
+	[Export]
+	public bool DynamicLightsInProbes
+	{
+		get => _dynamicLightsInProbes;
+		set
+		{
+			if (_dynamicLightsInProbes == value)
+				return;
+			_dynamicLightsInProbes = value;
+			_snapFrame = ulong.MaxValue;
+		}
+	}
+	private bool _dynamicLightsInProbes;
+	/// With DynamicLightsInProbes off: rays traced from each moving light every frame (rounded to a square
+	/// number). More = smoother bounce, a little more GPU time.
+	[Export(PropertyHint.Range, "16,256,1")] public int DynamicLightBounceRays = 64;
+	/// With DynamicLightsInProbes off: how bright the moving lights' bounce is (1 = physically matched).
+	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float DynamicLightBounce = 1f;
 	/// Lights flagged as moving (group "rcgi_dynamic", or metadata rcgi_dynamic = true; e.g. a flashlight) only
 	/// update bricks within this distance (m) of the space they light when they move or turn, instead of
 	/// every brick whose rays could reach it: their bounce light keeps up near the player rather than
@@ -2517,6 +2547,10 @@ public partial class RCGI : Node
 		_screenGi.MoversCurrent = _moversCurrent;
 		List<Camera3D> cameras = _effectCameras;
 		ViewCameras(cameras);
+		int side = Math.Clamp((int)MathF.Round(MathF.Sqrt(Math.Max(DynamicLightBounceRays, 1))), 1, 16);
+		_screenGi.DynRays = side * side;
+		_screenGi.DynStrength = Mathf.Max(DynamicLightBounce, 0f);
+		_screenGi.DynLights = PackDynamicLights(cameras.Count > 0 && IsInstanceValid(cameras[0]) ? cameras[0].GlobalPosition : Vector3.Zero);
 		_screenGiHosts.RemoveAll(h => !IsInstanceValid(h.Owner));
 		foreach (Camera3D c in cameras)
 			AttachEffect(_screenGi, c, _screenGiHosts);
@@ -4738,6 +4772,8 @@ public partial class RCGI : Node
 		Array.Clear(f, o, LightFloats);
 		if (!IncludeLocalLights || !IsInstanceValid(light) || !light.IsVisibleInTree() || light.LightBakeMode == Light3D.BakeMode.Disabled)
 			return false;
+		if (!_dynamicLightsInProbes && RCGIManager.IsDynamicLight(light))
+			return false; // its bounce is drawn by the screen GI (PackDynamicLights)
 		Transform3D xf = GiTransform(light);
 
 		float range, decay, cosCone = -2f, coneExp = 1f;
@@ -4767,6 +4803,58 @@ public partial class RCGI : Node
 		f[o + 15] = 1f;
 		return true;
 	}
+
+	/// Moving lights for their bounce in the screen GI (DynamicLightsInProbes off): WriteLight's first 16
+	/// floats at their current transform plus their x axis (4), for at most RCGIScreenGi.MaxDynLights, the
+	/// nearest to `eye` first. Empty when none.
+	private float[] PackDynamicLights(Vector3 eye)
+	{
+		if (_dynamicLightsInProbes || !IncludeLocalLights)
+			return [];
+		_dynPick.Clear();
+		foreach (Light3D light in _localLights)
+			if (IsInstanceValid(light) && light.IsVisibleInTree() && light.LightBakeMode != Light3D.BakeMode.Disabled
+				&& light.LightEnergy * light.LightIndirectEnergy > 0f && RCGIManager.IsDynamicLight(light))
+				_dynPick.Add(light);
+		if (_dynPick.Count == 0)
+			return [];
+		if (_dynPick.Count > RCGIScreenGi.MaxDynLights)
+			_dynPick.Sort((a, b) => a.GlobalPosition.DistanceSquaredTo(eye).CompareTo(b.GlobalPosition.DistanceSquaredTo(eye)));
+		int n = Math.Min(_dynPick.Count, RCGIScreenGi.MaxDynLights);
+		var f = new float[n * 20];
+		for (int i = 0; i < n; i++)
+		{
+			Light3D light = _dynPick[i];
+			Transform3D xf = light.GlobalTransform;
+			float range, decay, cosCone = -2f, coneExp = 1f;
+			Vector3 dir = Vector3.Zero;
+			if (light is SpotLight3D spot)
+			{
+				range = spot.SpotRange;
+				decay = spot.SpotAttenuation;
+				cosCone = Mathf.Cos(Mathf.DegToRad(spot.SpotAngle));
+				coneExp = 1f / Mathf.Max(spot.SpotAngleAttenuation, 1e-4f);
+				dir = -xf.Basis.Z.Normalized();
+			}
+			else
+			{
+				var omni = (OmniLight3D)light;
+				range = omni.OmniRange;
+				decay = omni.OmniAttenuation;
+			}
+			Color c = light.LightColor.SrgbToLinear() * (light.LightEnergy * Mathf.Pi * light.LightIndirectEnergy);
+			int o = i * 20;
+			PutVec4(f, o, xf.Origin, range);
+			f[o + 4] = c.R; f[o + 5] = c.G; f[o + 6] = c.B; f[o + 7] = decay;
+			PutVec4(f, o + 8, dir, cosCone);
+			f[o + 12] = coneExp;
+			f[o + 13] = light.ShadowCasterMask & CasterLayers;
+			PutVec4(f, o + 16, xf.Basis.X.Normalized(), 0f);
+		}
+		return f;
+	}
+
+	private readonly List<Light3D> _dynPick = [];
 
 	// Moving lights where the GI has them (DynamicLightStep): held transform, and since when a step waits.
 	private readonly Dictionary<Light3D, (Transform3D Xf, ulong WaitingSince)> _heldLights = [];
