@@ -4,7 +4,8 @@
 // and each hit becomes a small light of its own (a virtual point light): where the ray landed, facing out
 // of the surface, as bright as the light it got times the surface's colour. rcgi_screen_gi.comp adds their
 // light to every pixel (rcgi_vpl_irradiance). The pattern is fixed to the light, so the bounce follows it
-// smoothly, the same frame; one bounce, and nothing blocks the light between a hit and what it lights.
+// smoothly; one bounce, and nothing blocks the light between a hit and what it lights. (Easing it in over
+// time, RCGI.DynamicLightBounceBlend, is per pixel in rcgi_screen_gi.comp: in place, nothing travels.)
 // RCGIManager compiles it after rc_common, rc_regions, core/rcgi_geometry and rc_scene (set 0: the
 // manager's scene, RCGIManager.VplBindings); set 1 belongs to RCGIScreenGi.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -31,6 +32,17 @@ layout(set = 1, binding = 1, std430) restrict writeonly buffer Vpls {
 
 const float VPL_PI = 3.14159265;
 
+// Slot idx: this frame's vpl, or none.
+void vpl_store(int idx, bool hit, vec4 pos, vec3 nrm, vec3 flux) {
+	if (!hit) {
+		vpls[idx].flux = vec4(0.0);
+		return;
+	}
+	vpls[idx].pos = pos;
+	vpls[idx].nrm = vec4(nrm, 0.0);
+	vpls[idx].flux = vec4(flux, 1.0);
+}
+
 void main() {
 	int li = int(gl_WorkGroupID.x);
 	int rays = int(vp.info.y + 0.5);
@@ -39,8 +51,8 @@ void main() {
 		return;
 	}
 	int idx = li * rays + r;
-	vpls[idx].flux = vec4(0.0);
 	if (li >= int(vp.info.x + 0.5)) {
+		vpl_store(idx, false, vec4(0.0), vec3(0.0), vec3(0.0));
 		return;
 	}
 	vec4 pr = vp.light[li * 5];
@@ -52,8 +64,8 @@ void main() {
 
 	// Stratified over the cone (or sphere) in equal solid angles: an n x m grid in (cos, angle round), each
 	// ray at its cell's centre; the same every frame, so the hits slide with the light.
-	int n = max(int(sqrt(float(rays))), 1);
-	int m = (rays + n - 1) / n;
+	int n = 1 << (findMSB(rays) / 2); // rays: a power of 2 (RCGI.DynamicLightBounceRays), n x m = rays exactly
+	int m = rays / n;
 	float u = (float(r / m) + 0.5) / float(n);
 	float v = (float(r % m) + 0.5) / float(m);
 	float cos_lo = omni ? -1.0 : dc.w;
@@ -71,11 +83,15 @@ void main() {
 
 	float range = pr.w;
 	geo_caster_mask = uint(sp.y);
+	// Skeleton meshes (characters) are passed through: a headlamp's rays hit its wearer's own head and
+	// arms, and those hits, swinging with every step, lit the wall beside them in flashes.
+	geo_dynamic_min_t = 1e30;
 	float t;
 	bool inside;
 	uint id = closest_in_interval(pr.xyz, d, 0.02, range, t, inside);
 	geo_caster_mask = 0xFFFFFu;
 	if (id == GEO_NONE || inside) {
+		vpl_store(idx, false, vec4(0.0), vec3(0.0), vec3(0.0));
 		return;
 	}
 	float att = light_attenuation(t, range, cd.a);
@@ -84,13 +100,12 @@ void main() {
 		att *= 1.0 - pow(rim, sp.x);
 	}
 	if (att <= 1e-5) {
+		vpl_store(idx, false, vec4(0.0), vec3(0.0), vec3(0.0));
 		return;
 	}
 	vec3 p = pr.xyz + d * t;
 	vec3 nrm = hit_normal_facing(id, p, d);
 	float area = omega * t * t; // the ray's footprint (facing it)
 	vec3 albedo = hit_albedo(id, p, sqrt(area));
-	vpls[idx].pos = vec4(p + nrm * 0.02, area);
-	vpls[idx].nrm = vec4(nrm, 0.0);
-	vpls[idx].flux = vec4(albedo * cd.rgb * att * area * vp.info.z, 1.0);
+	vpl_store(idx, true, vec4(p + nrm * 0.02, area), nrm, albedo * cd.rgb * att * area * vp.info.z);
 }

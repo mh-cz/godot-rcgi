@@ -382,11 +382,17 @@ public partial class RCGI : Node
 		}
 	}
 	private bool _dynamicLightsInProbes;
-	/// With DynamicLightsInProbes off: rays traced from each moving light every frame (rounded to a square
-	/// number). More = smoother bounce, a little more GPU time.
-	[Export(PropertyHint.Range, "16,256,1")] public int DynamicLightBounceRays = 64;
+	/// With DynamicLightsInProbes off: rays traced from each moving light every frame (a power of 2: other
+	/// numbers set from code are rounded down to one). More = smoother bounce and less flicker near small
+	/// things, a little more GPU time.
+	[Export(PropertyHint.Enum, "16:16,32:32,64:64,128:128,256:256")] public int DynamicLightBounceRays = 256;
 	/// With DynamicLightsInProbes off: how bright the moving lights' bounce is (1 = physically matched).
 	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float DynamicLightBounce = 1f;
+	/// With DynamicLightsInProbes off: how long (s) the moving lights' bounce takes to catch up (the time
+	/// to go ~63% of the way). Eased in place, per point on screen: where the light leaves it fades out,
+	/// where it arrives it fades in (nothing slides along). Needs GiResolution 2 or more. 0 = at once.
+	[Export(PropertyHint.Range, "0,1,0.01,or_greater,suffix:s")] public float DynamicLightBounceBlend = 0.1f;
+	private ulong _dynBlendUsec;
 	/// Lights flagged as moving (group "rcgi_dynamic", or metadata rcgi_dynamic = true; e.g. a flashlight) only
 	/// update bricks within this distance (m) of the space they light when they move or turn, instead of
 	/// every brick whose rays could reach it: their bounce light keeps up near the player rather than
@@ -2547,9 +2553,12 @@ public partial class RCGI : Node
 		_screenGi.MoversCurrent = _moversCurrent;
 		List<Camera3D> cameras = _effectCameras;
 		ViewCameras(cameras);
-		int side = Math.Clamp((int)MathF.Round(MathF.Sqrt(Math.Max(DynamicLightBounceRays, 1))), 1, 16);
-		_screenGi.DynRays = side * side;
+		_screenGi.DynRays = 1 << Math.Clamp(System.Numerics.BitOperations.Log2((uint)Math.Max(DynamicLightBounceRays, 1)), 4, 8); // 16..256
 		_screenGi.DynStrength = Mathf.Max(DynamicLightBounce, 0f);
+		ulong nowUsec = Time.GetTicksUsec();
+		float frameDt = _dynBlendUsec == 0 ? 1f / 60f : Mathf.Clamp((nowUsec - _dynBlendUsec) / 1e6f, 0f, 0.25f);
+		_dynBlendUsec = nowUsec;
+		_screenGi.DynBlend = DynamicLightBounceBlend <= 0f ? 1f : 1f - Mathf.Exp(-frameDt / DynamicLightBounceBlend);
 		_screenGi.DynLights = PackDynamicLights(cameras.Count > 0 && IsInstanceValid(cameras[0]) ? cameras[0].GlobalPosition : Vector3.Zero);
 		_screenGiHosts.RemoveAll(h => !IsInstanceValid(h.Owner));
 		foreach (Camera3D c in cameras)

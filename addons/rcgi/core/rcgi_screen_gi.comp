@@ -28,9 +28,16 @@ layout(set = 0, binding = 1) uniform sampler2D normal_tex; // Godot's normal_rou
 layout(set = 0, binding = 2, rgba16f) uniform restrict readonly image2D low_gi;
 layout(set = 0, binding = 3, rgba8) uniform restrict readonly image2D low_n;
 layout(set = 0, binding = 8, rgba16f) uniform restrict writeonly image2D out_full;
+// This frame's eased moving-light bounce from the low-res pass (rcgi_vpl_eased): pixels that do their own
+// lookup take it from there, so they ease too.
+layout(set = 0, binding = 10, rgba16f) uniform restrict readonly image2D vpl_low;
 #else
 layout(set = 0, binding = 2, rgba16f) uniform restrict writeonly image2D out_gi;
 layout(set = 0, binding = 3, rgba8) uniform restrict writeonly image2D out_n;
+// The moving lights' bounce of the last frame and this one, per low-res pixel (this view's own, ping-pong):
+// rgb its light, a the view depth it was at (0 = none). Eased in place, per surface point.
+layout(set = 0, binding = 10, rgba16f) uniform restrict readonly image2D vpl_prev;
+layout(set = 0, binding = 11, rgba16f) uniform restrict writeonly image2D vpl_out;
 #endif
 layout(set = 0, binding = 4) uniform sampler2D rc_probe_data;
 layout(set = 0, binding = 5) uniform sampler2D rc_irradiance; // linear
@@ -49,7 +56,8 @@ layout(set = 0, binding = 7, std140) uniform Params {
 	vec4 misc5;
 	vec4 misc6; // w: how many of movers are where they are now (the rest: where they were lately)
 	vec4 movers[48]; // moving objects (RCGIScreenGi.Movers): 3 rows of world -> box space each
-	vec4 vpl_info; // x: how many vpls (moving lights' bounce, rcgi_vpl.comp; 0 = none)
+	vec4 vpl_info; // x how many vpls (moving lights' bounce, rcgi_vpl.comp; 0 = none), y their scale, z blend
+	               // towards this frame (1 = none, RCGI.DynamicLightBounceBlend), w last frame's vpl light valid
 }
 p;
 
@@ -79,7 +87,7 @@ vec3 rcgi_vpl_irradiance(vec3 P, vec3 N) {
 		vec3 d = vpls[i].pos.xyz - P;
 		vec3 l = normalize(d + vn * sqrt(vpls[i].pos.w * 0.3183)); // angles: from the lifted point
 		float c = max(dot(N, l), 0.0) * max(-dot(vn, l), 0.0);
-		e += f.rgb * (c / (dot(d, d) + vpls[i].pos.w + 0.25)); // falloff: the patch's own size keeps it finite
+		e += f.rgb * (c / (dot(d, d) + vpls[i].pos.w + 1.0)); // falloff: the patch's own size (and 1 m²) keeps it finite and steady up close
 	}
 	return e * p.vpl_info.y;
 }
@@ -186,9 +194,75 @@ void main() {
 	vec3 N = normalize(mat3(p.view_to_world) * Nv);
 	vec3 V = normalize(mat3(p.view_to_world) * -Pv);
 	vec4 rc = rc_sample(P, N, N, V);
-	imageStore(out_full, px, rc.a > 0.0 ? vec4(rc.rgb + rcgi_vpl_irradiance(P, N), -Pv.z) : vec4(0.0, 0.0, 0.0, Pv.z));
+	vec3 vpl = vec3(-1.0);
+	if (scale > 1 && p.vpl_info.z < 1.0) {
+		// The eased bounce of the nearest low-res sample on this surface (depth within a tolerance that
+		// grows at grazing angles), else this frame's own.
+		ivec2 ls = low_size();
+		ivec2 b = ivec2(floor((vec2(px) + 0.5) / float(scale) - 0.5));
+		float z = -Pv.z;
+		float tol = 0.03 + 0.5 * (1.0 - abs(dot(N, V)));
+		float best = 1e30;
+		for (int i = 0; i < 4; i++) {
+			ivec2 t = clamp(b + ivec2(i & 1, i >> 1), ivec2(0), ls - 1);
+			vec4 h = imageLoad(vpl_low, t);
+			float dz = abs(h.a - z);
+			if (h.a > 0.0 && dz <= tol * z && dz < best) {
+				best = dz;
+				vpl = h.rgb;
+			}
+		}
+	}
+	if (vpl.r < 0.0) {
+		vpl = rcgi_vpl_irradiance(P, N);
+	}
+	imageStore(out_full, px, rc.a > 0.0 ? vec4(rc.rgb + vpl, -Pv.z) : vec4(0.0, 0.0, 0.0, Pv.z));
 }
 #else
+// This frame's vpl light at P, eased from last frame's at the same surface point (vpl_info.z; reprojected
+// with last frame's camera, bilinear over the low-res samples on the same surface; none there - just
+// uncovered, sky - takes this frame's). Stored for the next frame. z: P's view depth.
+vec3 rcgi_vpl_eased(vec3 P, vec3 N, vec3 V, float z, int scale, ivec2 full, ivec2 low) {
+	vec3 now = rcgi_vpl_irradiance(P, N);
+	vec3 result = now;
+	float k = p.vpl_info.z;
+	if (k < 1.0 && p.vpl_info.w > 0.5) {
+		vec4 clip = p.prev_world_to_clip * vec4(P, 1.0);
+		if (clip.w > 1e-4) {
+			vec2 pix = (clip.xy / clip.w * 0.5 + 0.5) * vec2(full);
+			vec2 tq = (pix - 0.5 - float(scale / 2)) / float(scale); // low-res texel t's centre: t * scale + scale / 2 + 0.5
+			ivec2 b = ivec2(floor(tq));
+			vec2 f = tq - vec2(b);
+			float zprev = p.proj[3][3] == 0.0 ? clip.w : z;
+			// Same surface: depth within a few percent - much more at grazing angles, where the depth changes
+			// fast across a low-res texel (a wall beside the camera: stripes of rejected texels flickered).
+			float tol = 0.03 + 0.5 * (1.0 - abs(dot(N, V)));
+			vec3 hist = vec3(0.0);
+			float hw = 0.0;
+			for (int i = 0; i < 4; i++) {
+				ivec2 o = ivec2(i & 1, i >> 1);
+				ivec2 t = b + o;
+				if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, low))) {
+					continue;
+				}
+				vec4 h = imageLoad(vpl_prev, t);
+				if (h.a <= 0.0 || abs(h.a - zprev) > tol * zprev) {
+					continue;
+				}
+				float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+				hist += h.rgb * w;
+				hw += w;
+			}
+			if (hw > 1e-3) {
+				result = mix(hist / hw, now, k);
+			}
+		}
+	}
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+	imageStore(vpl_out, q, vec4(result, z));
+	return result;
+}
+
 void main() {
 	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 low = low_size();
@@ -202,6 +276,7 @@ void main() {
 	if (d <= 0.0) {
 		imageStore(out_gi, q, vec4(-1.0, 0.0, 0.0, 0.0)); // sky
 		imageStore(out_n, q, vec4(0.5, 0.5, 1.0, 0.0));
+		imageStore(vpl_out, q, vec4(0.0));
 		return;
 	}
 	vec3 Pv = view_pos(vec2(px) + 0.5, d);
@@ -210,7 +285,8 @@ void main() {
 	vec3 N = normalize(mat3(p.view_to_world) * Nv);
 	vec3 V = normalize(mat3(p.view_to_world) * -Pv);
 	vec4 rc = rc_sample(P, N, N, V);
-	imageStore(out_gi, q, rc.a > 0.0 ? vec4(rc.rgb + rcgi_vpl_irradiance(P, N), -Pv.z) : vec4(-1.0, 0.0, 0.0, -Pv.z));
+	vec3 vpl = rcgi_vpl_eased(P, N, V, -Pv.z, scale, full, low);
+	imageStore(out_gi, q, rc.a > 0.0 ? vec4(rc.rgb + vpl, -Pv.z) : vec4(-1.0, 0.0, 0.0, -Pv.z));
 	imageStore(out_n, q, vec4(Nv * 0.5 + 0.5, 1.0));
 }
 #endif

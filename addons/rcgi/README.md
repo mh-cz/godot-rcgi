@@ -61,7 +61,7 @@ Building the level:
 - Groups: `rcgi` traces a subtree outside the level, `rcgi_ignore` leaves one out (view models, HUD props),
   `rcgi_dynamic` on a light marks it as moving (flashlights). Its bounce light is then drawn straight
   from points its light lands on (`DynamicLightBounceRays` rays traced every frame, up to 4 lights): it
-  follows the light at once, one bounce, unshadowed. `DynamicLightsInProbes` relights the probes for it
+  follows the light, at once (`DynamicLightBounceBlend` eases it in and out instead), one bounce, unshadowed. `DynamicLightsInProbes` relights the probes for it
   instead (every bounce, shadowed, but it lags).
 - `SingleBounce`: light bounces once only (darker where light arrives only indirectly, cheaper, changes
   settle in one update).
@@ -239,7 +239,37 @@ makes a noise, not every frame for every NPC: or let an `AudioListener3DRTA` do 
 there, without being asked:
 
 ```csharp
-listener.AudioDetected += h => TurnTo(h.From);   // h: an RTAHeardData, with Player, LevelDb, From, Muffled...
+public partial class Guard : CharacterBody3D
+{
+    AudioListener3DRTA ear;
+    Vector3 look_at;
+    bool alert;
+
+    public override void _Ready()
+    {
+        // At head height; only what's in the "player_noise" group, at -45 dB or louder there.
+        ear = new AudioListener3DRTA
+        {
+            Position = new Vector3(0f, 1.6f, 0f),
+            Filter = AudioListener3DRTA.FilterMode.Group,
+            GroupName = "player_noise",
+            MinLevelDb = -45f,
+        };
+        AddChild(ear);
+        ear.AudioDetected += OnAudioDetected;
+    }
+
+    void OnAudioDetected(RTAHeardData h)
+    {
+        // Nothing in between: look at the sound. Otherwise look the way it came (the doorway).
+        look_at = h.Clear ? h.Player.GlobalPosition : ear.GlobalPosition + h.From * 3f;
+
+        if (h.LevelDb > -25f && h.Muffled < 0.4f)
+            alert = true;  // loud and clear: close, go and look
+        else
+            GD.Print($"{Name}: heard {h.Player.Name} ({h.LevelDb:0} dB, muffled {h.Muffled:0.0})");
+    }
+}
 ```
 
 `h` is an `RTAHeardData`, as from a hearing query. It comes on the main thread, from `RCGIRTA`'s `_Process`. The same
