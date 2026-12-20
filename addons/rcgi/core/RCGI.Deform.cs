@@ -211,6 +211,8 @@ public partial class RCGI : ISerializationListener
 			if (IsInstanceValid(sk) && sk.IsConnected(Skeleton3D.SignalName.SkeletonUpdated, p.Hook))
 				sk.Disconnect(Skeleton3D.SignalName.SkeletonUpdated, p.Hook);
 		_skeletonPoses.Clear();
+		_posesSkeleton = null;
+		_posesLast = null;
 	}
 
 	/// The editor reloads C#: the hooks go now, while they are valid (BonePose connects new ones after).
@@ -221,6 +223,19 @@ public partial class RCGI : ISerializationListener
 	/// Bone `bone` of `skeleton`'s global pose (skeleton space) as drawn, modifiers included. Main thread.
 	private Transform3D BonePose(Skeleton3D skeleton, int bone)
 	{
+		Transform3D[] poses = SkeletonPoses(skeleton);
+		return poses != null && bone < poses.Length ? poses[bone] : skeleton.GetBoneGlobalPose(bone);
+	}
+
+	private Skeleton3D _posesSkeleton;
+	private RCGISkeletonPoses _posesLast;
+
+	/// All of `skeleton`'s global bone poses as last drawn, or null before its first update (then read the
+	/// skeleton directly). Main thread.
+	private Transform3D[] SkeletonPoses(Skeleton3D skeleton)
+	{
+		if (skeleton == _posesSkeleton && _posesLast != null)
+			return _posesLast.Fresh ? _posesLast.Poses : null;
 		if (!_skeletonPoses.TryGetValue(skeleton, out RCGISkeletonPoses p))
 		{
 			if (_skeletonPoses.Count > 0 && _skeletonPoses.Count % 32 == 0) // drop freed skeletons now and then
@@ -231,7 +246,9 @@ public partial class RCGI : ISerializationListener
 			_skeletonPoses[skeleton] = p;
 			skeleton.Connect(Skeleton3D.SignalName.SkeletonUpdated, p.Hook);
 		}
-		return p.Fresh && bone < p.Poses.Length ? p.Poses[bone] : skeleton.GetBoneGlobalPose(bone);
+		_posesSkeleton = skeleton;
+		_posesLast = p;
+		return p.Fresh ? p.Poses : null;
 	}
 
 	/// One skin's matrices this frame (UpdateDeformFrame).

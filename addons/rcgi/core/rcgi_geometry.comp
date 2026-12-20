@@ -35,6 +35,10 @@
 #define MESH_REFLECT_ONLY 8 // hair cards etc. on skeleton meshes: hit only by passes that define GEO_REFLECTIONS
 #define MESH_ALPHA_TEST 16 // alpha scissor / hash: hits on texels with alpha below colors.w bits 1-7 / 127 pass through
 #define MESH_NO_REFLECT 32 // skeleton meshes' rigid bone pieces where reflections see the deformed mesh (rcgi_deform.comp)
+#define MESH_MOVING 64 // dynamic (see BOX_MOVING): hit only by reflections and sound
+// Dynamic moving objects (RCGI.MovingObjectsAffectGi off) are seen by reflections and sound only:
+// meshes get MESH_MOVING, boxes colors.w bit 0 (BOX_MOVING; unused otherwise on boxes).
+#define BOX_MOVING 1u
 
 // Transparent primitives (glass, foliage cards: RCGIScene, transparent materials) are not in the main
 // BVH - rays and shadow rays pass through them - but in a second, separate one: transmittance() walks it
@@ -82,7 +86,7 @@ layout(set = 0, binding = 16, std430) restrict readonly buffer BvhPrims {
 
 // 96 bytes. rows = world_to_local (mesh space), colours packed as for boxes,
 // blas.x = first node of its surface's BVH in blas_nodes, blas.y = first triangle in tris,
-// blas.z = flags (MESH_TWO_SIDED, MESH_DYNAMIC, MESH_REFLECT_ONLY, MESH_ALPHA_TEST, MESH_NO_REFLECT), render layers << 8.
+// blas.z = flags (MESH_TWO_SIDED, MESH_DYNAMIC, MESH_REFLECT_ONLY, MESH_ALPHA_TEST, MESH_NO_REFLECT, MESH_MOVING), render layers << 8.
 // colors.w: bit 0 = smooth normals (RCGI.SmoothTracedNormals), bits 1-7 = alpha x 127 (MESH_ALPHA_TEST: the cut
 // threshold; transparent: its coverage, see hit_glass), bits 8-15 = mip bias x 16 (TracedTextureBlur),
 // 16-23 / 24-31 = roughness / metallic x 255 (hit_spec; boxes and terrains carry them in colors.w too).
@@ -433,7 +437,19 @@ struct Query {
 
 // Ties go to the higher id for Q_INTERVAL (as a plain loop over boxes did with <=), so results don't
 // depend on BVH visit order.
+// Whether rays of this pass go through box i (a moving one, BOX_MOVING, outside reflections).
+bool box_skipped(int i) {
+#ifdef GEO_REFLECTIONS
+	return false;
+#else
+	return (boxes[i].colors.w & BOX_MOVING) != 0u;
+#endif
+}
+
 void consider_box(inout Query q, int i, vec3 o, vec3 d) {
+	if (box_skipped(i)) {
+		return;
+	}
 	float tn, tf;
 	if (!intersect_box(i, o, d, tn, tf)) {
 		return;
@@ -491,7 +507,7 @@ void consider_tri(inout Query q, int inst, int local_tri, int t, vec3 o, vec3 d,
 void consider_mesh(inout Query q, int inst, vec3 o, vec3 d) {
 	MeshInstance m = instances[inst];
 #ifndef GEO_REFLECTIONS
-	if ((m.blas.z & MESH_REFLECT_ONLY) != 0) {
+	if ((m.blas.z & (MESH_REFLECT_ONLY | MESH_MOVING)) != 0) {
 		return;
 	}
 #else
@@ -800,7 +816,7 @@ vec3 transmittance_except(vec3 o, vec3 d, float t0, float t1, int skip) {
 				}
 				if (p < boxes_n) {
 					float tn, tf;
-					if (intersect_box(p, o, d, tn, tf) && max(tn, t0) < min(tf, t1)) {
+					if (!box_skipped(p) && intersect_box(p, o, d, tn, tf) && max(tn, t0) < min(tf, t1)) {
 						t *= colors_albedo(boxes[p].colors);
 					}
 				} else {
@@ -846,7 +862,7 @@ uint nearest_transparent(vec3 o, vec3 d, float t1, out float best, out int prim)
 				int p = int(tbvh_prims[k]);
 				if (p < boxes_n) {
 					float tn, tf;
-					if (intersect_box(p, o, d, tn, tf)) {
+					if (!box_skipped(p) && intersect_box(p, o, d, tn, tf)) {
 						float th = tn > 1e-4 ? tn : tf;
 						if (th > 1e-4 && th < best) {
 							best = th;

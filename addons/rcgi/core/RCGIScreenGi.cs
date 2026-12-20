@@ -54,6 +54,12 @@ public partial class RCGIScreenGi : CompositorEffect
 
 	private volatile Inputs _in;
 
+	/// Objects moving now (RCGIManager.PushMoverBoxes, main thread): 12 floats per box, the rows of world ->
+	/// box space (|x|, |y|, |z| < 1 inside), at most MaxMovers. Packed after the params (rcgi_screen_gi.comp).
+	public volatile float[] Movers = [];
+	public volatile int MoversCurrent; // the first ones, where they are now; the rest where they were lately
+	public const int MaxMovers = 16;
+
 	private RenderingDevice _rd;
 	private Rid _giTex, _nTex, _fullTex, _reflTex, _nearest, _linear;
 	// Glossy reflections: each texel's blur radius, and the horizontal pass's output (rcgi_reflect_blur.comp).
@@ -202,7 +208,10 @@ public partial class RCGIScreenGi : CompositorEffect
 		Projection worldToClip = proj * new Projection(cam.AffineInverse());
 
 		// Params UBO (layout in rcgi_screen_gi.comp and rcgi_reflect.comp), one per view.
-		var f = new float[16 + 16 + 256 + 4 + 4 + 4 + 4 + 4 + 16 + 4 + 4];
+		float[] movers = Movers;
+		int moverCount = Math.Min(movers.Length / 12, MaxMovers);
+		var f = new float[16 + 16 + 256 + 4 + 4 + 4 + 4 + 4 + 16 + 4 + 4 + MaxMovers * 12];
+		Array.Copy(movers, 0, f, f.Length - MaxMovers * 12, moverCount * 12); // movers[], after misc6
 		for (int c = 0; c < 4; c++)
 		{
 			Vector4 col = c switch { 0 => proj.X, 1 => proj.Y, 2 => proj.Z, _ => proj.W };
@@ -222,7 +231,7 @@ public partial class RCGIScreenGi : CompositorEffect
 		BitConverter.TryWriteBytes(bytes.AsSpan(o + 4), inp.VisRes);
 		BitConverter.TryWriteBytes(bytes.AsSpan(o + 8), inp.Tile);
 		BitConverter.TryWriteBytes(bytes.AsSpan(o + 12), scale);
-		float[] tail = [inp.VisRange, inp.NormalBias, inp.ViewBias, inp.UseVisibility ? 1f : 0f, inp.SmoothVisibility ? 1f : 0f, size.X, size.Y, 0f,
+		float[] tail = [inp.VisRange, inp.NormalBias, inp.ViewBias, inp.UseVisibility ? 1f : 0f, inp.SmoothVisibility ? 1f : 0f, size.X, size.Y, moverCount,
 			inp.ReflectRoughness, inp.Energy, inp.ReflectDistance, Math.Max(inp.ReflectScale, 1), // misc3, misc4: rcgi_reflect.comp
 			inp.ReflectShadowed, inp.ReflectBlur, Math.Clamp(inp.ReflectBounces, 1, 4), 0f];
 		Buffer.BlockCopy(tail, 0, bytes, o + 16, tail.Length * 4);
@@ -241,6 +250,7 @@ public partial class RCGIScreenGi : CompositorEffect
 		prevF[19] = Math.Clamp(inp.ReflectSpread, 2, 4);
 		Vector3 prevPos = view.HasPrev ? view.PrevCamPos : cam.Origin; // misc6
 		prevF[20] = prevPos.X; prevF[21] = prevPos.Y; prevF[22] = prevPos.Z;
+		prevF[23] = Math.Min(MoversCurrent, moverCount); // misc6.w (rcgi_screen_gi.comp)
 		Buffer.BlockCopy(prevF, 0, bytes, pm, prevF.Length * 4);
 		if (!view.Params.IsValid)
 			view.Params = _rd.UniformBufferCreate((uint)bytes.Length, bytes);
@@ -459,7 +469,7 @@ public partial class RCGIScreenGi : CompositorEffect
 
 	private bool Compile(bool msaa)
 	{
-		string src = RCGIPaths.ReadShader(RCGIPaths.Core + "/rcgi_screen_gi.comp");
+		string src = RCGIPaths.ExpandIncludes(RCGIPaths.ReadShader(RCGIPaths.Core + "/rcgi_screen_gi.comp"));
 		Rid Build(string defines, string name)
 		{
 			RDShaderSpirV spirv = _rd.ShaderCompileSpirVFromSource(new RDShaderSource

@@ -379,6 +379,49 @@ public partial class RCGI : Node
 	/// the whole scene every frame they move. Bigger objects (doors, platforms) keep full reach.
 	[Export(PropertyHint.Range, "0,10,0.1,or_greater")] public float SmallObjectSize = 2.5f;
 	[Export(PropertyHint.Range, "1,40,0.5,or_greater")] public float SmallObjectReach = 12f;
+	/// Probes stay on within this distance (m) of objects while they move (doors, platforms, a spinning
+	/// block), also in open air where none would be, and for a few seconds after the object left, so
+	/// something that keeps coming back keeps them. Without it, a moving object's surfaces away from the
+	/// floor and walls get darker, blotchy light. 0 = off.
+	[Export(PropertyHint.Range, "0,3,0.1,or_greater,suffix:m")] public float MovingProbeMargin = 1f;
+	/// Moving objects (boxes and meshes, not skeleton meshes or glowing objects) block and bounce light into
+	/// the probes while they move. Off = while an object moves faster than MovingObjectDynamicSpeed,
+	/// MovingObjectDynamicTurnSpeed or MovingObjectDynamicScaleSpeed, and until it has been slower than
+	/// that for MovingObjectSettleTime, it only receives GI: the probes, their visibility
+	/// and probe placement don't see it (nothing goes stale behind it, so no dark spots on or around it, and
+	/// moving costs no GI updates) and it darkens what is near it as a box (MovingObjectOcclusion). Slower
+	/// moves (a door) stay in the GI. Sound always hears it where it is. Once it settles it is
+	/// traced where it stopped. Reflections see it either way. Nodes in
+	/// the group "rcgi_moving_gi" (or under one) always affect the GI while they move.
+	[Export]
+	public bool MovingObjectsAffectGi
+	{
+		get => _movingObjectsAffectGi;
+		set
+		{
+			if (_movingObjectsAffectGi == value)
+				return;
+			_movingObjectsAffectGi = value;
+			_snapFrame = ulong.MaxValue;
+		}
+	}
+	private volatile bool _movingObjectsAffectGi;
+	/// With MovingObjectsAffectGi off: how long (s) a moving object has to stand still before the GI traces
+	/// it again. Shorter = it shows in the GI sooner after stopping; a pause shorter than this (a door
+	/// between swings) costs nothing.
+	[Export(PropertyHint.Range, "0.1,5,0.1,or_greater,suffix:s")] public float MovingObjectSettleTime = 1f;
+	/// With MovingObjectsAffectGi off: an object moving faster than this (m/s) stops blocking light in the GI
+	/// (see MovingObjectsAffectGi). Slower ones (doors, lifts) stay in it: the GI keeps up with them.
+	[Export(PropertyHint.Range, "0,20,0.1,or_greater,suffix:m/s")] public float MovingObjectDynamicSpeed = 3f;
+	/// With MovingObjectsAffectGi off: the same for turning, degrees per second (a fan, a spinning block).
+	[Export(PropertyHint.Range, "0,720,1,or_greater,suffix:°/s")] public float MovingObjectDynamicTurnSpeed = 120f;
+	/// With MovingObjectsAffectGi off: the same for growing or shrinking, times its size per second (1 = it
+	/// doubles or halves in a second).
+	[Export(PropertyHint.Range, "0,10,0.05,or_greater")] public float MovingObjectDynamicScaleSpeed = 1f;
+	/// With MovingObjectsAffectGi off: how strongly a moving object darkens the GI on surfaces near it (the
+	/// floor under it, a wall it passes), as an analytic box occluder applied in the material shader.
+	/// 0 = none.
+	[Export(PropertyHint.Range, "0,1.5,0.05")] public float MovingObjectOcclusion = 1f;
 	/// While static geometry moves (doors, objects, glass, glowing things - not skeleton meshes), the probes
 	/// around it are placed again at most this often (s), so they follow it as it moves; the first change
 	/// after a quiet spell is picked up right away. Longer = less work while things move; 0 = every frame
@@ -674,6 +717,8 @@ public partial class RCGI : Node
 		public Color Transmit;
 		public float Coverage; // transparent: its alpha (how much of its own colour reflections see)
 		public uint Spec; // SurfaceSpec: roughness / metallic for reflection bounces
+		/// In the group rcgi_moving_gi (or under one): affects the GI while it moves (MovingObjectsAffectGi).
+		public bool MovesGi;
 	}
 
 	/// One traced surface of a non-box MeshInstance3D, or (skinned meshes) the part of a surface that
@@ -713,6 +758,7 @@ public partial class RCGI : Node
 		/// until then (or if it can't be read) as glass of its average alpha.
 		public bool AlphaTest;
 		public float AlphaCut; // alpha below which a texel is a hole
+		public bool MovesGi; // see BoxSource
 		public TracedTexture Tex; // TracedTextures
 		public uint Spec; // SurfaceSpec
 	}
@@ -840,9 +886,12 @@ public partial class RCGI : Node
 		var emissiveBounds = new List<Aabb>();
 		var transparent = new List<Obb>();
 		var meshSources = new List<(MeshInstance3D, RCGIMeshBlas, bool, Transform3D)>();
-		foreach (BoxSource b in _boxes)
+		for (int bi = 0; bi < _boxes.Count; bi++)
 		{
-			if (!b.Alive || !IsInstanceValid(b.Node))
+			BoxSource b = _boxes[bi];
+			// Moving objects the GI leaves out (PrimDynamic) aren't solid for placement either: it would
+			// keep them where they were when this ran.
+			if (!b.Alive || !IsInstanceValid(b.Node) || PrimDynamic(bi))
 				continue;
 			Transform3D t = b.Node.GlobalTransform;
 			var obb = new Obb
@@ -865,9 +914,10 @@ public partial class RCGI : Node
 			}
 		}
 		byte[] tris = _triangleList.ToArray();
-		foreach (MeshSource m in _meshes)
+		for (int mi = 0; mi < _meshes.Count; mi++)
 		{
-			if (!m.Alive || m.Skeleton != null || !IsInstanceValid(m.Node))
+			MeshSource m = _meshes[mi];
+			if (!m.Alive || m.Skeleton != null || !IsInstanceValid(m.Node) || PrimDynamic(_boxes.Count + mi))
 				continue;
 			Transform3D t = m.Node.GlobalTransform;
 			if (m.Transparent)
@@ -2431,6 +2481,21 @@ public partial class RCGI : Node
 	// ---------------------------------------------------------------- GI at reduced resolution (GiResolution)
 
 	private RCGIScreenGi _screenGi;
+	private float[] _moverBoxes = [];
+	private int _moversCurrent;
+
+	/// Moving objects for the screen GI (RCGIManager.PushMoverBoxes): 12 floats per box, the first
+	/// `current` where they are now, the rest where they were lately.
+	public void SetMoverBoxes(float[] boxes, int current)
+	{
+		_moverBoxes = boxes;
+		_moversCurrent = current;
+		if (_screenGi != null)
+		{
+			_screenGi.MoversCurrent = current;
+			_screenGi.Movers = boxes;
+		}
+	}
 	private readonly List<(Node Owner, Compositor Comp, bool Created)> _screenGiHosts = [];
 	private bool _screenGiOn;
 	private RCGIScreenGi.Inputs _screenGiInputs;
@@ -2448,6 +2513,8 @@ public partial class RCGI : Node
 			return;
 		}
 		_screenGi ??= new RCGIScreenGi();
+		_screenGi.Movers = _moverBoxes;
+		_screenGi.MoversCurrent = _moversCurrent;
 		List<Camera3D> cameras = _effectCameras;
 		ViewCameras(cameras);
 		_screenGiHosts.RemoveAll(h => !IsInstanceValid(h.Owner));
@@ -2556,15 +2623,18 @@ public partial class RCGI : Node
 	// ---------------------------------------------------------------- skeleton mesh occlusion capsules
 
 	private const int MaxCapsules = 64;
-	private readonly float[] _capsules = new float[MaxCapsules * 8], _capsulesUploaded = new float[MaxCapsules * 8];
+	private const int CapsuleFloats = MaxCapsules * 8 + 4; // + the bounding sphere in the last texel
+	private readonly float[] _capsules = new float[CapsuleFloats], _capsulesUploaded = new float[CapsuleFloats];
 	private ImageTexture _capsuleTexture;
 	private int _capsuleCount = -1;
-	private Vector4 _capsuleBounds;
 	private float _capsuleStrength = -1f;
 
 	/// Capsules for the material's skeleton mesh occlusion (rcgi_surface: rcgi_capsules, 2 texels each:
-	/// end a + radius, end b), from the skinned pieces' boxes at their current pose. Only while
+	/// end a + radius, end b, then the bounding sphere in texel MaxCapsules * 2), from the skinned pieces' boxes at their current pose. Only while
 	/// SkeletonMeshesAffectGi is off (otherwise the probes already see the skeleton meshes).
+	private readonly SortedSet<int> _capsuleSlots = []; // mesh slots that held a skeleton mesh piece
+	private readonly List<int> _capsuleGone = [];
+
 	private void UpdateCapsules()
 	{
 		int n = 0;
@@ -2572,10 +2642,21 @@ public partial class RCGI : Node
 		if (!_skeletonMeshesAffectGi && SkeletonMeshOcclusion > 0f)
 		{
 			int boxes = _boxes.Count;
-			for (int i = 0; i < _meshes.Count && n < MaxCapsules; i++)
+			// Only the slots skeleton mesh pieces were put in (walking every traced mesh piece of the level,
+			// each with a Godot validity check, cost ~0.5 ms of main thread a frame in a big level). A slot
+			// reused by something else drops out here.
+			_capsuleGone.Clear();
+			foreach (int i in _capsuleSlots)
 			{
-				MeshSource m = _meshes[i];
-				if (!m.Alive || m.Skeleton == null || m.Deform != null || !IsInstanceValid(m.Node) || !PrimVisible(boxes + i))
+				if (n >= MaxCapsules)
+					break;
+				MeshSource m = i < _meshes.Count ? _meshes[i] : default;
+				if (m.Skeleton == null)
+				{
+					_capsuleGone.Add(i);
+					continue;
+				}
+				if (!m.Alive || m.Deform != null || !IsInstanceValid(m.Node) || !PrimVisible(boxes + i))
 					continue;
 				Transform3D xf = MeshTransform(i);
 				Vector3 h = (m.Blas.Hi - m.Blas.Lo) * 0.5f;
@@ -2599,6 +2680,8 @@ public partial class RCGI : Node
 				hi = hi.Max(c + ext);
 				n++;
 			}
+			foreach (int i in _capsuleGone)
+				_capsuleSlots.Remove(i);
 		}
 		if (n != _capsuleCount)
 		{
@@ -2607,25 +2690,25 @@ public partial class RCGI : Node
 		}
 		if (n == 0)
 			return;
-		// Shading skips points outside this sphere: the occlusion is negligible beyond ~4 radii.
+		// Shading skips points outside this sphere: the occlusion is negligible beyond ~4 radii. It goes in
+		// the texture's last texel: a material param changing every frame (an animated player) has to be set
+		// on every material of the level, which cost ~0.4 ms of main thread a frame in a big level.
 		Vector3 centre = (lo + hi) * 0.5f;
-		var bounds = new Vector4(centre.X, centre.Y, centre.Z, (hi - lo).Length() * 0.5f + 1.5f);
-		if (bounds != _capsuleBounds) // per material: only when it changed
-		{
-			_capsuleBounds = bounds;
-			SetMaterialParam(RCGISN.rcgi_capsule_bounds, bounds);
-		}
+		int bo = MaxCapsules * 8;
+		_capsules[bo] = centre.X; _capsules[bo + 1] = centre.Y; _capsules[bo + 2] = centre.Z;
+		_capsules[bo + 3] = (hi - lo).Length() * 0.5f + 1.5f;
 		if (SkeletonMeshOcclusion != _capsuleStrength)
 		{
 			_capsuleStrength = SkeletonMeshOcclusion;
 			SetMaterialParam(RCGISN.rcgi_capsule_strength, SkeletonMeshOcclusion);
 		}
-		if (_capsuleTexture != null && _capsules.AsSpan(0, n * 8).SequenceEqual(_capsulesUploaded.AsSpan(0, n * 8)))
+		if (_capsuleTexture != null && _capsules.AsSpan(0, n * 8).SequenceEqual(_capsulesUploaded.AsSpan(0, n * 8))
+			&& _capsules.AsSpan(bo, 4).SequenceEqual(_capsulesUploaded.AsSpan(bo, 4)))
 			return;
-		Array.Copy(_capsules, _capsulesUploaded, n * 8);
-		var bytes = new byte[MaxCapsules * 8 * 4];
+		Array.Copy(_capsules, _capsulesUploaded, CapsuleFloats);
+		var bytes = new byte[CapsuleFloats * 4];
 		Buffer.BlockCopy(_capsules, 0, bytes, 0, bytes.Length);
-		Image img = Image.CreateFromData(MaxCapsules * 2, 1, false, Image.Format.Rgbaf, bytes);
+		Image img = Image.CreateFromData(MaxCapsules * 2 + 1, 1, false, Image.Format.Rgbaf, bytes);
 		if (_capsuleTexture == null)
 		{
 			_capsuleTexture = ImageTexture.CreateFromImage(img);
@@ -2635,6 +2718,14 @@ public partial class RCGI : Node
 		{
 			_capsuleTexture.Update(img);
 		}
+	}
+
+	private static bool InGroupUp(Node node, StringName group)
+	{
+		for (Node n = node; n != null; n = n.GetParent())
+			if (n.IsInGroup(group))
+				return true;
+		return false;
 	}
 
 	private bool ShouldTrack(MeshInstance3D mi)
@@ -2838,6 +2929,7 @@ public partial class RCGI : Node
 				EmissionEnergy = src.EmissionEnabled ? src.EmissionEnergyMultiplier : 0f,
 				Material = sm,
 				Spec = SurfaceSpec(src),
+				MovesGi = InGroupUp(mi, RCGISN.rcgi_moving_gi),
 			};
 			if (slot == _boxes.Count)
 				_boxes.Add(source);
@@ -2910,6 +3002,7 @@ public partial class RCGI : Node
 				continue;
 			int gen = _registerGen[mi];
 			int s = surface;
+			bool movesGi = InGroupUp(mi, RCGISN.rcgi_moving_gi);
 			void Add(RCGIMeshBlas blas)
 			{
 				if (blas == null || !IsCurrent(mi, gen))
@@ -2932,6 +3025,7 @@ public partial class RCGI : Node
 					AlphaTest = IsAlphaTested(src) && src.AlbedoTexture != null && !src.Uv1Triplanar,
 					AlphaCut = AlphaCutOf(src),
 					Spec = SurfaceSpec(src),
+					MovesGi = movesGi,
 				});
 				_structureChanged = true;
 			}
@@ -2961,6 +3055,8 @@ public partial class RCGI : Node
 			_meshes.Add(piece);
 		else
 			_meshes[slot] = piece;
+		if (piece.Skeleton != null)
+			_capsuleSlots.Add(slot);
 		piece.Blas.Users++;
 		return true;
 	}
@@ -4126,6 +4222,12 @@ public partial class RCGI : Node
 			Array.Resize(ref _meshIdle, _meshes.Count);
 		}
 		bool skinnedDue = frame % (ulong)Math.Max(SkinnedUpdateInterval, 1) == 0;
+		// A skinned mesh's bone pieces (hundreds for a character) share their node and skeleton, one after
+		// another: the node's transform, the skeleton's validity and its poses are read once per run.
+		Node lastNode = null;
+		Transform3D lastNodeXf = default;
+		Skeleton3D lastSkeleton = null;
+		bool lastSkeletonValid = false;
 		for (int i = 0; i < _meshes.Count; i++)
 		{
 			MeshSource m = _meshes[i];
@@ -4143,7 +4245,12 @@ public partial class RCGI : Node
 				_meshXf[i] = nodeXf;
 				continue;
 			}
-			bool skinned = m.Skeleton != null && IsInstanceValid(m.Skeleton);
+			if (m.Skeleton != lastSkeleton)
+			{
+				lastSkeleton = m.Skeleton;
+				lastSkeletonValid = m.Skeleton != null && IsInstanceValid(m.Skeleton);
+			}
+			bool skinned = lastSkeletonValid;
 			if (skinned && !skinnedDue && _meshXfFresh[i])
 				continue;
 			// Rigid pieces that stood still for a while: a quarter per frame (as boxes).
@@ -4151,20 +4258,26 @@ public partial class RCGI : Node
 				continue;
 			bool fresh = _meshXfFresh[i];
 			_meshXfFresh[i] = true;
-			Transform3D xf = m.Node.GlobalTransform;
+			Transform3D xf;
+			if (skinned && m.Node == lastNode)
+				xf = lastNodeXf;
+			else
+			{
+				xf = m.Node.GlobalTransform;
+				lastNode = skinned ? m.Node : null; // rigid ones may be the same node's surfaces
+				lastNodeXf = xf;
+			}
 			if (skinned && m.Blas.Joint is RCGIMeshBlas.JointInfo j) // joint piece: as skinning, a weighted matrix sum
 			{
-				Basis basis = new(Vector3.Zero, Vector3.Zero, Vector3.Zero);
-				Vector3 origin = Vector3.Zero;
+				Transform3D[] poses = SkeletonPoses(m.Skeleton);
+				var sum = new Affine();
 				for (int k = 0; k < j.Bones.Length; k++)
 				{
-					Transform3D s = BonePose(m.Skeleton, j.Bones[k]) * j.Binds[k];
-					basis.X += s.Basis.X * j.Weights[k];
-					basis.Y += s.Basis.Y * j.Weights[k];
-					basis.Z += s.Basis.Z * j.Weights[k];
-					origin += s.Origin * j.Weights[k];
+					int bone = j.Bones[k];
+					Transform3D pose = poses != null && bone < poses.Length ? poses[bone] : m.Skeleton.GetBoneGlobalPose(bone);
+					sum.AddProduct(pose, j.Binds[k], j.Weights[k]);
 				}
-				xf *= new Transform3D(basis, origin);
+				xf = sum.After(xf);
 			}
 			else if (skinned)
 				xf *= BonePose(m.Skeleton, m.Bone); // as drawn, SkeletonModifier3Ds included
@@ -4172,6 +4285,48 @@ public partial class RCGI : Node
 			_meshXf[i] = xf;
 		}
 		UpdateDeformFrame();
+	}
+
+	/// An affine transform as plain floats, for the per-piece skinning above: the editor runs Godot's math
+	/// types from its Debug API without JIT optimization (a Transform3D multiply ~0.4 us), and a character
+	/// is hundreds of pieces.
+	private struct Affine
+	{
+		private float _a, _b, _c, _d, _e, _f, _g, _h, _i, _x, _y, _z; // basis rows (a b c) (d e f) (g h i), origin
+
+		/// this += (p * q) * w.
+		public void AddProduct(in Transform3D p, in Transform3D q, float w)
+		{
+			Vector3 p0 = p.Basis.Row0, p1 = p.Basis.Row1, p2 = p.Basis.Row2;
+			Vector3 q0 = q.Basis.Row0, q1 = q.Basis.Row1, q2 = q.Basis.Row2, qo = q.Origin;
+			_a += w * (p0.X * q0.X + p0.Y * q1.X + p0.Z * q2.X);
+			_b += w * (p0.X * q0.Y + p0.Y * q1.Y + p0.Z * q2.Y);
+			_c += w * (p0.X * q0.Z + p0.Y * q1.Z + p0.Z * q2.Z);
+			_d += w * (p1.X * q0.X + p1.Y * q1.X + p1.Z * q2.X);
+			_e += w * (p1.X * q0.Y + p1.Y * q1.Y + p1.Z * q2.Y);
+			_f += w * (p1.X * q0.Z + p1.Y * q1.Z + p1.Z * q2.Z);
+			_g += w * (p2.X * q0.X + p2.Y * q1.X + p2.Z * q2.X);
+			_h += w * (p2.X * q0.Y + p2.Y * q1.Y + p2.Z * q2.Y);
+			_i += w * (p2.X * q0.Z + p2.Y * q1.Z + p2.Z * q2.Z);
+			_x += w * (p0.X * qo.X + p0.Y * qo.Y + p0.Z * qo.Z + p.Origin.X);
+			_y += w * (p1.X * qo.X + p1.Y * qo.Y + p1.Z * qo.Z + p.Origin.Y);
+			_z += w * (p2.X * qo.X + p2.Y * qo.Y + p2.Z * qo.Z + p.Origin.Z);
+		}
+
+		/// left * this.
+		public readonly Transform3D After(in Transform3D left)
+		{
+			Vector3 l0 = left.Basis.Row0, l1 = left.Basis.Row1, l2 = left.Basis.Row2;
+			Transform3D r;
+			r.Basis.Row0 = new Vector3(l0.X * _a + l0.Y * _d + l0.Z * _g, l0.X * _b + l0.Y * _e + l0.Z * _h, l0.X * _c + l0.Y * _f + l0.Z * _i);
+			r.Basis.Row1 = new Vector3(l1.X * _a + l1.Y * _d + l1.Z * _g, l1.X * _b + l1.Y * _e + l1.Z * _h, l1.X * _c + l1.Y * _f + l1.Z * _i);
+			r.Basis.Row2 = new Vector3(l2.X * _a + l2.Y * _d + l2.Z * _g, l2.X * _b + l2.Y * _e + l2.Z * _h, l2.X * _c + l2.Y * _f + l2.Z * _i);
+			r.Origin = new Vector3(
+				l0.X * _x + l0.Y * _y + l0.Z * _z + left.Origin.X,
+				l1.X * _x + l1.Y * _y + l1.Z * _z + left.Origin.Y,
+				l2.X * _x + l2.Y * _y + l2.Z * _z + left.Origin.Z);
+			return r;
+		}
 	}
 
 	/// Skinned pieces (skeleton meshes): they don't affect RC's merge masks and visibility maps (MESH_DYNAMIC).
@@ -4240,6 +4395,19 @@ public partial class RCGI : Node
 		_structureChanged = false;
 		if (_boxRaw.Length != boxes)
 			_boxRaw = new Transform3D[boxes];
+		if (_primDynamic.Length != prims)
+		{
+			// Kept across resizes (slots don't move): a structural change mustn't make every moving object
+			// static for a frame (each switch re-traces its area).
+			Array.Resize(ref _primDynamic, prims);
+			Array.Resize(ref _primMovedTicks, prims);
+			Array.Resize(ref _primXfTicks, prims);
+		}
+		long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+		long settleTicks = (long)(Mathf.Max(MovingObjectSettleTime, 0.05f) * System.Diagnostics.Stopwatch.Frequency);
+		float fastMove = MovingObjectDynamicSpeed, fastTurn = Mathf.DegToRad(MovingObjectDynamicTurnSpeed);
+		float fastScale = Mathf.Log(1f + Mathf.Max(MovingObjectDynamicScaleSpeed, 0f));
+		bool movingAffectsGi = _movingObjectsAffectGi;
 		if (_primXf.Length != prims)
 		{
 			_primXf = new Transform3D[prims];
@@ -4276,6 +4444,26 @@ public partial class RCGI : Node
 				xf = MeshTransform(i - boxes);
 			}
 			bool dirty = structural;
+			// Dynamic (MovingObjectsAffectGi off): while it moves, turns or scales faster than the
+			// MovingObjectDynamic* speeds, until it has been slower for MovingObjectSettleTime.
+			bool canMove = alive && !movingAffectsGi && CanGoDynamic(i, boxes);
+			if (canMove && _primAlive[i] && xf != _primXf[i])
+			{
+				if (_primXfTicks[i] != 0 && FastChange(_primXf[i], xf,
+						(double)(nowTicks - _primXfTicks[i]) / System.Diagnostics.Stopwatch.Frequency, fastMove, fastTurn, fastScale))
+					_primMovedTicks[i] = nowTicks; // (_primMovedTicks: when it was last fast)
+				_primXfTicks[i] = nowTicks;
+			}
+			else if (!canMove || !_primAlive[i])
+				_primXfTicks[i] = alive ? nowTicks : 0;
+			bool dynamic = canMove && _primMovedTicks[i] != 0 && nowTicks - _primMovedTicks[i] < settleTicks;
+			if (!alive)
+				_primMovedTicks[i] = 0; // a free slot: whatever takes it starts static
+			if (dynamic != _primDynamic[i])
+			{
+				_primDynamic[i] = dynamic;
+				dirty = true; // flags repacked; the scene stamps it so the GI managers see the switch
+			}
 			if (alive != _primAlive[i])
 			{
 				aliveChanged = dirty = true;
@@ -4324,7 +4512,7 @@ public partial class RCGI : Node
 					{
 						WriteRowsAndColors(dst, _primXf[i].AffineInverse(), _primAlbedo[i], _primEmission[i]);
 						uint glass = _boxes[i].Transparent ? WriteGlass(dst, _boxes[i].Albedo, _boxes[i].Coverage, _primVisible[i]) : 0u;
-						BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(60), _boxes[i].Spec | glass); // colors.w
+						BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(60), _boxes[i].Spec | glass | (_primDynamic[i] ? 1u : 0u)); // colors.w (bit 0 BOX_MOVING)
 					}
 					continue;
 				}
@@ -4339,9 +4527,9 @@ public partial class RCGI : Node
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(64), _meshes[m].Blas.NodeBase);
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(68), _meshes[m].Blas.TriBase);
 				bool alphaTest = TracedAlphaTest(_meshes[m]);
-				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(72), // MESH_TWO_SIDED | DYNAMIC | REFLECT_ONLY | ALPHA_TEST | NO_REFLECT, render layers << 8
+				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(72), // MESH_TWO_SIDED | DYNAMIC | REFLECT_ONLY | ALPHA_TEST | NO_REFLECT | MOVING, render layers << 8
 					(_meshes[m].TwoSided || alphaTest ? 1 : 0) | (_meshes[m].Skeleton != null ? 2 : 0) | (_meshes[m].ReflectOnly ? 8 : 0)
-					| (alphaTest ? 16 : 0) | (_meshes[m].NoReflect ? 32 : 0) | (int)(_primLayers[i] << 8));
+					| (alphaTest ? 16 : 0) | (_meshes[m].NoReflect ? 32 : 0) | (_primDynamic[i] ? 64 : 0) | (int)(_primLayers[i] << 8));
 				BinaryPrimitives.WriteInt32LittleEndian(inst.Slice(76), _meshes[m].HitBase);
 				PackTexture(inst.Slice(80), _meshes[m].Tex);
 				uint alphaBits = alphaTest ? AlphaBits(_meshes[m].AlphaCut)
@@ -4395,6 +4583,51 @@ public partial class RCGI : Node
 		// Opaque primitives in the main BVH, transparent ones in their own (rcgi_geometry transmittance).
 		(_bvhNodes, _bvhPrims, _) = BuildBvh(prims, boxes, transparent: false);
 		(_tbvhNodes, _tbvhPrims, _transparentCount) = BuildBvh(prims, boxes, transparent: true);
+	}
+
+	// Per primitive (boxes, then meshes): dynamic now (MovingObjectsAffectGi off), and when it last moved
+	// (Stopwatch ticks, 0 = not since it came).
+	private bool[] _primDynamic = [];
+	private long[] _primMovedTicks = [];
+	private long[] _primXfTicks = []; // when _primXf last changed (for the speed of the next change)
+
+	// Whether a transform went from a to b in dt seconds faster than the given move (m/s), turn (rad/s) or
+	// scale (log of the size ratio a second) speeds.
+	private static bool FastChange(Transform3D a, Transform3D b, double dt, float move, float turn, float scale)
+	{
+		if (dt <= 1e-5)
+			return false; // same tick: no speed to tell
+		float t = (float)dt;
+		if (a.Origin.DistanceTo(b.Origin) > move * t)
+			return true;
+		Vector3 sa = a.Basis.Scale, sb = b.Basis.Scale;
+		for (int k = 0; k < 3; k++)
+			if (sa[k] > 1e-6f && sb[k] > 1e-6f && Mathf.Abs(Mathf.Log(sb[k] / sa[k])) > scale * t)
+				return true;
+		Quaternion qa = a.Basis.Orthonormalized().GetRotationQuaternion(), qb = b.Basis.Orthonormalized().GetRotationQuaternion();
+		return qa.AngleTo(qb) > turn * t;
+	}
+
+	/// Whether primitive `slot` (boxes, then meshes) is a moving object the GI leaves out for now
+	/// (MovingObjectsAffectGi off). Any thread; as of the last RefreshGeometry.
+	public bool PrimDynamic(int slot)
+	{
+		bool[] d = _primDynamic;
+		return slot < d.Length && d[slot];
+	}
+
+	/// Whether primitive i may be left out of the GI while it moves: not a skeleton mesh (they have their
+	/// own switch), not glowing (its light would go), not opted in (rcgi_moving_gi).
+	private bool CanGoDynamic(int i, int boxes)
+	{
+		if (i < boxes)
+		{
+			BoxSource b = _boxes[i];
+			return !b.MovesGi && !(b.EmissionEnergy > 0f && b.Emission.R + b.Emission.G + b.Emission.B > 0f);
+		}
+		MeshSource m = _meshes[i - boxes];
+		return !m.MovesGi && m.Skeleton == null && m.Deform == null && !m.ReflectOnly
+			&& !(m.EmissionEnergy > 0f && m.Emission.R + m.Emission.G + m.Emission.B > 0f);
 	}
 
 	private bool PrimTransparent(int i, int boxes) =>

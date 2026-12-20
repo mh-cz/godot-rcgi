@@ -73,6 +73,15 @@ Building the level:
   probe placement. Transparent surfaces on skeleton meshes (hair cards) are lit but not traced.
 - Skeleton meshes receive GI; `SkeletonMeshesAffectGi` decides whether they also block and
   bounce it (off = no flicker around them, capsule contact shadows instead).
+- Moving objects block and bounce GI while they move. One that moves faster than
+  `MovingObjectDynamicSpeed` (3 m/s), turns faster than `MovingObjectDynamicTurnSpeed` (120°/s) or
+  scales faster than `MovingObjectDynamicScaleSpeed` (a fan, a spinning block, a thrown crate) only
+  receives GI until it has been slower for `MovingObjectSettleTime` (1 s): the probes don't see it (no dark
+  spots on or around it, no GI cost) and a box darkens what is near it (`MovingObjectOcclusion`). Then it
+  is traced where it is. Slower moves (a door, a lift) stay in the GI, and sound always hears moving
+  objects where they are. `MovingObjectsAffectGi` (or the group `rcgi_moving_gi` on a node) keeps
+  everything in the GI while it moves. Glowing objects always stay in it. `MovingProbeMargin` keeps
+  probes on around anything moving.
 
 Choosing the setup (RCGI's **Volumes** group; the inspector only shows what applies):
 - **Volume Setup = Room Volumes** (default): placed RCGIVolume nodes (**Generate GI volumes** makes one

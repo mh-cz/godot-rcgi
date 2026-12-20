@@ -24,12 +24,16 @@
 uniform int rcgi_mode = 0; // 0 = engine ambient, 1 = Radiance Cascades
 uniform int rcgi_debug = 0; // 1 = only the GI (indirect) light; 2 = RC region map; 3 = contact shadow mask
 // Skeleton mesh occlusion (RCGIScene.UpdateCapsules, SkeletonMeshesAffectGi off): 2 texels per capsule,
-// (end a, radius) and (end b, 0); skipped outside the bounding sphere (xyz centre, w radius).
+// (end a, radius) and (end b, 0); skipped outside the bounding sphere (xyz centre, w radius) in texel 128.
 uniform sampler2D rcgi_capsules : filter_nearest, repeat_disable;
 uniform int rcgi_capsule_count = 0;
-uniform vec4 rcgi_capsule_bounds = vec4(0.0);
 uniform float rcgi_capsule_strength = 1.0;
 uniform bool rcgi_capsule_receive = true; // false on skeleton meshes' own materials
+// Moving objects the GI leaves out while they move (RCGI.MovingObjectsAffectGi off, RCGIManager.UploadOccluders):
+// 4 texels per box (centre, then its half-axes x, y, z); skipped outside the bounding sphere in texel 128.
+uniform sampler2D rcgi_occluders : filter_nearest, repeat_disable;
+uniform int rcgi_occluder_count = 0;
+uniform float rcgi_occluder_strength = 1.0;
 // Contact shadows (RCGIScene.ContactShadows, RCGIContactShadows): a screen mask with one channel per
 // light, computed after the depth prepass; light() finds which of rcgi_contact_lights (world xyz
 // position, w = 1, or direction to the light, w = 2; w = 0 unused) it is lighting and multiplies by it.
@@ -58,7 +62,11 @@ varying vec4 rcgi_v_contact; // contact shadow mask at this pixel, one channel p
 // Ambient occlusion of the capsules at P (normal N): per capsule the cosine-weighted solid angle of a
 // sphere at its closest axis point, (r / l)^2 * max(cos, 0), at most 0.6 per capsule.
 float rcgi_capsule_occlusion(vec3 rcl_P, vec3 rcl_N) {
-	if (!rcgi_capsule_receive || rcgi_capsule_count == 0 || distance(rcl_P, rcgi_capsule_bounds.xyz) > rcgi_capsule_bounds.w) {
+	if (!rcgi_capsule_receive || rcgi_capsule_count == 0) {
+		return 1.0;
+	}
+	vec4 rcl_bounds = texelFetch(rcgi_capsules, ivec2(128, 0), 0); // RCGI.MaxCapsules * 2
+	if (distance(rcl_P, rcl_bounds.xyz) > rcl_bounds.w) {
 		return 1.0;
 	}
 	float rcl_vis = 1.0;
@@ -73,6 +81,39 @@ float rcgi_capsule_occlusion(vec3 rcl_P, vec3 rcl_N) {
 		rcl_vis *= 1.0 - min(rcl_o, 0.6); // capped: a foot capsule dipping into the floor would go black
 	}
 	return mix(1.0, rcl_vis, rcgi_capsule_strength);
+}
+
+// Ambient occlusion of the moving objects' boxes at P (normal N): per box the cosine-weighted solid angle
+// of a disc as large as the box's silhouette seen from P, at its centre's distance, at most 0.6 per box.
+// Points inside a box (its own surface) aren't occluded by it.
+float rcgi_box_occlusion(vec3 rcl_P, vec3 rcl_N) {
+	if (rcgi_occluder_count == 0) {
+		return 1.0;
+	}
+	vec4 rcl_bounds = texelFetch(rcgi_occluders, ivec2(128, 0), 0); // RCGIManager.MaxOccluders * 4
+	if (distance(rcl_P, rcl_bounds.xyz) > rcl_bounds.w) {
+		return 1.0;
+	}
+	float rcl_vis = 1.0;
+	for (int rcl_i = 0; rcl_i < rcgi_occluder_count; rcl_i++) {
+		vec3 rcl_c = texelFetch(rcgi_occluders, ivec2(rcl_i * 4, 0), 0).xyz;
+		vec3 rcl_ax = texelFetch(rcgi_occluders, ivec2(rcl_i * 4 + 1, 0), 0).xyz;
+		vec3 rcl_ay = texelFetch(rcgi_occluders, ivec2(rcl_i * 4 + 2, 0), 0).xyz;
+		vec3 rcl_az = texelFetch(rcgi_occluders, ivec2(rcl_i * 4 + 3, 0), 0).xyz;
+		vec3 rcl_d = rcl_c - rcl_P;
+		vec3 rcl_l = vec3(dot(rcl_d, rcl_ax) / max(dot(rcl_ax, rcl_ax), 1e-8), dot(rcl_d, rcl_ay) / max(dot(rcl_ay, rcl_ay), 1e-8),
+			dot(rcl_d, rcl_az) / max(dot(rcl_az, rcl_az), 1e-8));
+		if (all(lessThan(abs(rcl_l), vec3(1.05)))) {
+			continue;
+		}
+		float rcl_l2 = max(dot(rcl_d, rcl_d), 1e-6);
+		vec3 rcl_u = rcl_d * inversesqrt(rcl_l2);
+		float rcl_area = 4.0 * (abs(dot(rcl_u, cross(rcl_ay, rcl_az))) + abs(dot(rcl_u, cross(rcl_az, rcl_ax))) + abs(dot(rcl_u, cross(rcl_ax, rcl_ay))));
+		float rcl_r2 = rcl_area / PI;
+		float rcl_o = max(dot(rcl_N, rcl_u), 0.0) * rcl_r2 / (rcl_r2 + rcl_l2);
+		rcl_vis *= 1.0 - min(rcl_o, 0.6);
+	}
+	return mix(1.0, rcl_vis, rcgi_occluder_strength);
 }
 
 // The contact shadow mask at this pixel (view depth z, matching within z_tol), 1 where there is none.
@@ -147,7 +188,7 @@ void rcgi_gi(vec3 rcl_vertex, vec3 rcl_normal, vec3 rcl_s_view, vec2 rcl_fragcoo
 			}
 		}
 #endif
-		rcl_gi = vec4(rcl_rc.rgb * rc_energy * rcgi_capsule_occlusion(rcl_world_pos, rcl_n), rcl_rc.a);
+		rcl_gi = vec4(rcl_rc.rgb * rc_energy * rcgi_capsule_occlusion(rcl_world_pos, rcl_n) * rcgi_box_occlusion(rcl_world_pos, rcl_n), rcl_rc.a);
 	}
 	rcl_irradiance = rcl_gi;
 	// Rough materials: use the diffuse GI as a stand-in for reflections, otherwise interiors pick

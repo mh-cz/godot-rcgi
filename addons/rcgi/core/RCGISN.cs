@@ -13,6 +13,7 @@ public static class RCGISN
 	public static StringName rcgi_dynamic = "rcgi_dynamic";
 	/// Group that keeps a subtree out of the GI (not traced, materials untouched): HUD props, view models.
 	public static StringName rcgi_ignore = "rcgi_ignore";
+	public static StringName rcgi_moving_gi = "rcgi_moving_gi";
 	/// Group (or bool metadata of the same name) that traces a ground mesh as a heightfield (RCGITerrain):
 	/// much cheaper than its triangles, below it counts as solid. Static, height-map-shaped ground only.
 	/// Optional float metadata rcgi_terrain_cell sets the grid spacing (m; default: the mesh's own).
@@ -53,7 +54,6 @@ public static class RCGISN
 	public static StringName rcgi_debug = "rcgi_debug";
 	public static StringName rcgi_capsules = "rcgi_capsules";
 	public static StringName rcgi_capsule_count = "rcgi_capsule_count";
-	public static StringName rcgi_capsule_bounds = "rcgi_capsule_bounds";
 	public static StringName rcgi_capsule_strength = "rcgi_capsule_strength";
 	public static StringName rcgi_capsule_receive = "rcgi_capsule_receive";
 	public static StringName rcgi_contact_on = "rcgi_contact_on";
@@ -78,6 +78,12 @@ public static class RCGISN
 	public static StringName rc_probe_data = "rc_probe_data";
 	public static StringName rc_region_table = "rc_region_table";
 	public static StringName rc_region_count = "rc_region_count";
+	public static StringName rc_mover_boxes = "rc_mover_boxes";
+	public static StringName rc_mover_count = "rc_mover_count";
+	public static StringName rc_mover_current = "rc_mover_current";
+	public static StringName rcgi_occluders = "rcgi_occluders";
+	public static StringName rcgi_occluder_count = "rcgi_occluder_count";
+	public static StringName rcgi_occluder_strength = "rcgi_occluder_strength";
 	public static StringName rc_vis_res = "rc_vis_res";
 	public static StringName rc_vis_range = "rc_vis_range";
 	public static StringName rc_tile = "rc_tile";

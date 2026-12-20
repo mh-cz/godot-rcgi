@@ -479,6 +479,26 @@ public partial class RCGIManager : Node
 
 	// ---------------------------------------------------------------- setup
 
+	private bool _preDrawHooked;
+
+	/// UploadMoverBoxes runs before every frame is drawn while this is in the tree.
+	private void HookPreDraw(bool on)
+	{
+		if (on == _preDrawHooked)
+			return;
+		_preDrawHooked = on;
+		if (on)
+			RenderingServer.FramePreDraw += UploadMoverBoxes;
+		else
+			RenderingServer.FramePreDraw -= UploadMoverBoxes;
+	}
+
+	public override void _EnterTree()
+	{
+		if (_started)
+			HookPreDraw(true); // back in the tree after leaving it
+	}
+
 	public override void _Ready()
 	{
 		if (_scene != null)
@@ -490,6 +510,7 @@ public partial class RCGIManager : Node
 		if (_started)
 			return;
 		_started = true;
+		HookPreDraw(true);
 		Cascades = _scene.Cascades;
 		DirectionResolution = _scene.DirectionResolution;
 		IntervalFactor = _scene.IntervalFactor;
@@ -1455,6 +1476,11 @@ public partial class RCGIManager : Node
 			Entry e = _entries[ei];
 			if (e.IsTop)
 				continue;
+			// While it moves, only the fine levels: a coarse level's masks reach its whole ray interval (many
+			// metres) around the object - ~16k probes per hand-over for one spinning block - for a small
+			// leak-guard change far away. All levels are redone where it stops (moving: false).
+			if (moving && e.Level >= MovingMaskLevels)
+				continue;
 			float margin = e.TEnd + _entries[e.Upper].Spacing * 1.75f + (e.Level == 0 ? e.Spacing * MaxRelocation : 0f);
 			int entryIndex = ei;
 			GridRange(e, changed.Grow(margin), i => EnqueueMask(entryIndex, i, moving));
@@ -1518,6 +1544,10 @@ public partial class RCGIManager : Node
 		_recolouredByNode.Clear();
 		_slidingByNode.Clear();
 		_slidingNow.Clear();
+		_moverBoxesNow.Clear();
+		_dynamicNow.Clear();
+		_moverLocalsNow.Clear();
+		_slidingPlace.Clear();
 		_skinnedByNode.Clear();
 		IReadOnlyList<RCGI.BoxSource> boxes = _scene.Boxes;
 		IReadOnlyList<RCGI.MeshSource> meshes = _scene.Meshes;
@@ -1547,8 +1577,14 @@ public partial class RCGIManager : Node
 			if (!first && _scene.PrimStamp(slot) <= _seenGeometryClock)
 				continue;
 			MeshInstance3D node = isBox ? boxes[slot].Node : meshes[m].Node;
-			// Reflection-only meshes (hair cards, deformed skeleton meshes) don't touch the probes: as gone.
-			bool alive = isBox ? boxes[slot].Alive && IsInstanceValid(node) : _scene.MeshTraced(m) && !meshes[m].ReflectOnly;
+			// Reflection-only meshes (hair cards, deformed skeleton meshes) don't touch the probes: as gone. So
+			// do moving objects the GI leaves out while they move (RCGI.MovingObjectsAffectGi off): going
+			// dynamic is their removal (its old area re-traced once), settling is their coming back.
+			bool present = isBox ? boxes[slot].Alive && IsInstanceValid(node) : _scene.MeshTraced(m) && !meshes[m].ReflectOnly;
+			bool dynamic = present && _scene.PrimDynamic(slot);
+			bool alive = present && !dynamic;
+			if (dynamic)
+				TrackDynamic(slot, isBox, m, node);
 			if (!alive)
 			{
 				if (_prevAlive[k] && !first)
@@ -1579,6 +1615,7 @@ public partial class RCGIManager : Node
 			Aabb bounds = !first && _prevAlive[k] && _prevNode[k] == node && xf == _prevBoxTransform[k] ? _prevBounds[k]
 				: isBox ? xf * new Aabb(-boxes[slot].Size * 0.5f, boxes[slot].Size)
 				: _scene.MeshBounds(m, xf);
+			bool slid = false;
 			if (!first)
 			{
 				if (!_prevAlive[k] || _prevNode[k] != node)
@@ -1593,8 +1630,10 @@ public partial class RCGIManager : Node
 					}
 					else
 					{
+						slid = true;
 						AddToRegion(_slidingByNode, key, _prevBounds[k].Merge(bounds)); // see UpdateMoving
 						AddToRegion(_slidingNow, key, bounds);
+						AddMoverBox(key, xf, isBox ? new Transform3D(Basis.FromScale(boxes[slot].Size * 0.5f), Vector3.Zero) : MeshBox(m));
 					}
 				}
 				else if ((albedo != _prevBoxAlbedo[k] && !albedo.IsEqualApprox(_prevBoxAlbedo[k]))
@@ -1616,7 +1655,16 @@ public partial class RCGIManager : Node
 					if (placementChange)
 					{
 						Aabb area = _prevAlive[k] ? _prevBounds[k].Merge(bounds) : bounds;
-						AddPlacementDirty(area);
+						// Only moved (same glow, same glass): placed again where it stops (UpdateMoving).
+						// Following it re-placed probes around it every ProbeUpdateInterval, and each probe
+						// moved or switched re-queued its visibility map and merge masks: ~0.25 ms of GPU a
+						// frame for one spinning block. Meanwhile MovingProbeMargin keeps the probes around
+						// it on and the surface shader leaves out those it is inside (rc_mover_boxes).
+						bool onlyMoved = slid && Glows(emission) == Glows(_prevBoxEmission[k]) && transparent == _prevTransparent[k];
+						if (onlyMoved)
+							AddToRegion(_slidingPlace, key, area);
+						else
+							AddPlacementDirty(area);
 					}
 				}
 				// A glowing object that changed in any way (the scene stamped it): its light at every probe
@@ -2020,8 +2068,10 @@ public partial class RCGIManager : Node
 			return;
 		bool fade = _scene.FadeInTime > 0f;
 		long now = System.Diagnostics.Stopwatch.GetTimestamp();
+		_dirtyProbeRows.Clear();
 		foreach (int gp in ready)
 		{
+			_dirtyProbeRows.Add(gp / ProbeDataWidth);
 			_pendingProbes.Remove(gp);
 			if (_probeData[gp * 4 + 3] >= ProbePending)
 				_probeData[gp * 4 + 3] -= ProbePending;
@@ -2031,7 +2081,7 @@ public partial class RCGIManager : Node
 				_fading[gp] = now;
 			}
 		}
-		UploadProbeData();
+		UploadProbeRows(_dirtyProbeRows);
 	}
 
 	/// Probes fading in (RCGI.FadeInTime) -> when they started. Their slot value sits up to FadeSpan below
@@ -2048,8 +2098,10 @@ public partial class RCGIManager : Node
 		double time = Mathf.Max(_scene.FadeInTime, 1e-3f);
 		long now = System.Diagnostics.Stopwatch.GetTimestamp();
 		_fadeDone.Clear();
+		_dirtyProbeRows.Clear();
 		foreach (var (gp, start) in _fading)
 		{
+			_dirtyProbeRows.Add(gp / ProbeDataWidth);
 			float w = _probeData[gp * 4 + 3];
 			if (w <= 0.5f || w >= ProbePending)
 			{
@@ -2064,7 +2116,43 @@ public partial class RCGIManager : Node
 		}
 		foreach (int gp in _fadeDone)
 			_fading.Remove(gp);
-		UploadProbeData();
+		UploadProbeRows(_dirtyProbeRows);
+	}
+
+	private readonly HashSet<int> _dirtyProbeRows = [];
+	private readonly List<int> _dirtyRowList = [];
+
+	/// UploadProbeData for a few known rows (probes getting their light, fading in): only those are
+	/// compared and sent. The whole table compared every frame cost several ms on the GI worker while
+	/// anything moved (probes coming on around it fade in all the time).
+	private void UploadProbeRows(HashSet<int> rows)
+	{
+		if (rows.Count == 0)
+			return;
+		int rowFloats = ProbeDataWidth * 4;
+		_dirtyRowList.Clear();
+		foreach (int r in rows)
+			if (!_probeData.AsSpan(r * rowFloats, rowFloats).SequenceEqual(_probeDataSent.AsSpan(r * rowFloats, rowFloats)))
+				_dirtyRowList.Add(r);
+		if (_dirtyRowList.Count == 0)
+			return;
+		_dirtyRowList.Sort();
+		var ranges = new List<(int Row, byte[] Bytes)>();
+		for (int i = 0; i < _dirtyRowList.Count;)
+		{
+			int r = _dirtyRowList[i], end = r + 1;
+			i++;
+			while (i < _dirtyRowList.Count && _dirtyRowList[i] == end)
+			{
+				end++;
+				i++;
+			}
+			var bytes = new byte[(end - r) * rowFloats * 4];
+			Buffer.BlockCopy(_probeData, r * rowFloats * 4, bytes, 0, bytes.Length);
+			Array.Copy(_probeData, r * rowFloats, _probeDataSent, r * rowFloats, (end - r) * rowFloats);
+			ranges.Add((r, bytes));
+		}
+		SendProbeRanges(ranges);
 	}
 
 	private int EntryOfGlobalProbe(int gp)
@@ -2107,6 +2195,12 @@ public partial class RCGIManager : Node
 		if (ranges.Count == 0)
 			return;
 		Array.Copy(_probeData, _probeDataSent, _probeData.Length);
+		SendProbeRanges(ranges);
+	}
+
+	private void SendProbeRanges(List<(int Row, byte[] Bytes)> ranges)
+	{
+		int rowFloats = ProbeDataWidth * 4;
 		RenderThread(() =>
 		{
 			if (_rd == null || !_probeDataBuffer.IsValid || !_probeTex.IsValid)
@@ -2164,7 +2258,7 @@ public partial class RCGIManager : Node
 	private readonly List<int> _skeletonMeshSlots = [];
 	private int _skeletonMeshScanCount = -1;
 	private readonly Dictionary<Node, Aabb> _skeletonMeshZones = [];
-	private Aabb[] _skeletonMeshZoneSnapshot = []; // immutable: read by the placement worker
+	private Aabb[] _skeletonMeshZoneSnapshot = []; // immutable: read by the placement worker (and moving object zones, RebuildProbeZones)
 	private readonly List<Node> _goneSkeletonMeshes = [];
 
 	private void UpdateSkeletonMeshZones()
@@ -2194,8 +2288,11 @@ public partial class RCGIManager : Node
 			}
 		foreach (Node key in _goneSkeletonMeshes)
 			_skeletonMeshZones.Remove(key);
-		if (changed || _goneSkeletonMeshes.Count > 0)
-			_skeletonMeshZoneSnapshot = [.. _skeletonMeshZones.Values];
+		if (changed || _goneSkeletonMeshes.Count > 0 || _movingZonesChanged)
+		{
+			_movingZonesChanged = false;
+			RebuildProbeZones();
+		}
 	}
 	private ulong _lastRePlaceMs; // when the last RePlace started (RCGI.ProbeUpdateInterval counts from here)
 	private static bool Glows(Color emission) => emission.R + emission.G + emission.B > 0f;
@@ -2235,12 +2332,36 @@ public partial class RCGIManager : Node
 		public Aabb GiAt, MasksAt; // its bounds at the last hand-over
 		public bool Seen;
 		public long SeenTicks; // Stopwatch time it was last seen moving
+		public Aabb Now, TurnAt; // its bounds now, and at the last MovingUpdateRate update (MovingTurn)
+		public bool Started; // began moving this frame
+		public Aabb Place; // where it went since it started (placement redone there when it stops)
+		public bool PlacePending;
+		public long MasksTicks; // Stopwatch time of the last mask hand-over
+		public List<Transform3D> Boxes = []; // its oriented boxes where it last moved (PushMoverBoxes)
+		public List<Transform3D> Locals = []; // the same relative to its node (AddMoverBox)
+		public readonly List<(long Ticks, List<Transform3D> Boxes)> Trail = []; // where it was lately, oldest first
+		public bool Dynamic; // left out of the GI while it moves (RCGI.PrimDynamic): only its boxes count
 	}
 
 	private const float GiStep = 0.05f, MaskStep = 0.25f; // m
+	/// A moving object that has gone this far (m) since the last MovingUpdateRate update gets one now,
+	/// whatever the rate: fast things (a spinning block, 12 m/s at its ends) went ~0.4 m between 30 Hz
+	/// updates - most of a probe spacing - and left stale light behind them in dark streaks.
+	private const float MovingTurnStep = 0.15f;
+	private bool _moverOwesTurn;
+	private bool _movingTurnDecided;
+	private double _movingTurnShare = 1.0; // of RayBudget / MergeBudget this turn's moving work may use
+	private const double MinTurnShare = 0.1; // UpdateMoving took this frame's MovingTurn (BuildWorkList uses it)
+	private const int MaskRequeueBelow = 2048; // probes waiting for masks
+	/// Most mask / visibility-map hand-overs per second for one moving object (besides MaskStep): they are
+	/// leak guards tracing long rays (~0.25 ms of GPU a frame with a fast spinner handing over ~50 a
+	/// second); where it stops is still done at once.
+	private const double MovingMaskRate = 10.0;
+	private const int MovingMaskLevels = 2; // cascade levels whose masks follow a moving object
 	private const double StopTime = 0.1; // s
+	private const double DynamicHandOver = 0.25; // s: occluder overlap after a dynamic object settles
 	private readonly Dictionary<Node, Moving> _moving = [];
-	private readonly Dictionary<Node, Aabb> _slidingByNode = [], _slidingNow = [];
+	private readonly Dictionary<Node, Aabb> _slidingByNode = [], _slidingNow = [], _slidingPlace = [];
 	private readonly List<Node> _stopped = [];
 
 	private void UpdateMoving()
@@ -2250,20 +2371,68 @@ public partial class RCGIManager : Node
 			Aabb now = _slidingNow[node];
 			bool started = !_moving.TryGetValue(node, out Moving mv);
 			if (started)
-				_moving[node] = mv = new Moving();
+				_moving[node] = mv = new Moving { TurnAt = now };
 			mv.Seen = true;
+			mv.Now = now;
+			mv.Dynamic = _dynamicNow.Contains(node);
+			if (mv.Dynamic)
+			{
+				// Left out of the GI: nothing to hand over, nothing left behind (no trail).
+				if (_moverBoxesNow.TryGetValue(node, out List<Transform3D> dynBoxes))
+				{
+					mv.Boxes = dynBoxes;
+					mv.Locals = _moverLocalsNow[node];
+				}
+				mv.Trail.Clear();
+				mv.Started = false;
+				continue;
+			}
+			if (_slidingPlace.TryGetValue(node, out Aabb place))
+			{
+				mv.Place = mv.PlacePending ? mv.Place.Merge(place) : place;
+				mv.PlacePending = true;
+			}
+			if (_moverBoxesNow.TryGetValue(node, out List<Transform3D> moverBoxes))
+			{
+				if (mv.Boxes.Count > 0)
+					mv.Trail.Add((System.Diagnostics.Stopwatch.GetTimestamp(), mv.Boxes));
+				mv.Boxes = moverBoxes;
+				mv.Locals = _moverLocalsNow[node];
+			}
+			if (Shift(mv.TurnAt, now) >= MovingTurnStep)
+				_moverOwesTurn = true;
 			mv.Gi = mv.GiPending ? mv.Gi.Merge(swept) : swept;
 			mv.Masks = mv.MasksPending ? mv.Masks.Merge(swept) : swept;
 			mv.GiPending = mv.MasksPending = true;
-			if (started || Shift(mv.GiAt, now) >= GiStep)
+			mv.Started = started;
+		}
+		// Whether this frame runs moving work, decided before the hand-overs: the bricks a hand-over marks
+		// only run on such a frame, so marking between them (every GiStep, up to every frame) was redone
+		// for nothing - with a fast object most of the GI worker's time.
+		_movingTurn = MovingTurn();
+		_movingTurnDecided = true;
+		// Merge masks are queued again only once the queue has nearly drained: with something fast it never
+		// did, and every MaskStep walked tens of thousands of probes (a coarse level's whole ray reach around
+		// it) to queue ones already waiting. The swept area keeps growing meanwhile, so nothing is missed.
+		bool masksDrained = MaskPending < MaskRequeueBelow;
+		long maskTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+		long maskGap = (long)(System.Diagnostics.Stopwatch.Frequency / MovingMaskRate);
+		foreach (Node node in _slidingByNode.Keys)
+		{
+			Moving mv = _moving[node];
+			if (mv.Dynamic)
+				continue;
+			Aabb now = mv.Now;
+			if (mv.Started || (_movingTurn && Shift(mv.GiAt, now) >= GiStep))
 			{
 				FlushGi(mv, moving: true);
 				mv.GiAt = now;
 			}
-			if (started || Shift(mv.MasksAt, now) >= MaskStep)
+			if (mv.Started || (masksDrained && Shift(mv.MasksAt, now) >= MaskStep && maskTicks - mv.MasksTicks >= maskGap))
 			{
 				FlushMasks(mv, moving: true);
 				mv.MasksAt = now;
+				mv.MasksTicks = maskTicks;
 			}
 		}
 		_stopped.Clear();
@@ -2278,14 +2447,365 @@ public partial class RCGIManager : Node
 			}
 			// Stopped only after StopTime unmoved: GI frames can outpace the game's (two of them between
 			// two moves), and a false stop did the whole catch-up, at full reach, every time.
-			if (ticks - mv.SeenTicks < StopTime * System.Diagnostics.Stopwatch.Frequency)
+			// A dynamic one stays (its occluder box) until it is traced again: it settles after
+			// MovingObjectSettleTime still, and its re-trace takes a moment more.
+			double stopAfter = mv.Dynamic ? Math.Max(StopTime, _scene.MovingObjectSettleTime + DynamicHandOver) : StopTime;
+			if (ticks - mv.SeenTicks < stopAfter * System.Diagnostics.Stopwatch.Frequency)
 				continue;
 			FlushGi(mv, moving: false); // stopped: catch up with where it ended, at once
 			FlushMasks(mv, moving: false);
+			if (mv.PlacePending)
+				AddPlacementDirty(mv.Place);
 			_stopped.Add(node);
 		}
 		foreach (Node node in _stopped)
 			_moving.Remove(node);
+		UpdateMovingZones(ticks);
+		PushMoverBoxes();
+	}
+
+	// Moving objects' oriented boxes for the surface shader (rc_sample rc_mover_boxes): probes inside one
+	// are left out right away. A probe the object moved onto keeps the light it had from before until it
+	// re-traces (and then turns itself off, rc_irradiance): with a fast object that is a few frames of dark
+	// or wrong light on the object's own faces.
+	// The boxes go in a texture: a material param changing every frame has to be set on every material of
+	// the level (~0.1 ms of main thread a frame per param in a big level); the texture is set once.
+	private const int MaxMoverBoxes = 16; // rc_mover_boxes is 48 x 1 texels
+	private readonly Dictionary<Node, List<Transform3D>> _moverBoxesNow = [], _moverLocalsNow = [];
+	private readonly float[] _moverBoxData = new float[12 * MaxMoverBoxes], _moverBoxSent = new float[12 * MaxMoverBoxes];
+	private ImageTexture _moverBoxTexture;
+	private int _moverBoxCount, _moverBoxCurrent;
+
+	/// Box (unit cube |x|,|y|,|z| <= 1 mapped by xf * local) of a moving primitive this frame, per node;
+	/// xf is the node's transform in this frame's snapshot.
+	private void AddMoverBox(Node node, Transform3D xf, Transform3D local)
+	{
+		if (!_moverBoxesNow.TryGetValue(node, out List<Transform3D> list))
+		{
+			_moverBoxesNow[node] = list = [];
+			_moverLocalsNow[node] = [];
+		}
+		list.Add(xf * local);
+		_moverLocalsNow[node].Add(local);
+	}
+
+	/// A moving object the GI leaves out (RCGI.PrimDynamic): no GI work, only where it is - its box for the
+	/// materials' occlusion (UploadMoverBoxes) and probes kept on around it (moving zones).
+	private void TrackDynamic(int slot, bool isBox, int m, MeshInstance3D node)
+	{
+		IReadOnlyList<RCGI.BoxSource> boxes = _scene.Boxes;
+		Transform3D xf = isBox ? _scene.BoxTransform(slot) : _scene.MeshTransform(m);
+		Aabb bounds = isBox ? xf * new Aabb(-boxes[slot].Size * 0.5f, boxes[slot].Size) : _scene.MeshBounds(m, xf);
+		AddToRegion(_slidingByNode, node, bounds);
+		AddToRegion(_slidingNow, node, bounds);
+		_dynamicNow.Add(node);
+		AddMoverBox(node, xf, isBox ? new Transform3D(Basis.FromScale(boxes[slot].Size * 0.5f), Vector3.Zero) : MeshBox(m));
+	}
+
+	private readonly HashSet<Node> _dynamicNow = [];
+
+	/// A mesh's local bounds as a unit-cube transform (see AddMoverBox).
+	private Transform3D MeshBox(int m)
+	{
+		RCGIMeshBlas b = _scene.Meshes[m].Blas;
+		Vector3 half = (b.Hi - b.Lo) * 0.5f;
+		return new Transform3D(Basis.FromScale(half), b.Lo + half);
+	}
+
+	// Where moving objects were in the last MoverTrailTime: probes there were traced with the object over
+	// or around them and keep that dark light for a few frames after it has gone - a dark smudge on its
+	// trailing faces. The shaders leave them out too (but only the current boxes are its surface).
+	private const double MoverTrailTime = 0.1; // s
+	private const int MoverTrailBoxes = 3; // per object, spread over MoverTrailTime
+
+	/// What PushMoverBoxes hands the main thread (UploadMoverBoxes): the moving objects' boxes relative
+	/// to their nodes, nearest the camera first, and where they were lately (world space).
+	private sealed class MoverSnapshot
+	{
+		public readonly List<(Node3D Node, Transform3D Local, Transform3D World)> Current = [];
+		public readonly List<Transform3D> Trail = [];
+		/// Moving objects the GI leaves out (RCGI.PrimDynamic): occluder boxes, nearest the camera first.
+		public readonly List<(Node3D Node, Transform3D Local)> Occluders = [];
+	}
+
+	private volatile MoverSnapshot _moverSnapshot;
+	private readonly List<Transform3D> _moverBoxesOut = [];
+
+	/// GI worker: this frame's moving objects for UploadMoverBoxes.
+	private void PushMoverBoxes()
+	{
+		Vector3 cam = _inCam ?? Vector3.Zero;
+		long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+		long keep = (long)(MoverTrailTime * System.Diagnostics.Stopwatch.Frequency);
+		var current = new List<(float Dist, Node3D Node, Transform3D Local, Transform3D World)>();
+		var trail = new List<(float Dist, Transform3D Box)>();
+		var occluders = new List<(float Dist, Node3D Node, Transform3D Local)>();
+		foreach (var (node, mv) in _moving)
+		{
+			if (mv.Dynamic)
+			{
+				for (int i = 0; i < mv.Boxes.Count && i < mv.Locals.Count; i++)
+					occluders.Add((mv.Boxes[i].Origin.DistanceSquaredTo(cam), node as Node3D, mv.Locals[i]));
+				continue;
+			}
+			for (int i = 0; i < mv.Boxes.Count; i++)
+			{
+				float dist = mv.Boxes[i].Origin.DistanceSquaredTo(cam);
+				current.Add((dist, node as Node3D, i < mv.Locals.Count ? mv.Locals[i] : Transform3D.Identity, mv.Boxes[i]));
+			}
+			int old = 0;
+			while (old < mv.Trail.Count && nowTicks - mv.Trail[old].Ticks > keep)
+				old++;
+			mv.Trail.RemoveRange(0, old);
+			// The newest of each MoverTrailTime / MoverTrailBoxes slice of the trail.
+			int lastSlice = -1;
+			for (int t = mv.Trail.Count - 1; t >= 0; t--)
+			{
+				int slice = (int)((nowTicks - mv.Trail[t].Ticks) * MoverTrailBoxes / Math.Max(keep, 1));
+				if (slice == lastSlice || slice >= MoverTrailBoxes)
+					continue;
+				lastSlice = slice;
+				foreach (Transform3D box in mv.Trail[t].Boxes)
+					trail.Add((box.Origin.DistanceSquaredTo(cam) + (slice + 1) * 1e-3f, box));
+			}
+		}
+		if (current.Count == 0 && occluders.Count == 0 && _moverSnapshot == null)
+			return;
+		current.Sort((a, b) => a.Dist.CompareTo(b.Dist)); // nearest the camera first
+		trail.Sort((a, b) => a.Dist.CompareTo(b.Dist));
+		occluders.Sort((a, b) => a.Dist.CompareTo(b.Dist));
+		var snap = new MoverSnapshot();
+		foreach (var o in occluders)
+			if (snap.Occluders.Count < MaxOccluders)
+				snap.Occluders.Add((o.Node, o.Local));
+		foreach (var c in current)
+			if (snap.Current.Count * 2 < MaxMoverBoxes)
+				snap.Current.Add((c.Node, c.Local, c.World)); // two boxes each (UploadMoverBoxes)
+		foreach (var t in trail)
+			if (snap.Current.Count * 2 + snap.Trail.Count < MaxMoverBoxes)
+				snap.Trail.Add(t.Box);
+		_moverSnapshot = current.Count > 0 || occluders.Count > 0 ? snap : null;
+	}
+
+	/// Main thread, just before the frame is drawn (RenderingServer.FramePreDraw): the boxes where the
+	/// objects are drawn now - the GI worker's snapshot is a frame or two old, and a fast object (12 m/s)
+	/// was 20-40 cm past it: its leading faces weren't seen as moving.
+	private void UploadMoverBoxes()
+	{
+		if (_scene == null)
+			return;
+		MoverSnapshot snap = _moverSnapshot;
+		UploadOccluders(snap);
+		// Where each object is drawn now, and where the snapshot had it (its surface is taken in either:
+		// what the frame shows may be a frame behind the node's transform), then the trail.
+		List<Transform3D> boxes = _moverBoxesOut;
+		boxes.Clear();
+		if (snap != null)
+		{
+			foreach (var (node, local, world) in snap.Current)
+				if (node != null && IsInstanceValid(node) && node.IsInsideTree() && boxes.Count < MaxMoverBoxes)
+					boxes.Add(node.GlobalTransform * local);
+			foreach (var (_, _, world) in snap.Current)
+				if (boxes.Count < MaxMoverBoxes)
+					boxes.Add(world);
+		}
+		int current = boxes.Count;
+		if (snap != null)
+			foreach (Transform3D box in snap.Trail)
+				if (boxes.Count < MaxMoverBoxes)
+					boxes.Add(box);
+		int count = boxes.Count;
+		if (count == 0 && _moverBoxCount == 0)
+			return;
+		float[] d = _moverBoxData;
+		for (int i = 0; i < count; i++)
+		{
+			Transform3D inv = boxes[i].AffineInverse();
+			int o = 12 * i;
+			d[o] = inv.Basis.Row0.X; d[o + 1] = inv.Basis.Row0.Y; d[o + 2] = inv.Basis.Row0.Z; d[o + 3] = inv.Origin.X;
+			d[o + 4] = inv.Basis.Row1.X; d[o + 5] = inv.Basis.Row1.Y; d[o + 6] = inv.Basis.Row1.Z; d[o + 7] = inv.Origin.Y;
+			d[o + 8] = inv.Basis.Row2.X; d[o + 9] = inv.Basis.Row2.Y; d[o + 10] = inv.Basis.Row2.Z; d[o + 11] = inv.Origin.Z;
+		}
+		bool changed = count != _moverBoxCount || current != _moverBoxCurrent
+			|| !d.AsSpan(0, 12 * count).SequenceEqual(_moverBoxSent.AsSpan(0, 12 * count));
+		if (!changed)
+			return;
+		Array.Copy(d, _moverBoxSent, 12 * count);
+		_scene.SetMoverBoxes(d[..(12 * count)], current); // the screen GI (opaque materials)
+		if (count > 0)
+		{
+			var bytes = new byte[d.Length * 4];
+			Buffer.BlockCopy(d, 0, bytes, 0, bytes.Length);
+			Image img = Image.CreateFromData(3 * MaxMoverBoxes, 1, false, Image.Format.Rgbaf, bytes);
+			if (_moverBoxTexture == null)
+			{
+				_moverBoxTexture = ImageTexture.CreateFromImage(img);
+				_scene.SetMaterialParam(RCGISN.rc_mover_boxes, _moverBoxTexture);
+			}
+			else
+			{
+				_moverBoxTexture.Update(img);
+			}
+		}
+		if (count != _moverBoxCount)
+			_scene.SetMaterialParam(RCGISN.rc_mover_count, count);
+		if (current != _moverBoxCurrent)
+			_scene.SetMaterialParam(RCGISN.rc_mover_current, current);
+		_moverBoxCount = count;
+		_moverBoxCurrent = current;
+	}
+
+	// Occluder boxes (rcgi_gi.gdshaderinc rcgi_occluders): the moving objects the GI leaves out, where they are
+	// drawn now. 4 texels per box (centre, then its 3 half-axes), then the bounding sphere of all of them.
+	private const int MaxOccluders = 32;
+	private readonly float[] _occluderData = new float[16 * MaxOccluders + 4], _occluderSent = new float[16 * MaxOccluders + 4];
+	private ImageTexture _occluderTexture;
+	private int _occluderCount;
+	private float _occluderStrength = -1f;
+
+	private void UploadOccluders(MoverSnapshot snap)
+	{
+		float[] d = _occluderData;
+		int n = 0;
+		Vector3 lo = Vector3.Inf, hi = -Vector3.Inf;
+		if (snap != null)
+			foreach (var (node, local) in snap.Occluders)
+			{
+				if (n >= MaxOccluders || node == null || !IsInstanceValid(node) || !node.IsInsideTree())
+					continue;
+				Transform3D box = node.GlobalTransform * local;
+				Vector3 c = box.Origin, ax = box.Basis.Column0, ay = box.Basis.Column1, az = box.Basis.Column2;
+				int o = 16 * n;
+				d[o] = c.X; d[o + 1] = c.Y; d[o + 2] = c.Z; d[o + 3] = 0f;
+				d[o + 4] = ax.X; d[o + 5] = ax.Y; d[o + 6] = ax.Z; d[o + 7] = 0f;
+				d[o + 8] = ay.X; d[o + 9] = ay.Y; d[o + 10] = ay.Z; d[o + 11] = 0f;
+				d[o + 12] = az.X; d[o + 13] = az.Y; d[o + 14] = az.Z; d[o + 15] = 0f;
+				Vector3 ext = ax.Abs() + ay.Abs() + az.Abs();
+				lo = lo.Min(c - ext);
+				hi = hi.Max(c + ext);
+				n++;
+			}
+		float strength = _scene.MovingObjectOcclusion;
+		if (strength != _occluderStrength)
+		{
+			_occluderStrength = strength;
+			_scene.SetMaterialParam(RCGISN.rcgi_occluder_strength, strength);
+		}
+		if (n == 0 || strength <= 0f)
+		{
+			if (_occluderCount != 0)
+				_scene.SetMaterialParam(RCGISN.rcgi_occluder_count, 0);
+			_occluderCount = 0;
+			return;
+		}
+		// Shading skips points outside this sphere (the occlusion is small a few box sizes away).
+		int bo = 16 * MaxOccluders;
+		Vector3 centre = (lo + hi) * 0.5f;
+		d[bo] = centre.X; d[bo + 1] = centre.Y; d[bo + 2] = centre.Z; d[bo + 3] = (hi - lo).Length() * 1.5f + 1f;
+		if (n == _occluderCount && _occluderTexture != null && d.AsSpan(0, 16 * n).SequenceEqual(_occluderSent.AsSpan(0, 16 * n))
+			&& d.AsSpan(bo, 4).SequenceEqual(_occluderSent.AsSpan(bo, 4)))
+			return;
+		Array.Copy(d, _occluderSent, d.Length);
+		var bytes = new byte[d.Length * 4];
+		Buffer.BlockCopy(d, 0, bytes, 0, bytes.Length);
+		Image img = Image.CreateFromData(4 * MaxOccluders + 1, 1, false, Image.Format.Rgbaf, bytes);
+		if (_occluderTexture == null)
+		{
+			_occluderTexture = ImageTexture.CreateFromImage(img);
+			_scene.SetMaterialParam(RCGISN.rcgi_occluders, _occluderTexture);
+		}
+		else
+		{
+			_occluderTexture.Update(img);
+		}
+		if (n != _occluderCount)
+			_scene.SetMaterialParam(RCGISN.rcgi_occluder_count, n);
+		_occluderCount = n;
+	}
+
+	// Moving object zones (RCGI.MovingProbeMargin): probes stay on around static geometry while it moves.
+	// Placement turns off probes far from every surface, from a snapshot of where things were (re-placed
+	// at most every ProbeUpdateInterval): open-air probes where a moving object is now were off, and its
+	// surfaces there fell back to a coarser volume - dark patches on a spinning block, up its sides.
+	// Each object leaves a trail of boxes (its bounds grown by twice the margin, a new one once it comes
+	// within the margin of every box it has); a box goes MovingZoneKeep after the object last touched it,
+	// so something that keeps coming back (a spinner, a lift) keeps its probes on.
+	private readonly Dictionary<Node, List<MovingZone>> _movingZones = [];
+	private readonly List<Node> _goneMovers = [];
+	private const double MovingZoneKeep = 3.0; // s
+	private const int MovingZonesMax = 48; // per object: past this the oldest goes
+
+	private sealed class MovingZone
+	{
+		public Aabb Box;
+		public long Ticks; // Stopwatch time the object last touched it
+	}
+
+	private void UpdateMovingZones(long ticks)
+	{
+		float margin = Mathf.Max(_scene.MovingProbeMargin, 0f);
+		bool changed = false;
+		if (margin > 0f)
+			foreach (var (node, now) in _slidingNow)
+			{
+				if (!_movingZones.TryGetValue(node, out List<MovingZone> zones))
+					_movingZones[node] = zones = [];
+				Aabb need = now.Grow(margin);
+				bool covered = false;
+				foreach (MovingZone z in zones)
+				{
+					if (z.Box.Intersects(now))
+						z.Ticks = ticks;
+					covered |= z.Box.Encloses(need);
+				}
+				if (covered)
+					continue;
+				var box = new MovingZone { Box = now.Grow(2f * margin), Ticks = ticks };
+				zones.Add(box);
+				AddPlacementDirty(box.Box, geometry: false);
+				if (zones.Count > MovingZonesMax)
+				{
+					int oldest = 0;
+					for (int i = 1; i < zones.Count; i++)
+						if (zones[i].Ticks < zones[oldest].Ticks)
+							oldest = i;
+					AddPlacementDirty(zones[oldest].Box, geometry: false);
+					zones.RemoveAt(oldest);
+				}
+				changed = true;
+			}
+		long keep = (long)(MovingZoneKeep * System.Diagnostics.Stopwatch.Frequency);
+		_goneMovers.Clear();
+		foreach (var (node, zones) in _movingZones)
+		{
+			bool gone = margin <= 0f || !IsInstanceValid(node);
+			for (int i = zones.Count - 1; i >= 0; i--)
+				if (gone || ticks - zones[i].Ticks > keep)
+				{
+					AddPlacementDirty(zones[i].Box, geometry: false);
+					zones.RemoveAt(i);
+					changed = true;
+				}
+			if (zones.Count == 0)
+				_goneMovers.Add(node);
+		}
+		foreach (Node node in _goneMovers)
+			_movingZones.Remove(node);
+		if (changed)
+			_movingZonesChanged = true;
+	}
+
+	private bool _movingZonesChanged;
+
+	/// Where placement keeps probes on whatever their distance to a surface: skeleton mesh zones and
+	/// moving object zones. A new array each time (the placement worker reads the one it was given).
+	private void RebuildProbeZones()
+	{
+		var all = new List<Aabb>(_skeletonMeshZones.Values);
+		foreach (List<MovingZone> zones in _movingZones.Values)
+			foreach (MovingZone z in zones)
+				all.Add(z.Box);
+		_skeletonMeshZoneSnapshot = [.. all];
 	}
 
 	/// moving: it's still on its way (moving work, paced); false: where it ended (static, at once).
@@ -2703,13 +3223,28 @@ public partial class RCGIManager : Node
 		double dt = _movingTicks == 0 ? 0 : (now - _movingTicks) / (double)System.Diagnostics.Stopwatch.Frequency;
 		_movingTicks = now;
 		float rate = MovingUpdateRate;
+		bool turn;
+		_movingTurnShare = 1.0;
 		if (rate <= 0f)
-			return true;
-		_movingDue = Math.Min(_movingDue + dt * rate, 2.0);
-		if (_movingDue < 1.0)
-			return false;
-		_movingDue -= 1.0;
-		return true;
+			turn = true;
+		else
+		{
+			_movingDue = Math.Min(_movingDue + dt * rate, 2.0);
+			turn = _movingDue >= 1.0 || _moverOwesTurn; // a fast mover's step (MovingTurnStep) doesn't wait
+			if (turn)
+			{
+				// What's owed so far: 1 for a regular update, less for an early one (a step turn).
+				_movingTurnShare = Math.Clamp(_movingDue, MinTurnShare, 1.0);
+				_movingDue = Math.Max(_movingDue - 1.0, 0.0);
+			}
+		}
+		if (turn)
+		{
+			_moverOwesTurn = false;
+			foreach (Moving mv in _moving.Values)
+				mv.TurnAt = mv.Now;
+		}
+		return turn;
 	}
 
 	private static float AabbDistance(Aabb a, Aabb b)
@@ -2876,7 +3411,11 @@ public partial class RCGIManager : Node
 				// Changed bricks go first, but no more often than their level's period: under a change
 				// that lasts (a door sliding), coarse levels - whose rays reach everything - would
 				// otherwise re-trace every frame and re-merge their whole region below.
-				if (!everTraced || age >= period)
+				// A moving object's change isn't slowed further by camera distance: probes it passes keep
+				// light from where it was until they re-trace, and a fast one (a spinning block) left dark
+				// streaks across its own faces when those 10 m from the camera waited twice as long.
+				float changedPeriod = b.MoverWork ? _levelInterval[_entries[b.Entry].Level] : period;
+				if (!everTraced || age >= changedPeriod)
 					candidates.Add((1e9f - b.CamDist + (MovingWork(b) ? age * MergeAgeing : 0f), b));
 				continue;
 			}
@@ -2904,7 +3443,10 @@ public partial class RCGIManager : Node
 		float[] modeCost = [1f, Mathf.Clamp(RelightCost, 0.05f, 1f), Mathf.Clamp(BounceCost, 0.05f, 1f)];
 		var modeRays = new long[ModeCount];
 		double budget = Math.Max(RayBudget, 1), spent = 0;
-		_movingTurn = MovingTurn();
+		if (!_movingTurnDecided)
+			_movingTurn = MovingTurn();
+		_movingTurnDecided = false;
+		double movingSpent = 0;
 		double skelBudget = Math.Max(SkeletonMeshRayBudget, 1), skelSpent = 0;
 		int waiting = 0;
 		foreach (var (_, b) in candidates)
@@ -2920,6 +3462,12 @@ public partial class RCGIManager : Node
 				continue;
 			if (skelMesh && skelSpent + cost > skelBudget && skelSpent > 0)
 				continue;
+			// A step turn (MovingTurnStep) gets its share of the budget only: moving work costs as much per
+			// second as at MovingUpdateRate, however often a fast object asks.
+			if (moving && movingSpent + cost > budget * _movingTurnShare && movingSpent > 0)
+				continue;
+			if (moving)
+				movingSpent += cost;
 			if (spent + cost > budget && spent > 0)
 			{
 				waiting++;
@@ -3118,7 +3666,7 @@ public partial class RCGIManager : Node
 	private void ScheduleMerges(List<Brick>[] merged)
 	{
 		long budget = Math.Max(MergeBudget, 0), merges = 0;
-		long skelBudget = Math.Max(SkeletonMeshMergeBudget, 1), skelMerges = 0;
+		long skelBudget = Math.Max(SkeletonMeshMergeBudget, 1), skelMerges = 0, movingMerges = 0;
 		int waiting = 0, movingWaiting = 0;
 		var due = new List<Brick>();
 		for (int level = Cascades - 1; level >= 0; level--)
@@ -3160,7 +3708,8 @@ public partial class RCGIManager : Node
 				// skeleton meshes' within their own budget. Not in MergesWaiting (Warm): it never empties while
 				// they move.
 				bool moving = MovingWork(b), skelMesh = moving && !b.MoverWork;
-				if (moving && (!_movingTurn || (skelMesh && skelMerges > 0 && skelMerges + b.Cost > skelBudget)))
+				if (moving && (!_movingTurn || (skelMesh && skelMerges > 0 && skelMerges + b.Cost > skelBudget)
+					|| (movingMerges > 0 && movingMerges + b.Cost > budget * _movingTurnShare)))
 				{
 					if (_movingTurn)
 						b.MergeWait++;
@@ -3176,6 +3725,8 @@ public partial class RCGIManager : Node
 				}
 				if (skelMesh)
 					skelMerges += b.Cost;
+				if (moving)
+					movingMerges += b.Cost;
 				any = true;
 				b.MergeWait = 0;
 				merges += b.Cost;
@@ -3645,14 +4196,19 @@ public partial class RCGIManager : Node
 		if (maskList.Length > 0)
 		{
 			UploadInts(_maskListBuffer, maskList);
+			// One list per pass, every entry's dispatch in it: each entry writes its own probes' links /
+			// masks, so they need no barriers between them. A list per entry and pass (two dozen with a few
+			// volumes) cost ~0.25 ms of GPU time in list overhead alone, every frame something moved.
+			long maskList0 = BeginList(_linksPipeline, _linksSet);
 			for (int e = 0; e < maskCounts.Length; e++)
-			{
-				if (maskCounts[e] == 0)
-					continue;
-				RunPass(_linksPipeline, _linksSet, GroupsFor(maskCounts[e], 64), e, maskOffsets[e], maskCounts[e]);
-				RunPass(_parallaxPipeline, _parallaxSet, GroupsFor((long)maskCounts[e] * _entries[e].Dirs, 64),
-					e, maskOffsets[e], maskCounts[e]);
-			}
+				if (maskCounts[e] > 0)
+					DispatchIn(maskList0, GroupsFor(maskCounts[e], 64), e, maskOffsets[e], maskCounts[e]);
+			_rd.ComputeListEnd();
+			long maskList1 = BeginList(_parallaxPipeline, _parallaxSet);
+			for (int e = 0; e < maskCounts.Length; e++)
+				if (maskCounts[e] > 0)
+					DispatchIn(maskList1, GroupsFor((long)maskCounts[e] * _entries[e].Dirs, 64), e, maskOffsets[e], maskCounts[e]);
+			_rd.ComputeListEnd();
 		}
 		if (workLength > 0)
 		{
@@ -4105,6 +4661,7 @@ public partial class RCGIManager : Node
 
 	public override void _ExitTree()
 	{
+		HookPreDraw(false);
 		JoinFrame();
 		_setupTask?.Wait();
 		_replaceTask?.Wait();
