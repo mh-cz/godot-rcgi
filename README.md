@@ -85,7 +85,7 @@ Both parts work in C# projects only.
 More things to know:
 
 - **Glass:** light goes through glass and other see-through materials, and takes their colour. Red glass makes red light.
-- **Moving objects:** slow objects (doors, lifts) block light and sound while they move. Fast objects (a fan, a spinning block, a thrown box) do not block light while they move fast. This stops dark spots on them. They only get light, and make a soft shadow near them. When they are slow again for 1 second, they block light again. Sound always hears them. You set what "fast" means in **Moving Object Dynamic Speed** (3 m/s), **Turn Speed** (120° per second) and **Scale Speed**.
+- **Moving objects:** slow objects (doors, lifts) block light and sound while they move. Fast objects (a fan, a spinning block, a thrown box) do not block light while they move fast. This stops dark spots on them. They only get light, and make a soft shadow near them. When they are slow again for some time (**Moving Object Settle Time**, 0.2 seconds), they block light again. Sound always hears them. You set what "fast" means in **Moving Object Dynamic Speed** (3 m/s), **Turn Speed** (120° per second) and **Scale Speed**.
 - **Cache:** RCGI saves some work in the folder `user://rcgi_cache`. The level loads faster the next time. You can delete this folder at any time.
 
 ### Node groups

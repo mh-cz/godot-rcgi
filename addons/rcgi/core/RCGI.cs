@@ -406,10 +406,10 @@ public partial class RCGI : Node
 		}
 	}
 	private volatile bool _movingObjectsAffectGi;
-	/// With MovingObjectsAffectGi off: how long (s) a moving object has to stand still before the GI traces
-	/// it again. Shorter = it shows in the GI sooner after stopping; a pause shorter than this (a door
-	/// between swings) costs nothing.
-	[Export(PropertyHint.Range, "0.1,5,0.1,or_greater,suffix:s")] public float MovingObjectSettleTime = 1f;
+	/// With MovingObjectsAffectGi off: how long (s) a fast object has to be slower than the
+	/// MovingObjectDynamic* speeds (or stand still) before the GI traces it again. Shorter = it blocks light
+	/// again sooner after it slows down; longer = fewer re-traces when it slows down only for a moment.
+	[Export(PropertyHint.Range, "0.1,5,0.1,or_greater,suffix:s")] public float MovingObjectSettleTime = 0.2f;
 	/// With MovingObjectsAffectGi off: an object moving faster than this (m/s) stops blocking light in the GI
 	/// (see MovingObjectsAffectGi). Slower ones (doors, lifts) stay in it: the GI keeps up with them.
 	[Export(PropertyHint.Range, "0,20,0.1,or_greater,suffix:m/s")] public float MovingObjectDynamicSpeed = 3f;
