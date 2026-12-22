@@ -130,20 +130,44 @@ before this version, with an `RCGIManager` node, keep working.
 
 ## Light queries
 
-For an NPC that reacts to light, or a stealth meter: how lit a place is. Add a **LightDetector** (Add Node >
-LightDetector, a Node3D) where it should be measured, e.g. at a character's chest. It measures every
-**Interval** seconds (0.1 by default) and keeps the last answer: `Energy`, `LightColor`, `Sample`, the
-`Measured(energy, color)` signal (and the C# event `SampleMeasured` with the whole sample). **All Round** on =
-the light from every side (how lit a small ball there is); off = on a surface facing the node's forward (-Z).
-**Ignore Tree**: that node and every mesh below it don't block the light (the character itself); **Ignore
-Meshes**: just these meshes don't either. It uses the RCGI of its level (next to one of its ancestors).
+For an NPC that reacts to light, or a stealth meter: how lit a place is.
+
+### LightDetector
+
+A Node3D that measures the light at its position again and again (Add Node > LightDetector). Put it where
+the light matters, e.g. at a character's chest; for a whole body use a few (shoulders, hips, legs) and
+average them. It uses the RCGI of its level (the one next to one of its ancestors, else the game's one) and
+measures in the game only.
+
+| Setting | |
+|---|---|
+| **Enabled** | Measures while on. |
+| **Interval** | Seconds between measurements (0.1). 0 = as often as they are answered, every few frames. |
+| **All Round** | On: the light from every side (how lit a small ball there is). Off: the light on a surface facing the node's forward (-Z), e.g. a face or a solar panel. |
+| **Ignore Tree** | That node and every mesh below it (itself too, if it is one) don't block the light: the character it measures for. |
+| **Ignore Meshes** | These meshes don't block it either, just them, not their children (a held box). 16 meshes in all. |
+
+| Read | |
+|---|---|
+| `Energy` | Brightness of the last measurement: 0 = dark, a white light of energy 1 at close range gives about 1. |
+| `LightColor` | The light's colour at full brightness (black when there is none). |
+| `Sample` | The whole `RCGI.LightSample` (below). |
+| `HasSample` | A measurement has come in (before it all values are 0). |
+| `SampleTime` | When the last one was asked for (`Time.GetTicksMsec`). |
+| `Measured(energy, color)` | Signal after each measurement; the C# event `SampleMeasured` gives the whole sample. |
+| `MeasureNow()` | Asks for a measurement now, whatever Interval says. |
 
 ```csharp
 detector.Measured += (energy, color) => seen = energy > 0.2f;
 if (detector.HasSample && detector.Energy < 0.05f) Hide();
 ```
 
-The node asks the RCGI node, which can be asked directly too, for one-off questions. `done` gets an
+An answer comes 2-3 frames after it is asked for. Every detector's measurements of a frame are traced on the
+GPU together, so many detectors cost about as much as one.
+
+### RCGI.QueryLight
+
+LightDetector asks the RCGI node, which can be asked directly too, for one-off questions. `done` gets an
 `RCGI.LightSample` a few frames later (main thread, never inside the call); every query of a frame (every
 detector's too) is traced on the GPU together, so many cost about as much as one:
 

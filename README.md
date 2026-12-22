@@ -365,6 +365,8 @@ An NPC can see the player only when the player is in the light. Or you can make 
 
 Add a **`LightDetector`** node. Click **Add Node** and search for `LightDetector`. Put it where you want to measure the light, for example at the chest of the player. It measures the light again and again.
 
+Do you want to know how lit the whole player is? Add a few detectors (shoulders, hips, legs) and use the average of their `Energy`.
+
 | Setting | What it does |
 |---------|--------------|
 | **Enabled** | Measure or not. |
@@ -389,6 +391,8 @@ You also get the `Measured` signal after every measurement:
 ```csharp
 detector.Measured += (energy, color) => seen = energy > 0.2f;
 ```
+
+The answer comes 2 or 3 frames after the detector asks. To measure at once, call `MeasureNow()`. Many detectors are not a problem: RCGI measures for all of them together.
 
 ### Ask yourself: QueryLight
 
