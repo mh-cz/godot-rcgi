@@ -71,6 +71,10 @@ Building the level:
   traced as a heightfield instead of triangles: a fraction of the memory, faster rays, and probe
   placement knows where the ground is. Static, height-map-shaped ground (overhangs are flattened); float
   metadata `rcgi_terrain_cell` sets the grid spacing (default: the mesh's own vertex spacing).
+  Every traced terrain costs every GI ray a little, so keep them few: a terrain drawn in many chunks
+  traces better as one stand-in per tile. Put the chunks in the `rcgi_untraced` group (or set bool
+  metadata `rcgi_untraced`): they get the GI's lighting but aren't traced. Then add the stand-in, a
+  `rcgi_terrain` mesh of the whole tile that is never drawn (`Layers` = 0, no shadow casting).
 - Transparent materials (glass, foliage cards) let light through instead of blocking it. Alpha blend
   tints it by the material colour, more the more opaque it is (red glass at alpha 0.6 passes red and
   41% of green / blue); alpha scissor / hash lets untinted light through the cut-out part (from the

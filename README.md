@@ -98,6 +98,7 @@ Put a node in one of these groups to change how RCGI uses it:
 | `rcgi_ignore`  | Objects that must not be in the GI. For example, first-person arms or HUD objects. |
 | `rcgi_dynamic` | Lights that move. For example, a flashlight. Their bounce light follows them at once. |
 | `rcgi_terrain` | Ground meshes. This is faster and uses less memory. |
+| `rcgi_untraced` | Meshes that get the GI but are not in it. Something else stands in for them. For example, terrain chunks with one `rcgi_terrain` mesh per tile that is never drawn. Fewer terrains make the GI faster. |
 | `rcgi_moving_gi` | Objects that must block light also when they move fast. For example, a fast door. |
 | `rcgi`         | Objects that are not below the RCGI node, but must be in the GI. |
 
