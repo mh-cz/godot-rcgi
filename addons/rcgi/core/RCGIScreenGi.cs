@@ -70,6 +70,8 @@ public partial class RCGIScreenGi : CompositorEffect
 	/// 1 = at once). Per view, in the low-res pass (rcgi_screen_gi.comp rcgi_vpl_eased): needs GiResolution 2+.
 	public volatile float DynBlend = 1f;
 	private long _vplTick = -1; // the vpls are traced once per frame, whatever the number of views
+	private long _vplTracedTick = -100;
+	private (int, int, float) _vplSig;
 	public const int MaxDynLights = 4, MaxDynRays = 256;
 	private const int VplBytes = 48;
 	private Rid _vplParams, _vplBuf, _vplSet1Shader;
@@ -238,7 +240,7 @@ public partial class RCGIScreenGi : CompositorEffect
 		float[] dyn = DynLights;
 		int dynCount = Math.Min(dyn.Length / 20, MaxDynLights);
 		int dynRays = Math.Clamp(DynRays, 1, MaxDynRays);
-		int groups = dynCount;
+		int groups = DynStrength > 0f ? dynCount : 0; // no bounce: nothing traced or summed per pixel
 		bool vplOn = groups > 0 && inp.Rc is RCGIManager vrc && IsInstanceValid(vrc)
 			&& vrc.VplBindings(out _, out _, out _);
 		// Eased per pixel against this view's last frame (low-res pass only).
@@ -358,10 +360,16 @@ public partial class RCGIScreenGi : CompositorEffect
 
 		Rid vplShader = default, vplPipeline = default, vplSet0 = default;
 		vplOn = vplOn && inp.Rc.VplBindings(out vplShader, out vplPipeline, out vplSet0);
-		bool vplTrace = vplOn && _vplTick != _tick; // other views this frame reuse it
+		// Traced every other frame (the pixels sum them at half rate too, rcgi_vpl_eased): a frame late at
+		// worst, against the light as it was. At once when the lights or their rays change.
+		var vplSig = (dynCount, dynRays, DynStrength);
+		bool vplTrace = vplOn && _vplTick != _tick // other views this frame reuse it
+			&& (_tick - _vplTracedTick >= 2 || vplSig != _vplSig);
 		if (vplTrace)
 		{
 			_vplTick = _tick;
+			_vplTracedTick = _tick;
+			_vplSig = vplSig;
 			// Params: info, then the lights (core/rcgi_vpl.comp). (Not inside the compute list: RD forbids it.)
 			var vf = new float[4 + MaxDynLights * 20];
 			vf[0] = dynCount; vf[1] = dynRays; vf[2] = Math.Max(DynStrength, 0f);

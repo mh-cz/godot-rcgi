@@ -196,7 +196,7 @@ public partial class RCGI : Node
 	/// (same depth and facing); where none matches - edges, thin things - the pixel's own lookup is done
 	/// (all in a compute pass, RCGIScreenGi; glass looks it up in its material). Indirect light changes slowly across a surface, so even 4 is hard to tell from 1, while the
 	/// lookup was the biggest per-frame cost of the GI. Higher values soften GI detail on small objects.
-	[Export(PropertyHint.Range, "1,8,1")] public int GiResolution = 2;
+	[Export(PropertyHint.Range, "1,8,1")] public int GiResolution = 3;
 	[ExportSubgroup("Blur")]
 	/// Smooths the GI everywhere: the materials see each probe blended with the probes around it, out to
 	/// Blur Radius, through open space only (no light through walls). Hides the probe grid where light or
@@ -215,8 +215,8 @@ public partial class RCGI : Node
 	/// Contact shadows: short shadows where objects meet (a box on the floor, feet, a shelf on a wall) that
 	/// the lights' shadow maps are too coarse or too biased to show. Screen-space, from the depth buffer,
 	/// for the 4 strongest shadow-casting lights at the camera (in the game and the RCGI preview).
-	/// Only direct light; 0 = off, 1 = full shadow.
-	[Export(PropertyHint.Range, "0,1,0.05")] public float ContactShadows = 1f;
+	/// Only direct light; 0 = off (the default), 1 = full shadow.
+	[Export(PropertyHint.Range, "0,1,0.05")] public float ContactShadows = 0f;
 	/// How far (m) contact shadows reach from the shadowed surface towards the light. Longer catches
 	/// bigger gaps but costs more and shows more screen-space errors (things just off screen cast none).
 	[Export(PropertyHint.Range, "0.05,2,0.05,or_greater,suffix:m")] public float ContactShadowLength = 0.3f;
@@ -614,6 +614,13 @@ public partial class RCGI : Node
 	/// A brick's target refresh period grows by its level's interval for every DistanceFalloff metres from
 	/// the camera (with SleepWhenSettled: awake bricks only).
 	[Export(PropertyHint.Range, "2,64,1,or_greater")] public float DistanceFalloff = 16f;
+	/// Bricks outside the camera's view (and further than ViewNear) refresh this many times less often,
+	/// and their changes queue behind the ones on screen: most of the budget goes to what is seen.
+	/// Turning around shows GI up to that much staler for a moment. 1 = off (distance alone decides).
+	[Export(PropertyHint.Range, "1,8,0.25,or_greater")] public float OffViewSlowdown = 2f;
+	/// Bricks this close to the camera (m) count as in view whatever the direction: their probes light
+	/// what is on screen right next to the camera.
+	[Export(PropertyHint.Range, "0,32,0.5,or_greater,suffix:m")] public float ViewNear = 4f;
 	/// Keep load-time results (mesh BVHs, probe placement) in user://rcgi_cache between runs: a level
 	/// that didn't change starts faster (and so does a rebuild after an origin shift).
 	/// Entries are keyed by everything they depend on, so edits just miss the cache.
@@ -2946,6 +2953,20 @@ public partial class RCGI : Node
 		_snapFrame = ulong.MaxValue;
 		_pollAll = true;
 		BaseMaterial3D whole = SourceMaterial(mi.MaterialOverride);
+		if (mi.IsInGroup(RCGISN.rcgi_untraced) || (mi.HasMeta(RCGISN.rcgi_untraced) && mi.GetMeta(RCGISN.rcgi_untraced).AsBool()))
+		{
+			// Lit, not traced (a stand-in is): only the materials.
+			for (int surface = 0; surface < mi.Mesh.GetSurfaceCount(); surface++)
+			{
+				BaseMaterial3D src = whole ?? SourceMaterial(OwnSurfaceMaterial(mi, surface))
+					?? SourceMaterial(mi.Mesh.SurfaceGetMaterial(surface));
+				if (src != null)
+					UseGiMaterial(mi, surface, Convert(src));
+			}
+			if (whole != null)
+				DropWholeOverride(mi);
+			return;
+		}
 		BaseMaterial3D boxSrc = mi.Mesh is BoxMesh boxMesh
 			? whole ?? SourceMaterial(OwnSurfaceMaterial(mi, 0)) ?? SourceMaterial(boxMesh.Material) : null;
 		if (mi.Mesh is BoxMesh box && !TexturedBox(boxSrc)) // textured: traced as a mesh below (its UVs)

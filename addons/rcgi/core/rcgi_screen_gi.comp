@@ -195,8 +195,8 @@ void main() {
 	vec3 V = normalize(mat3(p.view_to_world) * -Pv);
 	vec4 rc = rc_sample(P, N, N, V);
 	vec3 vpl = vec3(-1.0);
-	if (scale > 1 && p.vpl_info.z < 1.0) {
-		// The eased bounce of the nearest low-res sample on this surface (depth within a tolerance that
+	if (scale > 1) {
+		// The (eased) bounce of the nearest low-res sample on this surface (depth within a tolerance that
 		// grows at grazing angles), else this frame's own.
 		ivec2 ls = low_size();
 		ivec2 b = ivec2(floor((vec2(px) + 0.5) / float(scale) - 0.5));
@@ -222,11 +222,18 @@ void main() {
 // This frame's vpl light at P, eased from last frame's at the same surface point (vpl_info.z; reprojected
 // with last frame's camera, bilinear over the low-res samples on the same surface; none there - just
 // uncovered, sky - takes this frame's). Stored for the next frame. z: P's view depth.
+// At half rate: each frame only half the samples sum the vpls (alternating tiles); the others
+// keep last frame's light at their surface point (computed there then), unless there is none to keep.
 vec3 rcgi_vpl_eased(vec3 P, vec3 N, vec3 V, float z, int scale, ivec2 full, ivec2 low) {
-	vec3 now = rcgi_vpl_irradiance(P, N);
-	vec3 result = now;
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
 	float k = p.vpl_info.z;
-	if (k < 1.0 && p.vpl_info.w > 0.5) {
+	// Whole workgroups alternate (a checkerboard of tiles): skipped samples must skip together, or the
+	// others in their warp still run the loop for them.
+	ivec2 g = ivec2(gl_WorkGroupID.xy);
+	bool fresh = ((g.x + g.y + int(p.misc5.x + 0.5)) & 1) == 0;
+	vec3 hist = vec3(0.0);
+	float hw = 0.0;
+	if (p.vpl_info.w > 0.5) {
 		vec4 clip = p.prev_world_to_clip * vec4(P, 1.0);
 		if (clip.w > 1e-4) {
 			vec2 pix = (clip.xy / clip.w * 0.5 + 0.5) * vec2(full);
@@ -237,8 +244,6 @@ vec3 rcgi_vpl_eased(vec3 P, vec3 N, vec3 V, float z, int scale, ivec2 full, ivec
 			// Same surface: depth within a few percent - much more at grazing angles, where the depth changes
 			// fast across a low-res texel (a wall beside the camera: stripes of rejected texels flickered).
 			float tol = 0.03 + 0.5 * (1.0 - abs(dot(N, V)));
-			vec3 hist = vec3(0.0);
-			float hw = 0.0;
 			for (int i = 0; i < 4; i++) {
 				ivec2 o = ivec2(i & 1, i >> 1);
 				ivec2 t = b + o;
@@ -253,12 +258,16 @@ vec3 rcgi_vpl_eased(vec3 P, vec3 N, vec3 V, float z, int scale, ivec2 full, ivec
 				hist += h.rgb * w;
 				hw += w;
 			}
-			if (hw > 1e-3) {
-				result = mix(hist / hw, now, k);
-			}
 		}
 	}
-	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+	vec3 result;
+	if (!fresh && hw > 1e-3) {
+		result = hist / hw;
+	} else {
+		vec3 now = rcgi_vpl_irradiance(P, N);
+		float k2 = 1.0 - (1.0 - k) * (1.0 - k); // a sample is refreshed every other frame: two frames' easing
+		result = k < 1.0 && hw > 1e-3 ? mix(hist / hw, now, k2) : now;
+	}
 	imageStore(vpl_out, q, vec4(result, z));
 	return result;
 }

@@ -69,6 +69,8 @@ public partial class RCGIManager : Node
 	public bool BounceFromBaseRegion { get => Scene?.BounceFromBaseRegion ?? true; set { if (Scene != null) Scene.BounceFromBaseRegion = value; } }
 	public int RayBudget { get => Scene?.RayBudget ?? 1_000_000; set { if (Scene != null) Scene.RayBudget = value; } }
 	public float DistanceFalloff { get => Scene?.DistanceFalloff ?? 16f; set { if (Scene != null) Scene.DistanceFalloff = value; } }
+	public float OffViewSlowdown => Scene?.OffViewSlowdown ?? 2f;
+	public float ViewNear => Scene?.ViewNear ?? 4f;
 	public bool SleepWhenSettled { get => Scene?.SleepWhenSettled ?? true; set { if (Scene != null) Scene.SleepWhenSettled = value; } }
 	public int SettleUpdates { get => Scene?.SettleUpdates ?? 4; set { if (Scene != null) Scene.SettleUpdates = value; } }
 	public float Energy { get => Scene?.Energy ?? 1.5f; set { if (Scene != null) Scene.Energy = value; } }
@@ -3376,6 +3378,23 @@ public partial class RCGIManager : Node
 		return MathF.Sqrt(dx * dx + dy * dy + dz * dz);
 	}
 
+	/// How much slower a brick refreshes for being out of view (OffViewSlowdown): 1 within `near` metres
+	/// or where any of it is inside the view cone (`half`: centre to corner), easing to `slowdown` 30
+	/// degrees past it.
+	private static float OffViewFactor(Brick b, Vector3 cam, Vector3 fwd, float half, float near, float slowdown)
+	{
+		if (b.CamDist <= near)
+			return 1f;
+		Vector3 d = b.Bounds.GetCenter() - cam;
+		float len = d.Length();
+		if (len < 1e-3f)
+			return 1f;
+		float radius = b.Bounds.Size.Length() * 0.5f;
+		float angle = Mathf.Acos(Mathf.Clamp(d.Dot(fwd) / len, -1f, 1f)) - Mathf.Asin(Mathf.Min(radius / len, 1f));
+		float t = Mathf.Clamp((angle - half) / Mathf.DegToRad(30f), 0f, 1f);
+		return 1f + (slowdown - 1f) * t * t * (3f - 2f * t);
+	}
+
 	/// Picks this frame's bricks within RayBudget: changed bricks first (nearest first), then the most
 	/// overdue relative to their target period (level interval stretched with camera distance); asleep
 	/// bricks (SleepWhenSettled, nothing pending) are skipped. Then picks re-merges top-down within
@@ -3393,6 +3412,9 @@ public partial class RCGIManager : Node
 		int awake = 0;
 		_cam = cam;
 		float falloff = Mathf.Max(DistanceFalloff, 0.01f);
+		float slowdown = Mathf.Max(OffViewSlowdown, 1f);
+		Vector3? fwd = slowdown > 1f ? _inCamFwd : null;
+		float viewNear = Mathf.Max(ViewNear, 0f), viewHalf = _inCamHalfAngle;
 		if (_levelInterval.Length != Cascades)
 			_levelInterval = new int[Cascades];
 		for (int l = 0; l < Cascades; l++)
@@ -3405,7 +3427,8 @@ public partial class RCGIManager : Node
 				continue; // nothing merges from it (a scrolled region left it behind)
 			awake++;
 			b.CamDist = DistanceToAabb(cam, b.Bounds);
-			float period = _levelInterval[_entries[b.Entry].Level] * (1f + b.CamDist / falloff);
+			float view = fwd is Vector3 f ? OffViewFactor(b, cam, f, viewHalf, viewNear, slowdown) : 1f;
+			float period = _levelInterval[_entries[b.Entry].Level] * (1f + b.CamDist / falloff) * view;
 			float age = _frame - b.LastUpdate;
 			bool everTraced = b.TracedFrame != ulong.MaxValue;
 			if (b.Changed)
@@ -3416,9 +3439,10 @@ public partial class RCGIManager : Node
 				// A moving object's change isn't slowed further by camera distance: probes it passes keep
 				// light from where it was until they re-trace, and a fast one (a spinning block) left dark
 				// streaks across its own faces when those 10 m from the camera waited twice as long.
-				float changedPeriod = b.MoverWork ? _levelInterval[_entries[b.Entry].Level] : period;
+				// Off view (OffViewSlowdown): slower, and queued as if that much further away.
+				float changedPeriod = b.MoverWork ? _levelInterval[_entries[b.Entry].Level] * view : period;
 				if (!everTraced || age >= changedPeriod)
-					candidates.Add((1e9f - b.CamDist + (MovingWork(b) ? age * MergeAgeing : 0f), b));
+					candidates.Add((1e9f - b.CamDist * view + (MovingWork(b) ? age * MergeAgeing : 0f), b));
 				continue;
 			}
 			if (age >= period)

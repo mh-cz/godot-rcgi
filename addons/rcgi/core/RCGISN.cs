@@ -18,6 +18,10 @@ public static class RCGISN
 	/// much cheaper than its triangles, below it counts as solid. Static, height-map-shaped ground only.
 	/// Optional float metadata rcgi_terrain_cell sets the grid spacing (m; default: the mesh's own).
 	public static StringName rcgi_terrain = "rcgi_terrain";
+	/// Group (or bool metadata of the same name) for a mesh that gets the GI's lighting but isn't traced:
+	/// something else stands in for it in the GI's scene (a terrain's render chunks, traced as one
+	/// rcgi_terrain mesh per tile: every traced terrain costs every ray a little).
+	public static StringName rcgi_untraced = "rcgi_untraced";
 	/// Every RCGIVolume (RCGIVolume._EnterTree).
 	public static StringName rcgi_volumes = "rcgi_volumes";
 

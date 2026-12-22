@@ -24,6 +24,8 @@ public partial class RCGIManager
 
 	// This frame's inputs from the scene tree (CaptureInputs, main thread).
 	private Vector3? _inCam;
+	private Vector3? _inCamFwd; // view direction, and the half-angle (rad) from it to the view's corners
+	private float _inCamHalfAngle;
 	private bool _inSunOn;
 	private Vector3 _inSunDir = Vector3.Up;
 	private Color _inSunColor;
@@ -175,7 +177,17 @@ public partial class RCGIManager
 		_scene.CaptureFrame(); // boxes, meshes, lights, sky: read now, locked until joined
 		_inSoundPrims = SoundWanted ? _scene.PackSoundPrims() : null;
 		_inSoundPrimsVersion = _scene.SoundVersionNow.Prims;
-		_inCam = ViewCamera()?.GlobalPosition;
+		Camera3D viewCam = ViewCamera();
+		_inCam = viewCam?.GlobalPosition;
+		_inCamFwd = null;
+		if (viewCam != null && viewCam.Projection == Camera3D.ProjectionType.Perspective)
+		{
+			_inCamFwd = -viewCam.GlobalBasis.Z.Normalized();
+			Vector2 size = viewCam.GetViewport()?.GetVisibleRect().Size ?? new Vector2(16, 9);
+			float aspect = size.Y > 0f ? size.X / size.Y : 16f / 9f;
+			float tan = Mathf.Tan(Mathf.DegToRad(viewCam.Fov) * 0.5f); // (vertical: KeepHeight)
+			_inCamHalfAngle = Mathf.Atan(tan * Mathf.Sqrt(1f + aspect * aspect));
+		}
 		_inSunOn = _scene.SunOn;
 		_inSunDir = _scene.SunDirection;
 		_inSunColor = _scene.SunColor;
