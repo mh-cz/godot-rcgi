@@ -2,9 +2,9 @@
 // indirect apart, in Godot's light units (a white light of energy 1 shining straight at it at close
 // range: about 1). Direct: the sun and every omni / spot light (whatever their bake mode, moving ones
 // too), each with a shadow ray through the GI's scene - as Godot shadows them: lights without shadows
-// aren't. Indirect: the probes' light (as the materials get it, x RCGI.Energy). A point either faces a
+// aren't; skeleton meshes (their bone pieces, as the GI traces them) only for points that ask for it. Indirect: the probes' light (as the materials get it, x RCGI.Energy). A point either faces a
 // normal, or is lit all round: the average over every facing (a small ball there).
-// RCGIManager compiles it after rc_common, rc_regions, core/rcgi_geometry and rc_scene (set 0: the
+// RCGIManager compiles it with GEO_LIGHT_QUERY and GEO_SKIP_LIST, after rc_common, rc_regions, core/rcgi_geometry and rc_scene (set 0: the
 // manager's scene, as the reflection pass); set 1 holds the queries.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -13,7 +13,8 @@ layout(set = 1, binding = 0, std430) restrict readonly buffer LqIn {
 	vec4 lq_sun_dir; // xyz towards the sun; w 0 = no sun, 1 = shadowed, 2 = without shadows
 	vec4 lq_sun_color; // rgb linear colour x energy; a: RCGI.Energy (the probes' light as the materials scale it)
 	vec4 lq_pad;
-	// Per point 2 (position, w 1 = facing the normal / 0 = all round; normal, w: its ignored primitives as
+	// Per point 2 (position, w bit 0: facing the normal (else all round), bit 1: skeleton meshes block
+	// the light; normal, w: its ignored primitives as
 	// first * 64 + count in lq_skip), then per light 4: position +
 	// range, colour (linear x energy) + decay, spot direction + cos(angle) (w < -1.5: omni), x cone exponent,
 	// y shadow_caster_mask, z 1 = no shadows.
@@ -24,9 +25,9 @@ layout(set = 1, binding = 1, std430) restrict writeonly buffer LqOut {
 	vec4 lq_out[]; // per point: direct, indirect
 };
 
-// What the queries ignore (rcgi_geometry geo_skip ids): a point's are lq_skip[first .. first + count).
+// What the queries ignore (rcgi_geometry geo_skip id ranges): a point's are lq_skip[first .. first + count).
 layout(set = 1, binding = 2, std430) restrict readonly buffer LqSkip {
-	uint lq_skip[];
+	uvec2 lq_skip[];
 };
 
 // What of a light gets from o along d (unit) over `dist`: 0 where something blocks it, tinted through glass.
@@ -45,7 +46,8 @@ void main() {
 	vec4 pw = lq_data[i * 2];
 	vec4 nw = lq_data[i * 2 + 1];
 	vec3 p = pw.xyz;
-	bool facing = pw.w > 0.5;
+	int flags = int(pw.w + 0.5);
+	bool facing = (flags & 1) != 0;
 	vec3 n = facing ? normalize(nw.xyz) : vec3(0.0, 1.0, 0.0);
 	int skip = int(nw.w + 0.5);
 	int skip_first = skip >> 6;
@@ -54,8 +56,9 @@ void main() {
 		geo_skip[k] = lq_skip[skip_first + k];
 	}
 	vec3 o = facing ? p + n * 0.01 : p;
-	// Skeleton meshes don't shadow: a character asking how lit it is would stand in its own shadow.
-	geo_dynamic_min_t = 1e30;
+	// Skeleton meshes (MESH_DYNAMIC: back faces culled, hits nearer than geo_dynamic_min_t pass) shadow
+	// only when asked to; a character asking about itself ignores its own (lq_skip).
+	geo_dynamic_min_t = (flags & 2) != 0 ? 0.0 : 1e30;
 
 	vec3 direct = vec3(0.0);
 	if (lq_sun_dir.w > 0.5) {

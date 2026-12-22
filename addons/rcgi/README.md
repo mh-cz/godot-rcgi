@@ -145,7 +145,8 @@ measures in the game only.
 | **Interval** | Seconds between measurements (0.1). 0 = as often as they are answered, every few frames. |
 | **All Round** | On: the light from every side (how lit a small ball there is). Off: the light on a surface facing the node's forward (-Z), e.g. a face or a solar panel. |
 | **Ignore Tree** | That node and every mesh below it (itself too, if it is one) don't block the light: the character it measures for. |
-| **Ignore Meshes** | These meshes don't block it either, just them, not their children (a held box). 16 meshes in all. |
+| **Ignore Meshes** | These meshes don't block it either, just them, not their children (a held box). About 32 meshes in all; a character's whole tree usually fits. |
+| **Skeleton Meshes Block** | Skeleton meshes (characters) block the light while RCGI's **Skeleton Meshes Affect GI** is on, as the GI traces them (rigid bone pieces), so put the character it measures for in Ignore Tree. Off: they never do. |
 
 | Read | |
 |---|---|
@@ -177,15 +178,16 @@ rcgi.QueryLight(at, normal, done)    // a surface there facing `normal`
 rcgi.QueryLight(at, done, a, b)      // MeshInstance3Ds a and b don't block the light (not their children)
 rcgi.QueryLight(at, player, done)    // nor do player and every mesh below it (more meshes may follow done)
 
-rcgi.QueryLight(player.GlobalPosition + Vector3.Up, s => seen = s.Energy > 0.2f, heldBoxMesh);
+rcgi.QueryLight(player.GlobalPosition + Vector3.Up, player, s => seen = s.Energy > 0.2f, heldBoxMesh);
 ```
 
 The sample is how bright a white matte surface there would look, linear, in Godot's light units (a white
 light of energy 1 shining straight at it from close by gives about 1): `Direct` (the sun and every omni /
 spot light - whatever their bake mode, moving ones too - with shadow rays, as Godot shadows them),
 `Indirect` (the GI there: bounced light, sky, glowing materials), `Total`, `Energy` (its brightness) and
-`Color` (its colour at full brightness). Skeleton meshes don't shadow it, so a character can ask about its
-own position; the meshes of whatever else it carries (a held box, a lamp model) it passes to be ignored (up to 16). Queries wait while the GI isn't running; `LightQueriesPending` counts them.
+`Color` (its colour at full brightness). Moving objects shadow it too, and skeleton meshes while **Skeleton
+Meshes Affect GI** is on, so a character asking about its own position passes itself as the ignored tree.
+Queries wait while the GI isn't running; `LightQueriesPending` counts them.
 
 ## Sound
 

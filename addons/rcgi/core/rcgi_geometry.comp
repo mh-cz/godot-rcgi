@@ -55,15 +55,20 @@ float geo_dynamic_min_t = 0.0;
 // inside the player's head). Mesh layers are in blas.z >> 8; boxes always cast.
 uint geo_caster_mask = 0xFFFFFu;
 
+// GEO_LIGHT_QUERY (rcgi_light_query.comp): rays see what shadows the engine's lights - moving objects
+// too, and skeleton meshes as their rigid bone pieces (what the GI traces) - but not what only
+// reflections see (deformed copies, hair cards: MESH_REFLECT_ONLY).
+
 #ifdef GEO_SKIP_LIST
-// Primitives a pass leaves out of its rays (rcgi_light_query.comp: what a query ignores): box indices,
-// mesh instances | GEO_MESH_BIT. Only passes compiled with GEO_SKIP_LIST have it.
-#define GEO_SKIP_MAX 16
-uint geo_skip[GEO_SKIP_MAX];
+// Primitives a pass leaves out of its rays (rcgi_light_query.comp: what a query ignores), as ranges of
+// ids [x, y]: box indices, mesh instances | GEO_MESH_BIT (a skinned surface's bone pieces are mostly
+// one range). Only passes compiled with GEO_SKIP_LIST have it.
+#define GEO_SKIP_MAX 32
+uvec2 geo_skip[GEO_SKIP_MAX];
 int geo_skip_n = 0;
 bool geo_skip_has(uint id) {
 	for (int k = 0; k < geo_skip_n; k++) {
-		if (geo_skip[k] == id) {
+		if (id >= geo_skip[k].x && id <= geo_skip[k].y) {
 			return true;
 		}
 	}
@@ -455,7 +460,7 @@ struct Query {
 // depend on BVH visit order.
 // Whether rays of this pass go through box i (a moving one, BOX_MOVING, outside reflections).
 bool box_skipped(int i) {
-#ifdef GEO_REFLECTIONS
+#if defined(GEO_REFLECTIONS) || defined(GEO_LIGHT_QUERY)
 	return false;
 #else
 	return (boxes[i].colors.w & BOX_MOVING) != 0u;
@@ -532,7 +537,11 @@ void consider_mesh(inout Query q, int inst, vec3 o, vec3 d) {
 	}
 #endif
 	MeshInstance m = instances[inst];
-#ifndef GEO_REFLECTIONS
+#ifdef GEO_LIGHT_QUERY
+	if ((m.blas.z & MESH_REFLECT_ONLY) != 0) {
+		return;
+	}
+#elif !defined(GEO_REFLECTIONS)
 	if ((m.blas.z & (MESH_REFLECT_ONLY | MESH_MOVING)) != 0) {
 		return;
 	}

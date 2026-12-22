@@ -11,7 +11,8 @@ public partial class RCGI
 	/// light units: a white light of energy 1 straight at it at close range gives about 1).
 	public readonly struct LightSample
 	{
-		/// Sun and omni / spot lights, shadowed as Godot shadows them (skeleton meshes don't).
+		/// Sun and omni / spot lights, shadowed as Godot shadows them (skeleton meshes too while
+		/// SkeletonMeshesAffectGi is on).
 		public readonly Color Direct;
 		/// The GI's light there (bounced light, sky, glowing materials), as the materials get it.
 		public readonly Color Indirect;
@@ -45,6 +46,7 @@ public partial class RCGI
 		public bool Facing;
 		public MeshInstance3D[] Ignore;
 		public Node IgnoreTree;
+		public bool SkeletonsBlock;
 		public Action<LightSample> Done;
 	}
 
@@ -53,47 +55,56 @@ public partial class RCGI
 
 	/// Queries the light at `position`, all round (the average over every facing: how lit a small ball
 	/// there is). `done` runs on the main thread a frame or two later. Nothing is answered while the GI
-	/// isn't running (the queries wait). `ignore`: meshes that don't block the light, e.g. the box the
-	/// player holds - just these, not their children (up to 16; skeleton meshes never block it anyway).
+	/// isn't running (the queries wait). Skeleton meshes block the light while SkeletonMeshesAffectGi is
+	/// on. `ignore`: meshes that don't block it, e.g. the box the player holds - just these, not their
+	/// children (about 32 in all: a character's whole tree usually fits).
 	public void QueryLight(Vector3 position, Action<LightSample> done, params MeshInstance3D[] ignore) =>
-		Enqueue(position, Vector3.Zero, false, null, ignore, done);
+		Enqueue(position, Vector3.Zero, false, null, ignore, true, done);
 
 	/// Queries the light reaching a surface at `position` that faces `normal`.
 	public void QueryLight(Vector3 position, Vector3 normal, Action<LightSample> done, params MeshInstance3D[] ignore) =>
-		Enqueue(position, FacingNormal(normal), true, null, ignore, done);
+		Enqueue(position, FacingNormal(normal), true, null, ignore, true, done);
 
 	/// As above, with `ignoreTree` and every mesh below it (itself too, if it is one) not blocking the
-	/// light, e.g. the player; `ignore` adds more meshes (up to 16 in all).
+	/// light, e.g. the player; `ignore` adds more meshes.
 	public void QueryLight(Vector3 position, Node ignoreTree, Action<LightSample> done, params MeshInstance3D[] ignore) =>
-		Enqueue(position, Vector3.Zero, false, ignoreTree, ignore, done);
+		Enqueue(position, Vector3.Zero, false, ignoreTree, ignore, true, done);
 
 	/// Queries the light reaching a surface at `position` that faces `normal`, ignoring `ignoreTree` and
 	/// every mesh below it, and the `ignore` meshes.
 	public void QueryLight(Vector3 position, Vector3 normal, Node ignoreTree, Action<LightSample> done, params MeshInstance3D[] ignore) =>
-		Enqueue(position, FacingNormal(normal), true, ignoreTree, ignore, done);
+		Enqueue(position, FacingNormal(normal), true, ignoreTree, ignore, true, done);
+
+	/// LightDetector's: `skeletonsBlock` false = skeleton meshes never block the light.
+	internal void QueryLight(Vector3 position, bool facing, Vector3 normal, Node ignoreTree, MeshInstance3D[] ignore,
+		bool skeletonsBlock, Action<LightSample> done) =>
+		Enqueue(position, facing ? FacingNormal(normal) : Vector3.Zero, facing, ignoreTree, ignore, skeletonsBlock, done);
 
 	private static Vector3 FacingNormal(Vector3 n) => n.LengthSquared() > 1e-12f ? n.Normalized() : Vector3.Up;
 
 	/// Queries asked and not yet answered.
 	public int LightQueriesPending => _lightRequests.Count;
 
-	private void Enqueue(Vector3 position, Vector3 normal, bool facing, Node tree, MeshInstance3D[] ignore, Action<LightSample> done)
+	private void Enqueue(Vector3 position, Vector3 normal, bool facing, Node tree, MeshInstance3D[] ignore,
+		bool skeletonsBlock, Action<LightSample> done)
 	{
 		ArgumentNullException.ThrowIfNull(done);
 		_lightRequests.Add(new LightRequest
 		{
-			Position = position, Normal = normal, Facing = facing, Ignore = ignore, IgnoreTree = tree, Done = done,
+			Position = position, Normal = normal, Facing = facing, Ignore = ignore, IgnoreTree = tree,
+			SkeletonsBlock = skeletonsBlock, Done = done,
 		});
 	}
 
-	private const int LightQuerySkipMax = 16; // rcgi_geometry GEO_SKIP_MAX
-	private readonly Dictionary<(Node, MeshInstance3D[]), (int First, int Count)> _skipOf = [];
-	private readonly List<uint> _skipIds = [];
+	private const int LightQuerySkipMax = 32; // rcgi_geometry GEO_SKIP_MAX (ranges)
+	private readonly Dictionary<(Node, MeshInstance3D[], bool), (int First, int Count)> _skipOf = [];
+	private readonly List<uint> _skipIds = []; // ranges: first, last
 
 	/// The GI primitives of `tree` and every mesh below it plus the `ignore` meshes (just those) - box
-	/// slots; mesh slots | GEO_MESH_BIT - into _skipIds once per tree / array pair per batch. Skinned
-	/// pieces are left out: queries never see them anyway.
-	private int SkipEntry(Node tree, MeshInstance3D[] ignore)
+	/// slots; mesh slots | GEO_MESH_BIT - into _skipIds as ranges of consecutive ids, once per request kind
+	/// per batch. Only those the query would see count (rcgi_geometry GEO_LIGHT_QUERY): not reflection-only
+	/// copies, and skeleton meshes' bone pieces only while `skeletons` (they block).
+	private int SkipEntry(Node tree, MeshInstance3D[] ignore, bool skeletons)
 	{
 		if (tree != null && !IsInstanceValid(tree))
 			tree = null;
@@ -101,19 +112,48 @@ public partial class RCGI
 			ignore = null;
 		if (tree == null && ignore == null)
 			return 0;
-		if (!_skipOf.TryGetValue((tree, ignore), out var e))
+		if (!_skipOf.TryGetValue((tree, ignore, skeletons), out var e))
 		{
 			int first = _skipIds.Count;
 			bool Ignored(MeshInstance3D n) =>
-				(ignore != null && Array.IndexOf(ignore, n) >= 0) || (tree != null && (n == tree || tree.IsAncestorOf(n)));
-			for (int i = 0; i < _boxes.Count && _skipIds.Count - first < LightQuerySkipMax; i++)
-				if (_boxes[i].Alive && IsInstanceValid(_boxes[i].Node) && Ignored(_boxes[i].Node))
-					_skipIds.Add((uint)i);
-			for (int i = 0; i < _meshes.Count && _skipIds.Count - first < LightQuerySkipMax; i++)
-				if (_meshes[i].Alive && _meshes[i].Skeleton == null && IsInstanceValid(_meshes[i].Node) && Ignored(_meshes[i].Node))
-					_skipIds.Add((uint)i | 0x80000000u);
-			e = (first, _skipIds.Count - first);
-			_skipOf[(tree, ignore)] = e;
+				IsInstanceValid(n) && ((ignore != null && Array.IndexOf(ignore, n) >= 0) || (tree != null && (n == tree || tree.IsAncestorOf(n))));
+			// Ranges of ignored ids; ids the query never sees anyway (free slots, reflection-only copies,
+			// pieces of skeleton meshes that don't block) may lie inside one, so they don't split it.
+			long open = -1, last = -1;
+			void Close()
+			{
+				if (open >= 0 && (_skipIds.Count - first) / 2 < LightQuerySkipMax)
+				{
+					_skipIds.Add((uint)open);
+					_skipIds.Add((uint)last);
+				}
+				open = -1;
+			}
+			void Visit(uint id, bool seen, bool ignored)
+			{
+				if (!seen)
+					return;
+				if (!ignored)
+					Close();
+				else
+				{
+					if (open < 0)
+						open = id;
+					last = id;
+				}
+			}
+			for (int i = 0; i < _boxes.Count; i++)
+				Visit((uint)i, _boxes[i].Alive, _boxes[i].Alive && Ignored(_boxes[i].Node));
+			Close();
+			for (int i = 0; i < _meshes.Count; i++)
+			{
+				MeshSource m = _meshes[i];
+				bool seen = m.Alive && !m.ReflectOnly && (skeletons || m.Skeleton == null);
+				Visit((uint)i | 0x80000000u, seen, seen && Ignored(m.Node));
+			}
+			Close();
+			e = (first / 2, (_skipIds.Count - first) / 2);
+			_skipOf[(tree, ignore, skeletons)] = e;
 		}
 		return e.First * 64 + e.Count;
 	}
@@ -147,10 +187,11 @@ public partial class RCGI
 			f[11] = Energy;
 		for (int i = 0; i < points; i++)
 		{
-			PutVec4(f, 16 + i * 8, taken[i].Position, taken[i].Facing ? 1f : 0f);
-			PutVec4(f, 16 + i * 8 + 4, taken[i].Normal, SkipEntry(taken[i].IgnoreTree, taken[i].Ignore)); // (exact in a float: < 2^24)
+			bool skeletons = taken[i].SkeletonsBlock && _skeletonMeshesAffectGi;
+			PutVec4(f, 16 + i * 8, taken[i].Position, (taken[i].Facing ? 1f : 0f) + (skeletons ? 2f : 0f));
+			PutVec4(f, 16 + i * 8 + 4, taken[i].Normal, SkipEntry(taken[i].IgnoreTree, taken[i].Ignore, skeletons)); // (exact in a float: < 2^24)
 		}
-		skip = new byte[Math.Max(_skipIds.Count, 1) * 4];
+		skip = new byte[Math.Max(_skipIds.Count, 2) * 4];
 		for (int i = 0; i < _skipIds.Count; i++)
 			BitConverter.TryWriteBytes(skip.AsSpan(i * 4, 4), _skipIds[i]);
 		_skipOf.Clear();

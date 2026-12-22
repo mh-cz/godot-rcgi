@@ -21,12 +21,15 @@ public partial class LightDetector : Node3D
 	[Export] public bool AllRound = true;
 
 	/// This node and every mesh below it don't block the light, e.g. the character it measures for.
-	/// Skeleton meshes never block it anyway.
 	[Export] public Node IgnoreTree;
 
-	/// These meshes don't block the light either (just them, not their children). Up to 16 meshes are
-	/// ignored in all.
+	/// These meshes don't block the light either (just them, not their children). About 32 meshes can be
+	/// ignored in all; a character's whole tree usually fits.
 	[Export] public MeshInstance3D[] IgnoreMeshes = [];
+
+	/// Skeleton meshes (characters) block the light while RCGI's Skeleton Meshes Affect GI is on - put the
+	/// character this measures for in Ignore Tree. Off: they never do.
+	[Export] public bool SkeletonMeshesBlock = true;
 
 	/// Each new measurement (main thread): its Energy and LightColor.
 	[Signal] public delegate void MeasuredEventHandler(float energy, Color color);
@@ -70,10 +73,7 @@ public partial class LightDetector : Node3D
 		_askedAt = Time.GetTicksMsec();
 		Node tree = IsInstanceValid(IgnoreTree) ? IgnoreTree : null;
 		MeshInstance3D[] meshes = IgnoreMeshes ?? [];
-		if (AllRound)
-			rcgi.QueryLight(GlobalPosition, tree, Answered, meshes);
-		else
-			rcgi.QueryLight(GlobalPosition, -GlobalBasis.Z, tree, Answered, meshes);
+		rcgi.QueryLight(GlobalPosition, !AllRound, -GlobalBasis.Z, tree, meshes, SkeletonMeshesBlock, Answered);
 	}
 
 	private void Answered(RCGI.LightSample s)

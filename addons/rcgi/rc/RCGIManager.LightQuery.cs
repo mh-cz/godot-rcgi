@@ -72,7 +72,7 @@ public partial class RCGIManager
 			return false;
 		if (!_lqShader.IsValid)
 		{
-			_lqShader = CompileShader("rcgi_light_query", "#define GEO_REFLECTIONS\n#define GEO_SKIP_LIST", "rc_common", "rc_regions", "core/rcgi_geometry", "rc_scene", "core/rcgi_light_query");
+			_lqShader = CompileShader("rcgi_light_query", "#define GEO_LIGHT_QUERY\n#define GEO_SKIP_LIST", "rc_common", "rc_regions", "core/rcgi_geometry", "rc_scene", "core/rcgi_light_query");
 			if (!_lqShader.IsValid)
 			{
 				_lqFailed = true;

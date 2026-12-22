@@ -374,8 +374,12 @@ Do you want to know how lit the whole player is? Add a few detectors (shoulders,
 | **All Round** | On: the light from all directions (how much light a small ball gets). Off: the light on a surface that looks forward (-Z), for example a face. |
 | **Ignore Tree** | This node and all meshes below it do not block the light. For example, the player. |
 | **Ignore Meshes** | These meshes do not block the light. Only these meshes, not the meshes below them. |
+| **Skeleton Meshes Block** | On (the default): meshes with a skeleton (characters) block the light, when **Skeleton Meshes Affect GI** on the RCGI node is on. Off: they never block it. |
 
-You can ignore up to 16 meshes. Meshes with a skeleton (characters) never block the light.
+> [!IMPORTANT]
+> Is the detector on a character? Put the character in **Ignore Tree**. If you do not, the character blocks its own light.
+
+You can ignore about 32 meshes. The whole player usually fits. Moving objects (a thrown box, a door) also block the light.
 
 What you can read:
 
