@@ -1,0 +1,161 @@
+# Changelog
+
+All changes to the RCGI addon, newest first.
+
+## 2026-12-22
+
+- **Skeleton meshes block light queries.** When **Skeleton Meshes Affect GI** is on, characters now block the light that `LightDetector` and `QueryLight` measure. A detector on a character must have the character in **Ignore Tree**.
+- **Moving objects block light queries** too, like the engine's own shadows.
+- **More meshes can be ignored**: about 32 instead of 16. A whole character usually fits.
+- New **LightDetector** setting: **Skeleton Meshes Block** (on by default).
+- **New `LightDetector` node.** Put it anywhere and it measures how much light reaches that place, again and again. For stealth games and NPCs that see the player only in the light.
+- **New `RCGI.QueryLight`**: ask once how much light reaches a place (direct light from the sun and lamps, and the GI). The answer comes after a few frames. Many questions in one frame cost about the same as one.
+- Light queries can ignore single meshes, or a node and all meshes below it (for example the player).
+- **New group `rcgi_untraced`**: meshes that get the GI but are not traced. Use it for terrain chunks with one `rcgi_terrain` mesh per tile. This made terrain much faster.
+- **Moving lights' bounce at half the cost**: traced every other frame and summed for half of the screen in each frame.
+- **Dynamic Light Bounce 0** now really turns the moving lights' bounce off (it still cost time before).
+- **View-weighted updates** (**Off View Slowdown**, **View Near**): probes in front of the camera are updated more often than probes behind it.
+- New defaults: **Contact Shadows** 0 and **GI Resolution** 3.
+- README: `rcgi_untraced`, light queries and `LightDetector`.
+
+## 2026-12-20
+
+- **Moving lights' bounce from traced points.** Lights in `rcgi_dynamic` no longer relight the probes. Each frame a few rays from the light find where it hits, and the screen GI lights pixels from those hits. Instant, one bounce. **Dynamic Lights In Probes** brings back the old way.
+- **New Single Bounce option**: light bounces only once (a little faster, rooms lit only by bounced light get darker).
+- **Fast moving objects go dynamic.** Objects that move, turn or scale fast (a thrown box, a fan) stop blocking light in the GI until they slow down for **Moving Object Settle Time**. A soft shadow near them stays. Slow ones (doors, lifts) stay in the GI. Group `rcgi_moving_gi` opts out.
+- **Moving Object Settle Time** default 0.2 s.
+- Sound always hears moving objects.
+- One shared probe lookup for materials and the screen GI.
+- Better blend for dynamic objects.
+- README: moving objects.
+
+## 2026-12-19
+
+- **New names for the raytraced audio (RTA):** `AudioStreamPlayer3DRTA` (was TracedSound), `RCGIRTA` (was RCGISound), folder `rta/`.
+- **New `AudioListener3DRTA` node**: an NPC's ear. Tells you when it hears a sound: `AudioDetected`, `AudioTracedDataUpdated`, `AudioLost`.
+- Listener **Filter**: all sounds, a node group, a metadata, a stream file name, or a list of sound nodes.
+- Listener **Traced Data Update Interval**: checks a heard sound again while it plays (0 = off).
+- Listener **Output**: hear the game from this listener instead of the camera.
+- **Hearing queries**: `RCGIRTA.Hear`, `HearByGroup`, `HearByMeta`, `HearByName`, `HearByPlayer` give an `RTAGroup` of the sounds heard at a place. `RTAHeardData` has the level, how muffled it is, where it comes from and more.
+- The direction of a heard sound follows the way around (the door), not the line through the wall.
+- Listeners nobody listens to trace nothing.
+- Quiet sounds are traced with less detail; fewer sounds are checked.
+- **Demo scene** `demo/rcgi_demo.tscn`: a hall with sunlight, a back room with music, and a head that listens.
+- Reflections are off by default (experimental).
+- Traced textures are per triangle by default.
+- Inspector tooltips for the listener settings.
+- MIT license.
+- The addon got its own README. The main README was rewritten in simple English.
+
+## 2026-12-18
+
+- **Raytraced audio.** Sounds are traced on the GPU through the same scene as the GI. Walls and closed doors muffle them by material and thickness, you hear a sound around a corner from the door, and every room has its own echo.
+- Sound materials from the surface's material, or from `sound_material` metadata.
+- **Audio settings**: **Raytraced Audio** (on / off), **Audio Ray Quality**, **Audio Ray Budget**, **Audio Ray Spread Frames**. The sounds play on the "Raytraced Audio" bus.
+- **Audio Echo Strength**: makes every room's echo louder or quieter.
+- Cheaper raytraced audio: answers are kept while nothing moves, audio work runs at most 30 times a second, passes overlap, sounds nobody can hear are skipped, traced paths stay on the GPU.
+- **Every material keeps its look with GI on.** `StandardMaterial3D` and `ORMMaterial3D` use the engine's own shader with the GI added, so triplanar, detail, ORM, rim and the rest keep working. Custom shaders get the GI added too.
+- README: materials and raytraced audio.
+
+## 2026-12-11 - 2026-12-12
+
+- C# 12 collection expressions, script UIDs synced.
+- README: install steps, usage and notes.
+
+## 2026-12-05
+
+- GI and reflection shadow rays respect each light's **shadow caster mask** (a head lamp inside the player's head no longer flickers).
+- No more waves of bounce updates over the whole level while walking.
+
+## 2026-12-04
+
+- **Reflections see skeleton meshes deformed** (exact pose, no gaps at the joints). Bone poses include skeleton modifiers.
+- **Mirror-in-mirror reflections** (**Reflection Bounces** 1-4), metals tinted by their colour.
+- **Glass and alpha cut-outs** in reflections and in the GI.
+- **Traced textures**: meshes in the GI and reflections use their texture (average, per triangle, or full).
+- Smooth traced normals and traced texture blur.
+- Skinned meshes: joint pieces overlap and follow both bones, so bent knees have no holes and shoulders no spikes.
+- **Reflection Temporal Spread**; fewer hair cards traced in reflections.
+- **Moving Update Rate** (30 Hz): skeleton meshes, moving objects and moving lights update on paced turns.
+- Cheaper camera volume scrolling.
+- **Camera Volume Spacing Scale**; **Camera Volume Spacing** default 0.5 m.
+- **GI Resolution** up to 8.
+- **Show Fps** debug option.
+- Inspector: GI Resolution first, subgroups for blur, contact shadows, reflections and shading.
+
+## 2026-12-03
+
+- **Traced reflections** and metallic surfaces.
+- Reflections at half resolution, with cheaper lighting, glossy blur and temporal accumulation.
+- Screen GI and contact shadows work for **every camera** (mirrors, monitors), not only the main one.
+- The editor preview pauses while the game runs.
+- Fix: ceiling light flipping as the camera turns.
+- **Print Info** debug option (off: the GI prints nothing).
+- Fix: index errors on meshes with an empty surface override list.
+
+## 2026-12-02
+
+- **Nested camera volumes** (**Camera Volume Levels**): bigger, coarser volumes around the camera. They scroll in place.
+- The GI frame runs on a **worker thread**; the main thread never waits for it.
+- Mesh BVHs are built in the background; probe data uploads only what changed.
+- Streaming adds and removes volumes in the running GI, no rebuild.
+- **Fade In Time**: light that appears while moving fades in.
+- Probes nearest the camera are placed first.
+- **GI Resolution**: the GI is looked up once per N x N pixels in a compute pass, not in every material (faster).
+- **Upscaling** group: 3D render scale and upscaler (Bilinear, FSR, FSR 2).
+- Contact shadows at lower resolution, with fewer steps, and only for lamps in range.
+- Lamp shadow atlas default 4096.
+- Lights are found anywhere in the tree, also when added or removed while the game runs.
+- The sky light follows the environment's background (no built-in blue sky).
+- **Exports include the shader sources** (before, an exported game had no GI).
+- Screen GI and contact shadows work with MSAA.
+- **Room Volumes** with no volumes placed: GI off with a warning, instead of one automatic volume.
+- **Show Camera Volumes** debug view.
+- Fixes: broken textures after changing GI Resolution in the editor, freed textures for a frame or two.
+
+## 2026-12-01
+
+- **One RCGI node**: RCGIScene renamed to RCGI, the shadow settings merged in, volumes are its children.
+- "Characters" renamed to "skeleton meshes" everywhere.
+- **Blur** with **Blur Radius** and **Blur Max Difference**: smooth GI that keeps shadow edges sharp, without lag.
+- **Contact shadows**: screen-space shadows for the strongest lights.
+- Camera volumes scroll in place instead of rebuilding.
+- Probes stay on around skeleton meshes anywhere.
+- The brick pool grows when needed (no GI rebuild when probes come on).
+- Probe placement options: push probes out of geometry or turn them off; re-place probes while things move.
+- Skeleton mesh ray and merge budgets; characters no longer keep the whole level updating.
+- All hysteresis and smoothing removed: changes show at once.
+- Settings regrouped: Look, Skeleton meshes, Dynamic, Shadows, Performance, Advanced, Debug.
+- **Show Bricks** debug view.
+- `RCGISN`: StringName constants for all names.
+- Fix: contact shadows freed their GPU resources too late at quit.
+- Removed: Light Blur, Color Transfer.
+
+## 2026-11-30
+
+- **Coloured glass**: light goes through transparent surfaces and takes their colour.
+- Glass in mid-air keeps probes around it.
+- Probe placement sees meshes, and follows moving geometry.
+- Glowing meshes light like their real shape.
+- Moving a glowing object no longer leaves its old light behind.
+- Material edits update the GI live.
+
+## 2026-11-29
+
+- **First version**: Radiance Cascades GI addon.
+- **Easy setup**: one node, automatic volumes, **Quality** preset (Low / Medium / High / Ultra).
+- Renamed to **RCGI**: folder `addons/rcgi`, plugin "Radiance Cascades GI".
+- **Editor preview**: the GI runs live in the editor viewport, also after C# reloads.
+- Volume editing: click a volume to select it, drag its faces, <kbd>Ctrl</kbd> snaps. **Show Probes**.
+- **Generate GI volumes**: one volume per room.
+- **Camera-following volume** for big worlds.
+- **Load volumes by distance.**
+- **Terrain** traced as height fields (group `rcgi_terrain`).
+- **Floating origin**: `ShiftOrigin`.
+- **Disk cache** for load-time work (`user://rcgi_cache`).
+- No limits on boxes, mesh pieces, lights or triangles.
+- Glowing boxes and meshes light as exact area lights.
+- Probes keep clear of glowing surfaces.
+- Skeleton meshes can stay out of the GI, with soft capsule shadows instead.
+- Optimisations: moving objects, shading, idle CPU, start-up, sparse ray storage.
+- Fixes: hard light cut-offs next to thin objects, dark blobs near pillars, black smears with big volumes, Ultra darker than High, light flooding after a Quality switch.
