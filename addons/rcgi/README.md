@@ -6,7 +6,7 @@ Real-time global illumination for Redot / Godot 4 (C#, Forward+ renderer only).
 
 | Folder    | Contents |
 |-----------|----------|
-| `core/`   | `RCGI` (the one node: collects geometry, lights and materials, holds the settings, manages Godot's shadows - `RCGI.Shadows.cs`; its RCGIVolumes are its children), BVH and triangle tracing (`RCGIBoxBvh`, `RCGIMeshBlas`, `rcgi_geometry.comp`), the GI shader code every material gets (`rcgi_gi.gdshaderinc`, added by `RCGI.Materials.cs`), the fallback material (`rcgi_surface.*`), `RCGIMeshDebug`, `RCGIEditorDocs` (inspector tooltips), `RCGIPaths` |
+| `core/`   | `RCGI` (the one node: collects geometry, lights and materials, holds the settings, manages Godot's shadows - `RCGI.Shadows.cs`, answers light queries - `RCGI.LightQuery.cs`, `rcgi_light_query.comp`, `LightDetector`; its RCGIVolumes are its children), BVH and triangle tracing (`RCGIBoxBvh`, `RCGIMeshBlas`, `rcgi_geometry.comp`), the GI shader code every material gets (`rcgi_gi.gdshaderinc`, added by `RCGI.Materials.cs`), the fallback material (`rcgi_surface.*`), `RCGIMeshDebug`, `RCGIEditorDocs` (inspector tooltips), `RCGIPaths` |
 | `rc/`     | Radiance Cascades: `RCGIManager`, `RCGIVolume`, compute shaders, `rc_sample.gdshaderinc` |
 | `rta/` | Raytraced audio (RTA) through the same scene: `AudioStreamPlayer3DRTA`, `AudioListener3DRTA`, `RCGIRTA`, `RCGIManager.RTA.cs`, `rcgi_rta.comp` |
 | `editor/` | Editor plugin: `RCGIVolume` outline gizmo with resize handles |
@@ -127,6 +127,41 @@ clear it.
 Scripts reach the Radiance Cascades manager (stats, debug toggles) through `RCGI.Rc`; with Load
 Distance set it is replaced when the loaded volumes change, so read it each time rather than keeping it. Scenes made
 before this version, with an `RCGIManager` node, keep working.
+
+## Light queries
+
+For an NPC that reacts to light, or a stealth meter: how lit a place is. Add a **LightDetector** (Add Node >
+LightDetector, a Node3D) where it should be measured, e.g. at a character's chest. It measures every
+**Interval** seconds (0.1 by default) and keeps the last answer: `Energy`, `LightColor`, `Sample`, the
+`Measured(energy, color)` signal (and the C# event `SampleMeasured` with the whole sample). **All Round** on =
+the light from every side (how lit a small ball there is); off = on a surface facing the node's forward (-Z).
+**Ignore Tree**: that node and every mesh below it don't block the light (the character itself); **Ignore
+Meshes**: just these meshes don't either. It uses the RCGI of its level (next to one of its ancestors).
+
+```csharp
+detector.Measured += (energy, color) => seen = energy > 0.2f;
+if (detector.HasSample && detector.Energy < 0.05f) Hide();
+```
+
+The node asks the RCGI node, which can be asked directly too, for one-off questions. `done` gets an
+`RCGI.LightSample` a few frames later (main thread, never inside the call); every query of a frame (every
+detector's too) is traced on the GPU together, so many cost about as much as one:
+
+```csharp
+rcgi.QueryLight(at, done)            // all round: how lit a small ball there is
+rcgi.QueryLight(at, normal, done)    // a surface there facing `normal`
+rcgi.QueryLight(at, done, a, b)      // MeshInstance3Ds a and b don't block the light (not their children)
+rcgi.QueryLight(at, player, done)    // nor do player and every mesh below it (more meshes may follow done)
+
+rcgi.QueryLight(player.GlobalPosition + Vector3.Up, s => seen = s.Energy > 0.2f, heldBoxMesh);
+```
+
+The sample is how bright a white matte surface there would look, linear, in Godot's light units (a white
+light of energy 1 shining straight at it from close by gives about 1): `Direct` (the sun and every omni /
+spot light - whatever their bake mode, moving ones too - with shadow rays, as Godot shadows them),
+`Indirect` (the GI there: bounced light, sky, glowing materials), `Total`, `Energy` (its brightness) and
+`Color` (its colour at full brightness). Skeleton meshes don't shadow it, so a character can ask about its
+own position; the meshes of whatever else it carries (a held box, a lamp model) it passes to be ignored (up to 16). Queries wait while the GI isn't running; `LightQueriesPending` counts them.
 
 ## Sound
 

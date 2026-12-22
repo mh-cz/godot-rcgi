@@ -4672,6 +4672,7 @@ public partial class RCGIManager : Node
 	private Rid[] AllRids() =>
 	[
 		.. ReflectRids(),
+		.. LightQueryRids(),
 		.. DeformRids(),
 		.. SoundRids(),
 		_traceSet, _mergeSet, _irrSet, _linksSet, _parallaxSet, _visSet, _blurSetX, _blurSetY, _blurSetZ,

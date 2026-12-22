@@ -1,0 +1,111 @@
+// Light at points (RCGI.QueryLight): how bright a white matte surface there would look, direct and
+// indirect apart, in Godot's light units (a white light of energy 1 shining straight at it at close
+// range: about 1). Direct: the sun and every omni / spot light (whatever their bake mode, moving ones
+// too), each with a shadow ray through the GI's scene - as Godot shadows them: lights without shadows
+// aren't. Indirect: the probes' light (as the materials get it, x RCGI.Energy). A point either faces a
+// normal, or is lit all round: the average over every facing (a small ball there).
+// RCGIManager compiles it after rc_common, rc_regions, core/rcgi_geometry and rc_scene (set 0: the
+// manager's scene, as the reflection pass); set 1 holds the queries.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 1, binding = 0, std430) restrict readonly buffer LqIn {
+	ivec4 lq_info; // x points, y lights
+	vec4 lq_sun_dir; // xyz towards the sun; w 0 = no sun, 1 = shadowed, 2 = without shadows
+	vec4 lq_sun_color; // rgb linear colour x energy; a: RCGI.Energy (the probes' light as the materials scale it)
+	vec4 lq_pad;
+	// Per point 2 (position, w 1 = facing the normal / 0 = all round; normal, w: its ignored primitives as
+	// first * 64 + count in lq_skip), then per light 4: position +
+	// range, colour (linear x energy) + decay, spot direction + cos(angle) (w < -1.5: omni), x cone exponent,
+	// y shadow_caster_mask, z 1 = no shadows.
+	vec4 lq_data[];
+};
+
+layout(set = 1, binding = 1, std430) restrict writeonly buffer LqOut {
+	vec4 lq_out[]; // per point: direct, indirect
+};
+
+// What the queries ignore (rcgi_geometry geo_skip ids): a point's are lq_skip[first .. first + count).
+layout(set = 1, binding = 2, std430) restrict readonly buffer LqSkip {
+	uint lq_skip[];
+};
+
+// What of a light gets from o along d (unit) over `dist`: 0 where something blocks it, tinted through glass.
+vec3 lq_through(vec3 o, vec3 d, float dist, uint mask) {
+	geo_caster_mask = mask;
+	vec3 t = occluded(o, d, dist) ? vec3(0.0) : transmittance(o, d, 0.0, dist);
+	geo_caster_mask = 0xFFFFFu;
+	return t;
+}
+
+void main() {
+	int i = int(gl_GlobalInvocationID.x);
+	if (i >= lq_info.x) {
+		return;
+	}
+	vec4 pw = lq_data[i * 2];
+	vec4 nw = lq_data[i * 2 + 1];
+	vec3 p = pw.xyz;
+	bool facing = pw.w > 0.5;
+	vec3 n = facing ? normalize(nw.xyz) : vec3(0.0, 1.0, 0.0);
+	int skip = int(nw.w + 0.5);
+	int skip_first = skip >> 6;
+	geo_skip_n = min(skip & 63, GEO_SKIP_MAX);
+	for (int k = 0; k < geo_skip_n; k++) {
+		geo_skip[k] = lq_skip[skip_first + k];
+	}
+	vec3 o = facing ? p + n * 0.01 : p;
+	// Skeleton meshes don't shadow: a character asking how lit it is would stand in its own shadow.
+	geo_dynamic_min_t = 1e30;
+
+	vec3 direct = vec3(0.0);
+	if (lq_sun_dir.w > 0.5) {
+		vec3 l = lq_sun_dir.xyz;
+		float w = facing ? max(dot(n, l), 0.0) : 0.25; // all round: a ball's average facing
+		if (w > 0.0) {
+			direct += lq_sun_color.rgb * w * (lq_sun_dir.w > 1.5 ? vec3(1.0) : lq_through(o, l, FAR_DIST, 0xFFFFFu));
+		}
+	}
+	int base = lq_info.x * 2;
+	for (int k = 0; k < lq_info.y; k++) {
+		vec4 pr = lq_data[base + k * 4];
+		vec4 cd = lq_data[base + k * 4 + 1];
+		vec4 dc = lq_data[base + k * 4 + 2];
+		vec4 sp = lq_data[base + k * 4 + 3];
+		vec3 to_light = pr.xyz - p;
+		float dist = length(to_light);
+		if (dist >= pr.w || dist < 1e-4) {
+			continue;
+		}
+		vec3 l = to_light / dist;
+		float w = facing ? max(dot(n, l), 0.0) : 0.25;
+		if (w <= 0.0) {
+			continue;
+		}
+		float att = light_attenuation(dist, pr.w, cd.a);
+		if (dc.w > -1.5) {
+			float scos = max(dot(-l, dc.xyz), dc.w);
+			float rim = max(1e-4, (1.0 - scos) / (1.0 - dc.w));
+			att *= 1.0 - pow(rim, sp.x);
+		}
+		if (att <= 1e-5) {
+			continue;
+		}
+		vec3 through = sp.z > 0.5 ? vec3(1.0) : lq_through(o, l, max(dist - 0.02, 0.0), uint(sp.y));
+		direct += cd.rgb * w * att * through;
+	}
+
+	vec3 indirect;
+	if (facing) {
+		indirect = sample_rc(p, n, n);
+	} else {
+		indirect = vec3(0.0);
+		for (int a = 0; a < 6; a++) {
+			vec3 d = vec3(0.0);
+			d[a >> 1] = (a & 1) == 0 ? 1.0 : -1.0;
+			indirect += sample_rc(p, d, d);
+		}
+		indirect /= 6.0;
+	}
+	lq_out[i * 2] = vec4(direct, 0.0);
+	lq_out[i * 2 + 1] = vec4(indirect * lq_sun_color.a, 0.0);
+}

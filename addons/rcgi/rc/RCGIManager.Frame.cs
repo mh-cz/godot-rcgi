@@ -101,6 +101,7 @@ public partial class RCGIManager
 	{
 		// Not waited for: a frame that runs long (scrolling, re-placing) delays the GI by a frame or
 		// two instead of stalling the game. Its inputs stay as captured (RCGI keeps its snapshot).
+		SubmitLightQueries(); // (whenever the last batch is back: through the geometry the GPU has)
 		if (Busy)
 		{
 			SubmitSound(false); // the sounds don't wait for it: through the geometry the GPU has

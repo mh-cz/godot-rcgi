@@ -1,6 +1,7 @@
 # Godot/Redot 3D Radiance Cascades Global Illumination + raytraced audio  
 Fast & noise free global illumination  
 Raytraced audio: walls muffle sounds, you hear them through doorways and every room has its own echo  
+Light detection: how much light reaches any place  
 Built and optimized by Claude
   
 This addon evolves as I keep working with it  
@@ -355,6 +356,52 @@ The answer is not instant. After a few frames, RCGI calls your method with an `R
 | `Apart` | 0 = the sound is in the same room. 1 = in another room. |
 | `From` | The direction the sound comes from. If the sound is in another room, this points to the door. |
 | `Distance` | The distance to the sound, in metres. |
+
+## How lit is a place
+
+An NPC can see the player only when the player is in the light. Or you can make a stealth meter. RCGI can tell you how much light comes to a place.
+
+### LightDetector
+
+Add a **`LightDetector`** node. Click **Add Node** and search for `LightDetector`. Put it where you want to measure the light, for example at the chest of the player. It measures the light again and again.
+
+| Setting | What it does |
+|---------|--------------|
+| **Enabled** | Measure or not. |
+| **Interval** | Seconds between two measurements. 0.1 is the default. 0 = as often as possible (every few frames). |
+| **All Round** | On: the light from all directions (how much light a small ball gets). Off: the light on a surface that looks forward (-Z), for example a face. |
+| **Ignore Tree** | This node and all meshes below it do not block the light. For example, the player. |
+| **Ignore Meshes** | These meshes do not block the light. Only these meshes, not the meshes below them. |
+
+You can ignore up to 16 meshes. Meshes with a skeleton (characters) never block the light.
+
+What you can read:
+
+| Value | What it means |
+|-------|---------------|
+| `Energy` | How bright the light is. 0 = dark. A white light with energy 1 close to the place gives about 1. |
+| `LightColor` | The colour of the light. |
+| `Sample` | All values: `Direct` (light from the sun and lamps), `Indirect` (bounced light and sky), `Total`. |
+| `HasSample` | `true` when the first measurement is there. |
+
+You also get the `Measured` signal after every measurement:
+
+```csharp
+detector.Measured += (energy, color) => seen = energy > 0.2f;
+```
+
+### Ask yourself: QueryLight
+
+You can also ask the RCGI node at any time. The answer comes after a few frames:
+
+```csharp
+rcgi.QueryLight(position, s => GD.Print(s.Energy));               // light from all directions
+rcgi.QueryLight(position, normal, s => GD.Print(s.Energy));       // light on a surface that looks to normal
+rcgi.QueryLight(position, player, s => GD.Print(s.Energy));       // the player does not block the light
+rcgi.QueryLight(position, s => GD.Print(s.Energy), boxMesh);      // this mesh does not block the light
+```
+
+Many questions in the same frame cost about the same as one.
 
 ## Try the demo
 

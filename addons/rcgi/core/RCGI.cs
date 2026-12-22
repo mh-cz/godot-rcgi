@@ -2202,6 +2202,7 @@ public partial class RCGI : Node
 	{
 		// A GI frame still running (a long one: scrolling, re-placing) isn't waited for: the GI skips a
 		// frame instead, and what changes the data it reads (registering meshes, material edits) waits too.
+		DeliverLightAnswers(); // (QueryLight)
 		bool giBusy = GiBusy;
 		if (!giBusy)
 			JoinGi(); // before anything changes the scene data the GI's worker reads
