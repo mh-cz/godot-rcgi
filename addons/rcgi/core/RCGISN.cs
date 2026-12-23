@@ -96,6 +96,11 @@ public static class RCGISN
 	public static StringName rc_use_visibility = "rc_use_visibility";
 	public static StringName rc_smooth_visibility = "rc_smooth_visibility";
 
+	// ---------------------------------------------------------------- engine methods
+
+	/// CSGShape3D: builds its mesh now instead of in its deferred update (RCGI.Csg.cs).
+	public static StringName _update_shape = "_update_shape";
+
 	// ---------------------------------------------------------------- theme (RCGIDemo HUD)
 
 	public static StringName font_size = "font_size";

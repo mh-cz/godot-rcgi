@@ -2,6 +2,12 @@
 
 All changes to the RCGI addon, newest first.
 
+## 2026-12-23
+
+- **CSG gets the GI.** New setting **Bake Csg** (on by default): RCGI turns every CSG tree into a mesh with collision when the game starts. Before, CSG was not in the GI at all.
+- New setting **Csg Albedo**: the colour of CSG without a material (grey).
+- README: CSG.
+
 ## 2026-12-22
 
 - **Skeleton meshes block light queries.** When **Skeleton Meshes Affect GI** is on, characters now block the light that `LightDetector` and `QueryLight` measure. A detector on a character must have the character in **Ignore Tree**.

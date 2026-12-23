@@ -418,6 +418,14 @@ what the shader writes (`ALPHA`, `ALPHA_SCISSOR_THRESHOLD`) and its `render_mode
 Materials are converted when a mesh is registered: a material set on an already traced mesh afterwards
 is shown as it is.
 
+## CSG
+
+The GI traces only `MeshInstance3D`s. With **Bake Csg** on (the default), every CSG tree in the level
+becomes a mesh when the game starts: a `StaticBody3D` in its place with the baked `MeshInstance3D` and,
+with *Use Collision*, its trimesh shape. The CSG is freed. Surfaces without a material get a plain grey
+`StandardMaterial3D` (**Csg Albedo**: the engine's default white bounces nearly all the light back).
+CSG added later stays CSG, and the editor preview shows CSG without GI.
+
 ## Moving the addon
 
 Shaders are loaded from `RCGIPaths.Root` (`res://addons/rcgi`) and the material shaders `#include` that path

@@ -190,6 +190,14 @@ public partial class RCGI : Node
 	/// cheaper than their triangles, and below them counts as solid ground. Works with any volume setup.
 	/// Static, height-map-shaped ground only.
 	[Export] public Godot.Collections.Array<NodePath> TerrainMeshes = [];
+	/// CSG in the level becomes meshes when the game starts (the GI traces only MeshInstance3Ds): each CSG
+	/// tree a StaticBody3D in its place, with the baked MeshInstance3D and (Use Collision) its trimesh
+	/// shape; the CSG is freed. Surfaces without a material get CsgAlbedo. CSG added later stays CSG, and
+	/// the editor preview shows CSG without GI.
+	[Export] public bool BakeCsg = true;
+	/// Colour of the plain StandardMaterial3D that baked CSG surfaces without a material get. The engine's
+	/// default white bounces nearly all the light back, which washes the GI out indoors.
+	[Export] public Color CsgAlbedo = new(0.5f, 0.5f, 0.5f);
 	[ExportGroup("Look")]
 	/// How finely the GI is looked up on screen: once per N x N pixels - 1 = every pixel, 2 = half
 	/// resolution, 3 = a third, 4 = a quarter, up to 8... Each pixel upsamples it from samples on its own surface
@@ -1179,6 +1187,8 @@ public partial class RCGI : Node
 				_terrainNodes.Add(terrain); // not metadata: in the editor preview that would be saved
 			else if (!path.IsEmpty)
 				GD.PushWarning($"GI: terrain mesh '{path}' not found.");
+		if (BakeCsg && _level != null && !Engine.IsEditorHint())
+			BakeCsgShapes();
 		long collectStart = System.Diagnostics.Stopwatch.GetTimestamp();
 		_initialCollect = true;
 		if (_level != null)
@@ -2781,7 +2791,7 @@ public partial class RCGI : Node
 
 	private bool ShouldTrack(MeshInstance3D mi)
 	{
-		if (IsAncestorOf(mi))
+		if (IsAncestorOf(mi) && (_bakedCsg == null || !_bakedCsg.IsAncestorOf(mi)))
 			return false; // our own debug meshes
 		if (_isPreview && mi.Owner == null)
 			return false; // editor helpers (volume outlines, gizmos): not part of the edited scene

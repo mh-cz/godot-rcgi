@@ -150,6 +150,17 @@ Light that bounces off a surface takes the colour of the surface. RCGI looks for
 
 You can turn off both features on the RCGI node: **Engine Material Code** (for `StandardMaterial3D`) and **Custom Shaders** (for your own shaders).
 
+## CSG
+
+The GI works only with meshes. RCGI turns your CSG into meshes when the game starts. Each CSG tree becomes a `StaticBody3D` with its mesh and, with **Use Collision**, its collision. CSG without a material gets a grey material.
+
+| Setting on the RCGI node | What it does |
+|--------------------------|--------------|
+| **Bake Csg** | Turns CSG into meshes. On by default. |
+| **Csg Albedo** | The colour of CSG without a material. Grey by default: white makes rooms too bright. |
+
+CSG that you add while the game runs stays CSG and has no GI. In the editor you see the CSG without GI. To keep a CSG tree as CSG, put it in the group `rcgi_ignore`.
+
 ## Raytraced audio
 
 RCGI can also trace sound through your level.
