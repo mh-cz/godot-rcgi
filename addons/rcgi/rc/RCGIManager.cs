@@ -82,6 +82,7 @@ public partial class RCGIManager : Node
 	public float ViewNear => Scene?.ViewNear ?? 4f;
 	public bool SleepWhenSettled { get => Scene?.SleepWhenSettled ?? true; set { if (Scene != null) Scene.SleepWhenSettled = value; } }
 	public int SettleUpdates { get => Scene?.SettleUpdates ?? 4; set { if (Scene != null) Scene.SettleUpdates = value; } }
+	public float Gamma => Scene?.Gamma ?? 1f;
 	public float Energy { get => Scene?.Energy ?? 1.5f; set { if (Scene != null) Scene.Energy = value; } }
 	// SingleBounce: no light from the probes at ray hits (rc_scene bounce_light scales it by this).
 	public float BounceEnergy { get => Scene == null ? 2f : Scene.SingleBounce ? 0f : Scene.BounceEnergy; set { if (Scene != null) Scene.BounceEnergy = value; } }
@@ -1398,6 +1399,7 @@ public partial class RCGIManager : Node
 		if (!Active)
 			return;
 		_scene.SetMaterialParam(RCGISN.rc_energy, Energy);
+		_scene.SetMaterialParam(RCGISN.rc_gamma, Mathf.Max(Gamma, 0.01f));
 		_scene.SetMaterialParam(RCGISN.rc_irradiance, _scene.Blur > 0f && BlurAtlasReady ? _irradianceBlurTexture : _irradianceTexture);
 		_scene.SetMaterialParam(RCGISN.rc_visibility, _visibilityTexture);
 		_scene.SetMaterialParam(RCGISN.rc_probe_data, _probeDataTexture);
@@ -1421,9 +1423,9 @@ public partial class RCGIManager : Node
 		_appliedTuning = TuningSignature();
 	}
 
-	private (float, float, float, bool, float, bool, float) _appliedTuning;
-	private (float, float, float, bool, float, bool, float) TuningSignature() =>
-		(Energy, NormalBias, ViewBias, UseVisibility, VisibilityRange, SmoothVisibility, _scene.Blur > 0f && BlurAtlasReady ? _scene.Blur : 0f);
+	private (float, float, float, float, bool, float, bool, float) _appliedTuning;
+	private (float, float, float, float, bool, float, bool, float) TuningSignature() =>
+		(Energy, Gamma, NormalBias, ViewBias, UseVisibility, VisibilityRange, SmoothVisibility, _scene.Blur > 0f && BlurAtlasReady ? _scene.Blur : 0f);
 
 	// ---------------------------------------------------------------- visibility maps
 

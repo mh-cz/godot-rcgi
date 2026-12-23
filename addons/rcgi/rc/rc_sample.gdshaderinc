@@ -6,6 +6,7 @@
 
 group_uniforms rc;
 uniform float rc_energy = 1.0;
+uniform float rc_gamma = 1.0; // RCGI.Gamma: curve on the GI's brightness (1 = linear)
 uniform sampler2D rc_irradiance : filter_linear, repeat_disable;
 // Visibility map: RC_VIS x RC_VIS hit distances per active level-0 probe (r16f).
 uniform sampler2D rc_visibility : filter_nearest, repeat_disable;

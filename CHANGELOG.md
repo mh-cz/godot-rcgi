@@ -4,6 +4,7 @@ All changes to the RCGI addon, newest first.
 
 ## 2026-12-23
 
+- **New setting Gamma** (next to Energy): a curve on how bright the GI is on surfaces. Above 1 lifts dark GI (dim rooms, corners) more than bright, below 1 makes it darker. The colour stays. 1 = no change (default). The GI is usually far below 1 indoors, so small steps (1.1 to 1.4) already make a big difference.
 - **CSG gets the GI.** New setting **Bake Csg** (on by default): RCGI turns every CSG tree into a mesh with collision when the game starts. Before, CSG was not in the GI at all.
 - New setting **Csg Albedo**: the colour of CSG without a material (grey).
 - README: CSG.

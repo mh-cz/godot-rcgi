@@ -188,6 +188,11 @@ void rcgi_gi(vec3 rcl_vertex, vec3 rcl_normal, vec3 rcl_s_view, vec2 rcl_fragcoo
 			}
 		}
 #endif
+		// Gamma (RCGI.Gamma) by brightness, so the colour stays: brightness 1 is the pivot.
+		if (rc_gamma != 1.0) {
+			float rcl_lum = max(dot(rcl_rc.rgb, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+			rcl_rc.rgb *= pow(rcl_lum, 1.0 / rc_gamma - 1.0);
+		}
 		rcl_gi = vec4(rcl_rc.rgb * rc_energy * rcgi_capsule_occlusion(rcl_world_pos, rcl_n) * rcgi_box_occlusion(rcl_world_pos, rcl_n), rcl_rc.a);
 	}
 	rcl_irradiance = rcl_gi;

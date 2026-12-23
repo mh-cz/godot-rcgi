@@ -83,6 +83,10 @@ public partial class RCGI : Node
 	}
 	/// Multiplier on RC's indirect light at the surface.
 	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float Energy = 1f;
+	/// Gamma curve on the indirect light at the surface, by its brightness (the colour is kept): above 1
+	/// lifts dark GI (dim interiors, corners) more than bright, below 1 deepens it. Brightness 1 stays
+	/// as it is. Applied with Energy, after the lookup: the light the probes trace and bounce is unchanged.
+	[Export(PropertyHint.Range, "0.25,4,0.05")] public float Gamma = 1f;
 	/// Indirect at each bounce; reflectance (albedo x this) is capped at 0.95.
 	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float BounceEnergy = 1f;
 	/// Light bounces only once: a ray's hit counts only the light shining on it directly (sun, lamps,
