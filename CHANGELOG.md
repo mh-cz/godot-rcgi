@@ -7,6 +7,7 @@ All changes to the RCGI addon, newest first.
 - **CSG gets the GI.** New setting **Bake Csg** (on by default): RCGI turns every CSG tree into a mesh with collision when the game starts. Before, CSG was not in the GI at all.
 - New setting **Csg Albedo**: the colour of CSG without a material (grey).
 - README: CSG.
+- **Faster probe placement**: about 6 times faster on the first load, 8 times on later loads. Probes deep inside walls and floors are turned off at once, and the others stop at the first free spot.
 - **Fixed**: the GI sometimes skipped a frame with an error (`IndexOutOfRangeException` in `MeshTransform`) while meshes were still being added after the level loaded.
 
 ## 2026-12-22

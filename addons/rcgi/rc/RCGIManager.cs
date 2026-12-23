@@ -805,6 +805,21 @@ public partial class RCGIManager : Node
 		public float Reach => 2f * Step * Mathf.Sqrt(3f) + Mathf.Max(QueryRange, Mathf.Max(EmClear, KeepAboveFloor)) + Spacing;
 	}
 
+	/// PlaceOne's relocation offsets (in steps): the 5x5x5 cube without its centre, nearest first (ties in
+	/// z, y, x order).
+	private static readonly Vector3I[] RelocationCandidates = MakeRelocationCandidates();
+
+	private static Vector3I[] MakeRelocationCandidates()
+	{
+		var list = new List<Vector3I>();
+		for (int z = -2; z <= 2; z++)
+		for (int y = -2; y <= 2; y++)
+		for (int x = -2; x <= 2; x++)
+			if (x != 0 || y != 0 || z != 0)
+				list.Add(new Vector3I(x, y, z));
+		return [.. list.OrderBy(c => c.X * c.X + c.Y * c.Y + c.Z * c.Z)]; // stable: ties keep the loop order
+	}
+
 	/// Level-0 probe i of e0: moved out of geometry (offset) and kept or disabled. Thread-safe.
 	private void PlaceOne(Entry e0, int i, in PlacementParams pp, out Vector3 offset, out bool keep)
 	{
@@ -824,23 +839,29 @@ public partial class RCGIManager : Node
 				keep = false; // Turn Off: too close to (or inside) geometry - leave it on its grid point, disabled
 				return;
 			}
-			// Closest candidate (5x5x5 within MaxRelocation) that is clear, else the clearest one.
-			float bestLenSq = float.MaxValue, fallbackScore = Score(basePos, d);
-			Vector3 bestOff = Vector3.Zero, fallbackOff = Vector3.Zero;
-			bool found = false;
-			for (int z = -2; z <= 2; z++)
-			for (int y = -2; y <= 2; y++)
-			for (int x = -2; x <= 2; x++)
+			// Deeper inside than the farthest candidate (distances change at most as fast as the point
+			// moves): every candidate is inside too, so it stays off. Walls and floors at coarse spacings.
+			if (-d >= 2f * step * MathF.Sqrt(3f))
 			{
-				if (x == 0 && y == 0 && z == 0)
-					continue;
-				var off = new Vector3(x, y, z) * step;
-				float score = Score(basePos + off, _scene.SceneDistance(basePos + off, queryRange));
-				if (score >= 1f && off.LengthSquared() < bestLenSq)
+				keep = false;
+				return;
+			}
+			// Closest candidate (5x5x5 within MaxRelocation) that is clear, else the clearest one. Nearest
+			// first, so the first clear one is it; distances only matter up to the clearance (a score >= 1 is
+			// clear, below it they're exact), which keeps the searches short (most of placement's time).
+			float searchRange = MathF.Min(queryRange, clearance + 0.01f);
+			float fallbackScore = Score(basePos, MathF.Max(d, -searchRange)); // as the candidates see it
+			Vector3 fallbackOff = Vector3.Zero;
+			bool found = false;
+			foreach (Vector3I c in RelocationCandidates)
+			{
+				var off = (Vector3)c * step;
+				float score = Score(basePos + off, _scene.SceneDistance(basePos + off, searchRange));
+				if (score >= 1f)
 				{
 					found = true;
-					bestLenSq = off.LengthSquared();
-					bestOff = off;
+					offset = off;
+					break;
 				}
 				if (score > fallbackScore)
 				{
@@ -848,7 +869,8 @@ public partial class RCGIManager : Node
 					fallbackOff = off;
 				}
 			}
-			offset = found ? bestOff : fallbackOff;
+			if (!found)
+				offset = fallbackOff;
 			d = _scene.SceneDistance(basePos + offset, queryRange);
 		}
 		keep = d > 0.02f && (d <= pp.FarLimit
