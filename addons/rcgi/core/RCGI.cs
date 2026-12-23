@@ -4284,10 +4284,11 @@ public partial class RCGI : Node
 		if (_captured)
 			return;
 		ulong frame = Engine.GetProcessFrames();
-		if (frame == _meshXfFrame)
-			return;
+		bool resized = _meshXf == null || _meshXf.Length != _meshes.Count;
+		if (frame == _meshXfFrame && !resized)
+			return; // (a piece added later in the frame - a finished BLAS job - must still get its slot)
 		_meshXfFrame = frame;
-		if (_meshXf == null || _meshXf.Length != _meshes.Count)
+		if (resized)
 		{
 			var grown = new Transform3D[_meshes.Count];
 			if (_meshXf != null)
