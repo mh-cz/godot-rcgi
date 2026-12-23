@@ -65,7 +65,16 @@ public partial class RCGIManager : Node
 	public bool SmoothVisibility { get => Scene?.SmoothVisibility ?? true; set { if (Scene != null) Scene.SmoothVisibility = value; } }
 	public bool UseMergeLinks { get => Scene?.UseMergeLinks ?? true; set { if (Scene != null) Scene.UseMergeLinks = value; } }
 	public bool UseMergeParallax { get => Scene?.UseMergeParallax ?? true; set { if (Scene != null) Scene.UseMergeParallax = value; } }
-	public int MergeParallaxCascades { get => Scene?.MergeParallaxCascades ?? 2; set { if (Scene != null) Scene.MergeParallaxCascades = value; } }
+	/// Effective count: RCGI's -1 (default) = every merge (Cascades - 1).
+	public int MergeParallaxCascades
+	{
+		get
+		{
+			int v = Scene?.MergeParallaxCascades ?? -1;
+			return v < 0 ? Math.Max(Cascades - 1, 0) : v;
+		}
+		set { if (Scene != null) Scene.MergeParallaxCascades = value; }
+	}
 	public bool BounceFromBaseRegion { get => Scene?.BounceFromBaseRegion ?? true; set { if (Scene != null) Scene.BounceFromBaseRegion = value; } }
 	public int RayBudget { get => Scene?.RayBudget ?? 1_000_000; set { if (Scene != null) Scene.RayBudget = value; } }
 	public float DistanceFalloff { get => Scene?.DistanceFalloff ?? 16f; set { if (Scene != null) Scene.DistanceFalloff = value; } }

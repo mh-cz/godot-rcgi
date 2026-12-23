@@ -701,8 +701,11 @@ public partial class RCGI : Node
 	/// check misses). Masks are cached, so this costs nothing per frame.
 	[Export] public bool UseMergeParallax = true;
 	/// Levels (from 0) that get the parallax check; 2 = merges into levels 0 and 1.
-	/// Merging happens into levels 0..Cascades-2, so Cascades - 1 checks every merge.
-	[Export(PropertyHint.Range, "0,6")] public int MergeParallaxCascades = 2;
+	/// Merging happens into levels 0..Cascades-2, so Cascades - 1 checks every merge; -1 (default) = that,
+	/// whatever Cascades is. Leaving the upper merges unchecked leaks light through thin roofs and walls:
+	/// their coarse probes can sit outside, and a fine volume (0.5 m) came out over twice as bright
+	/// indoors as a 1 m one.
+	[Export(PropertyHint.Range, "-1,6")] public int MergeParallaxCascades = -1;
 	/// Probe counts as inside geometry when more than this fraction of its level-0 rays start inside a box.
 	[Export(PropertyHint.Range, "0,1,0.01")] public float BackfaceThreshold = 0.25f;
 	[ExportGroup("Debug")]

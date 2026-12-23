@@ -9,6 +9,7 @@ All changes to the RCGI addon, newest first.
 - README: CSG.
 - **Faster probe placement**: about 6 times faster on the first load, 8 times on later loads. Probes deep inside walls and floors are turned off at once, and the others stop at the first free spot.
 - **Fixed**: the GI sometimes skipped a frame with an error (`IndexOutOfRangeException` in `MeshTransform`) while meshes were still being added after the level loaded.
+- **Fixed: light leaking through thin roofs.** The coarse probes that bring in light from far away could sit above a roof and shine through it, so rooms under thin roofs came out too bright. A fine volume (0.5 m) lit a warehouse floor over twice as bright as a 1 m one. **Merge Parallax Cascades** now checks every level by default (-1 = all). Set it to 2 for the old behaviour.
 
 ## 2026-12-22
 
