@@ -3,8 +3,10 @@ Fast & noise free global illumination
 Raytraced audio: walls muffle sounds, you hear them through doorways and every room has its own echo  
 Light detection: how much light reaches any place  
 Built and optimized by Claude
-  
+
+(WIP)  
 This addon evolves as I keep working with it  
+
   
 <img width="1748" height="1178" alt="Snímek obrazovky_20261211_230003" src="https://github.com/user-attachments/assets/392f4fb5-a9a3-4eb6-b941-f2296f3edec9" />  
 <img width="1748" height="1178" alt="Snímek obrazovky_20261211_225940" src="https://github.com/user-attachments/assets/f9272746-7d22-427d-b2b2-9d817b62974c" />  
