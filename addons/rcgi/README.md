@@ -75,6 +75,10 @@ Building the level:
   traces better as one stand-in per tile. Put the chunks in the `rcgi_untraced` group (or set bool
   metadata `rcgi_untraced`): they get the GI's lighting but aren't traced. Then add the stand-in, a
   `rcgi_terrain` mesh of the whole tile that is never drawn (`Layers` = 0, no shadow casting).
+- Open meshes (leaf-card trees, single-sided shells, anything with holes): set bool metadata
+  `rcgi_two_sided`. A ray hitting such a mesh from behind is an ordinary hit, not "inside", and probe
+  placement never treats the space within it as solid, so probes there aren't moved or switched off.
+  Skinned meshes get this automatically.
 - Transparent materials (glass, foliage cards) let light through instead of blocking it. Alpha blend
   tints it by the material colour, more the more opaque it is (red glass at alpha 0.6 passes red and
   41% of green / blue); alpha scissor / hash lets untinted light through the cut-out part (from the
