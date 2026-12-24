@@ -80,6 +80,8 @@ Building the level:
   41% of green / blue); alpha scissor / hash lets untinted light through the cut-out part (from the
   texture's average alpha). Once per object crossed. They don't count as walls for leak prevention or
   probe placement. Transparent surfaces on skeleton meshes (hair cards) are lit but not traced.
+- `MultiMeshInstance3D` and `GPUParticles3D` nodes (vegetation, scattered props, particles) receive GI
+  but are never traced: they don't block or bounce light and play no part in probe placement.
 - Skeleton meshes receive GI; `SkeletonMeshesAffectGi` decides whether they also block and
   bounce it (off = no flicker around them, capsule contact shadows instead).
 - Moving objects block and bounce GI while they move. One that moves faster than

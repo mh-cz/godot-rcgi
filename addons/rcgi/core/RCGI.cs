@@ -14,7 +14,8 @@ using System.Linq;
 /// surface, with a BVH per mesh surface built the first time that surface is seen). Skinned surfaces
 /// are split into rigid per-bone pieces that follow the skeleton's pose. Boxes and mesh pieces live in
 /// stable slots (RC caches hit ids per ray), freed slots are reused. Transforms are re-read every frame,
-/// so moving boxes and meshes work. It also collects every OmniLight3D/SpotLight3D in the scene.
+/// so moving boxes and meshes work. MultiMeshInstance3D / GPUParticles3D nodes get the GI materials but are
+/// never traced (RegisterLitOnly). It also collects every OmniLight3D/SpotLight3D in the scene.
 /// RCGIManager switches the materials to its GI (Mode) once its probe layout is ready.
 [Tool]
 [GlobalClass] // Add Node > RCGI
@@ -883,6 +884,9 @@ public partial class RCGI : Node
 	private readonly Stack<int> _freeBoxes = new(), _freeMeshes = new();
 	private readonly HashSet<MeshInstance3D> _tracked = [];
 	private readonly HashSet<MeshInstance3D> _pendingAdd = [];
+	/// MultiMeshInstance3D / GPUParticles3D nodes given GI materials (lit, never traced: RegisterLitOnly).
+	private readonly HashSet<GeometryInstance3D> _litOnly = [];
+	private readonly HashSet<GeometryInstance3D> _pendingLitOnly = [];
 	private readonly HashSet<Light3D> _pendingLights = []; // omni / spot lights that entered the tree
 	private bool _structureChangedValue;
 	private bool _structureChanged
@@ -1213,6 +1217,16 @@ public partial class RCGI : Node
 			foreach (Node n in root.FindChildren("*", "MeshInstance3D", true, false))
 				Register(n as MeshInstance3D);
 		}
+		foreach (Node root in new[] { _level }.Concat(GetTree().GetNodesInGroup(RCGISN.rcgi)))
+		{
+			if (root == null)
+				continue;
+			if (IsLitOnlyKind(root) && ShouldTrack((Node3D)root))
+				RegisterLitOnly((GeometryInstance3D)root);
+			foreach (Node n in root.FindChildren("*", "GeometryInstance3D", true, false))
+				if (IsLitOnlyKind(n) && ShouldTrack((Node3D)n))
+					RegisterLitOnly((GeometryInstance3D)n);
+		}
 		_initialCollect = false;
 		FinishBlasJobs(wait: true); // the BVHs were built in parallel; added in registration order
 		BuildMeshSdf();
@@ -1229,7 +1243,7 @@ public partial class RCGI : Node
 		SetMaterialParam(RCGISN.rcgi_mode, EffectiveMode);
 		RCGILog.Info($"GI scene: {_boxes.Count} boxes, {_meshes.Count} mesh pieces ({_triangleList.Count / RCGIMeshBlas.TriangleStride} of {TriangleCapacity} triangles), " +
 			$"{_untracedTransparent} transparent skinned surfaces traced for reflections only, " +
-			$"{_localLights.Count} omni/spot lights, {_levelMaterials.Count} materials");
+			$"{_localLights.Count} omni/spot lights, {_levelMaterials.Count} materials, {_litOnly.Count} lit-only multimesh / particle nodes");
 		if (_skinnedBones > 0)
 			RCGILog.Info($"GI: skinned meshes: {_skinnedBones} bone pieces before merging -> {_skinnedPieces} traced " +
 				$"(MinBonePieceSize {MinBonePieceSize} m, MergeLeafBones {MergeLeafBones})");
@@ -1902,7 +1916,9 @@ public partial class RCGI : Node
 	private string _previewLayout = "";
 	private ulong _restartAt;
 	private int _reapplyFrame, _syncFrame;
-	private readonly List<(MeshInstance3D Mi, int Surface, ShaderMaterial Sm)> _rsOverrides = [];
+	/// GI materials set on renderer instances: the editor preview's meshes, and (game and preview) lit-only
+	/// geometry (RegisterLitOnly). Surface -1: the whole instance's material override.
+	private readonly List<(GeometryInstance3D Mi, int Surface, ShaderMaterial Sm)> _rsOverrides = [];
 	private static readonly HashSet<RCGI> PreviewOwners = [];
 	/// False in a freshly loaded assembly: set by the first editor frame after a C# reload (see ManagePreview).
 	private static bool _assemblyFresh;
@@ -1933,6 +1949,19 @@ public partial class RCGI : Node
 		_rsOverrides.Add((mi, surface, sm));
 	}
 
+	/// One of _rsOverrides (again) on the renderer.
+	private static void ApplyRsOverride(GeometryInstance3D g, int surface, ShaderMaterial sm)
+	{
+		if (surface < 0)
+		{
+			RenderingServer.InstanceGeometrySetMaterialOverride(g.GetInstance(), sm.GetRid());
+			return;
+		}
+		RenderingServer.InstanceSetSurfaceOverrideMaterial(g.GetInstance(), surface, sm.GetRid());
+		if (g.MaterialOverride != null)
+			RenderingServer.InstanceGeometrySetMaterialOverride(g.GetInstance(), new Rid());
+	}
+
 	private void DropWholeOverride(MeshInstance3D mi)
 	{
 		if (!_isPreview)
@@ -1944,13 +1973,11 @@ public partial class RCGI : Node
 	private void ReapplyEditorMaterials()
 	{
 		foreach (var (mi, surface, sm) in _rsOverrides)
-		{
-			if (!IsInstanceValid(mi) || !mi.IsInsideTree())
-				continue;
-			RenderingServer.InstanceSetSurfaceOverrideMaterial(mi.GetInstance(), surface, sm.GetRid());
-			if (mi.MaterialOverride != null)
-				RenderingServer.InstanceGeometrySetMaterialOverride(mi.GetInstance(), new Rid());
-		}
+			if (IsInstanceValid(mi) && mi.IsInsideTree())
+				ApplyRsOverride(mi, surface, sm);
+		foreach (var (g, pass, copy, _) in _litOnlySwaps)
+			if (IsInstanceValid(g) && g.IsInsideTree())
+				SwapLitOnlyMesh(g, pass, copy);
 	}
 
 	/// Editor preview stopping: every mesh gets its own materials back on the renderer.
@@ -1960,11 +1987,16 @@ public partial class RCGI : Node
 		{
 			if (!IsInstanceValid(mi) || !mi.IsInsideTree())
 				continue;
-			Material own = OwnSurfaceMaterial(mi, surface);
-			RenderingServer.InstanceSetSurfaceOverrideMaterial(mi.GetInstance(), surface, own?.GetRid() ?? new Rid());
+			Material own = surface >= 0 && mi is MeshInstance3D m ? OwnSurfaceMaterial(m, surface) : null;
+			if (surface >= 0)
+				RenderingServer.InstanceSetSurfaceOverrideMaterial(mi.GetInstance(), surface, own?.GetRid() ?? new Rid());
 			RenderingServer.InstanceGeometrySetMaterialOverride(mi.GetInstance(), mi.MaterialOverride?.GetRid() ?? new Rid());
 		}
 		_rsOverrides.Clear();
+		foreach (var (g, pass, _, source) in _litOnlySwaps)
+			if (IsInstanceValid(g))
+				SwapLitOnlyMesh(g, pass, source);
+		_litOnlySwaps.Clear();
 	}
 
 	// The game running from this project (from the editor's Play, or the editor binary started on its own)
@@ -2185,6 +2217,8 @@ public partial class RCGI : Node
 	{
 		if (node is MeshInstance3D mi && !_tracked.Contains(mi))
 			_pendingAdd.Add(mi);
+		else if (IsLitOnlyKind(node) && !_litOnly.Contains((GeometryInstance3D)node))
+			_pendingLitOnly.Add((GeometryInstance3D)node);
 		else if (node is OmniLight3D or SpotLight3D)
 			_pendingLights.Add((Light3D)node);
 		else if (node is Viewport vp && vp != GetTree().Root)
@@ -2201,6 +2235,11 @@ public partial class RCGI : Node
 		}
 		else if (node is Viewport vp)
 			_subViewports.Remove(vp);
+		else if (node is GeometryInstance3D lit && IsLitOnlyKind(lit))
+		{
+			// Its GI materials stay on its renderer instance: back in the tree it is still lit.
+			_pendingLitOnly.Remove(lit);
+		}
 		else if (node is Light3D light)
 		{
 			_pendingLights.Remove(light);
@@ -2262,6 +2301,15 @@ public partial class RCGI : Node
 			foreach (MeshInstance3D mi in new List<MeshInstance3D>(_tracked))
 				if (!IsInstanceValid(mi))
 					Unregister(mi);
+			if (_pendingLitOnly.Count > 0)
+			{
+				var pending = new List<GeometryInstance3D>(_pendingLitOnly);
+				_pendingLitOnly.Clear();
+				foreach (GeometryInstance3D g in pending)
+					if (IsInstanceValid(g) && g.IsInsideTree() && ShouldTrack(g))
+						RegisterLitOnly(g);
+			}
+			_litOnly.RemoveWhere(g => !IsInstanceValid(g));
 			RegisterPendingLights();
 			_localLights.RemoveAll(l => !IsInstanceValid(l));
 			RebuildSkinnedIfChanged();
@@ -2808,7 +2856,7 @@ public partial class RCGI : Node
 		return false;
 	}
 
-	private bool ShouldTrack(MeshInstance3D mi)
+	private bool ShouldTrack(Node3D mi)
 	{
 		if (IsAncestorOf(mi) && (_bakedCsg == null || !_bakedCsg.IsAncestorOf(mi)))
 			return false; // our own debug meshes
@@ -2971,6 +3019,88 @@ public partial class RCGI : Node
 		}
 		_snapFrame = ulong.MaxValue; // re-read colours this frame
 		RetraceTexturedBoxes(); // a box's texture set or removed
+	}
+
+	/// Instanced geometry RCGI lights but never traces: MultiMeshInstance3D (vegetation, scattered props) and
+	/// GPUParticles3D. Their instances are too many and too small to trace, and leaves or grass in the GI would
+	/// shade the ground and walls behind them as solid shells.
+	private static bool IsLitOnlyKind(Node node) => node is MultiMeshInstance3D or GpuParticles3D;
+
+	/// The meshes a MultiMeshInstance3D / GPUParticles3D draws (its mesh / its draw passes; null where none).
+	private static Mesh[] LitOnlyMeshes(GeometryInstance3D g)
+	{
+		if (g is MultiMeshInstance3D mmi)
+			return [mmi.Multimesh?.Mesh];
+		if (g is GpuParticles3D p)
+		{
+			var list = new Mesh[p.DrawPasses];
+			for (int pass = 0; pass < list.Length; pass++)
+				list[pass] = p.GetDrawPassMesh(pass);
+			return list;
+		}
+		return [];
+	}
+
+	/// Copies of meshes with GI materials on their surfaces (RegisterLitOnly), per source mesh.
+	private readonly Dictionary<Mesh, Mesh> _litOnlyMeshes = [];
+	/// Renderer-side mesh swaps of lit-only MultiMeshes: (node, draw pass (0), GI copy, source mesh).
+	private readonly List<(GeometryInstance3D Node, int Pass, Mesh Copy, Mesh Source)> _litOnlySwaps = [];
+
+	/// Gives a MultiMeshInstance3D / GPUParticles3D the GI's light, on the renderer only (nothing reaches the
+	/// saved scene or the shared resources): one material for all its surfaces as the instance's material
+	/// override, else (a MultiMesh with several materials) a copy of its mesh with each surface's GI material
+	/// drawn in its place. It adds nothing to the traced scene, the probe placement or the sound.
+	private void RegisterLitOnly(GeometryInstance3D g)
+	{
+		if (g == null || !_litOnly.Add(g))
+			return;
+		Mesh[] meshes = LitOnlyMeshes(g);
+		BaseMaterial3D whole = SourceMaterial(g.MaterialOverride);
+		BaseMaterial3D first = whole;
+		bool same = true;
+		foreach (Mesh mesh in meshes)
+			for (int s = 0; mesh != null && s < mesh.GetSurfaceCount() && whole == null; s++)
+			{
+				BaseMaterial3D src = SourceMaterial(mesh.SurfaceGetMaterial(s));
+				first ??= src;
+				same &= src == first;
+			}
+		if (first == null)
+			return;
+		if (same)
+		{
+			ShaderMaterial sm = Convert(first);
+			RenderingServer.InstanceGeometrySetMaterialOverride(g.GetInstance(), sm.GetRid());
+			_rsOverrides.Add((g, -1, sm));
+			return;
+		}
+		if (g is not MultiMeshInstance3D)
+		{
+			// The renderer's particles aren't reachable from here to swap their draw pass meshes.
+			GD.PushWarning($"GI: '{g.Name}': particles with more than one material are left without the GI's light.");
+			return;
+		}
+		for (int pass = 0; pass < meshes.Length; pass++)
+		{
+			if (meshes[pass] is not Mesh mesh)
+				continue;
+			if (!_litOnlyMeshes.TryGetValue(mesh, out Mesh copy))
+			{
+				copy = (Mesh)mesh.Duplicate();
+				for (int s = 0; s < copy.GetSurfaceCount(); s++)
+					if (SourceMaterial(mesh.SurfaceGetMaterial(s)) is BaseMaterial3D src)
+						copy.SurfaceSetMaterial(s, Convert(src));
+				_litOnlyMeshes[mesh] = copy;
+			}
+			_litOnlySwaps.Add((g, pass, copy, mesh));
+			SwapLitOnlyMesh(g, pass, copy);
+		}
+	}
+
+	private static void SwapLitOnlyMesh(GeometryInstance3D g, int pass, Mesh mesh)
+	{
+		if (g is MultiMeshInstance3D mmi && mmi.Multimesh != null)
+			RenderingServer.MultimeshSetMesh(mmi.Multimesh.GetRid(), mesh.GetRid());
 	}
 
 	/// Starts tracking a mesh instance: converts its materials and adds its box / mesh pieces.

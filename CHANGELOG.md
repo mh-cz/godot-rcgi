@@ -4,6 +4,7 @@ All changes to the RCGI addon, newest first.
 
 ## 2026-12-24
 
+- **MultiMesh and GPU particles get the GI.** MultiMeshInstance3D and GPUParticles3D nodes (vegetation, scattered props, particles) are now lit by the GI. They don't block or bounce its light and don't change where probes go. Before, they got no GI at all. Particles with more than one material stay unlit (a warning says which).
 - **Fixed: light leaking into rooms cut out of a mesh.** When a mesh had more than one surface (say a block of earth with a tunnel cut through it, and the tunnel walls in a different material), the probe placement took the room inside for solid and turned off every probe in it. The room then got the light of the probes outside, as flat bright patches. Rooms like that now get their own probes. The probe layout is placed again once (the old cached one is not used).
 
 ## 2026-12-23
