@@ -105,6 +105,10 @@ Put a node in one of these groups to change how RCGI uses it:
 | `rcgi_moving_gi` | Objects that must block light also when they move fast. For example, a fast door. |
 | `rcgi`         | Objects that are not below the RCGI node, but must be in the GI. |
 
+### Open meshes
+
+Some meshes are open: trees made of leaf cards, single walls, anything with holes. Give them the bool metadata `rcgi_two_sided` = `true`. Then RCGI never thinks the space inside them is solid, and the probes there stay on. Skinned meshes do this by themselves.
+
 ## Materials
 
 Your materials look the same as before. When the game starts, RCGI makes a copy of the material of every mesh. The copy also gets the GI.
