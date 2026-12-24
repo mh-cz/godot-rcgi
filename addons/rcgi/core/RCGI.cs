@@ -1026,9 +1026,12 @@ public partial class RCGI : Node
 	private void RebuildMeshSdf(Vector3 shift)
 	{
 		var instances = new List<RCGIMeshSdf.Instance>();
+		var groups = new Dictionary<MeshInstance3D, int>(); // one per mesh node: its surfaces are one mesh
 		for (int i = 0; i < _sdfMeshSources.Count; i++)
 		{
 			var src = _sdfMeshSources[i];
+			if (!groups.TryGetValue(src.Node, out int group))
+				groups[src.Node] = group = groups.Count;
 			Transform3D xf = src.Xf with { Origin = src.Xf.Origin + shift };
 			_sdfMeshSources[i] = src with { Xf = xf };
 			Vector3 scale = xf.Basis.Scale.Abs();
@@ -1040,6 +1043,7 @@ public partial class RCGI : Node
 				NodeBase = src.Blas.NodeBase,
 				TriBase = src.Blas.TriBase,
 				TwoSided = src.TwoSided,
+				Group = group,
 			});
 		}
 		_meshSdf = new RCGIMeshSdf(instances, _blasNodeList.ToArray(), _triangleList.ToArray());
@@ -1689,9 +1693,17 @@ public partial class RCGI : Node
 			}
 			foreach (TerrainSource t in _terrains)
 				kb.Add(t.Terrain.ContentHash);
+			// Which pieces are one mesh (the inside test takes them together, RCGIMeshSdf): "mesh2" marks
+			// layouts placed since then (older ones took every piece alone: hollow meshes came out solid).
+			kb.Add("mesh2");
+			var groups = new Dictionary<MeshInstance3D, int>();
 			foreach (var m in _sdfMeshSources)
+			{
+				if (!groups.TryGetValue(m.Node, out int group))
+					groups[m.Node] = group = groups.Count;
 				kb.Add(m.Blas.Key ?? m.Blas.TriCount.ToString()).Add(m.Xf.Origin).Add(m.Xf.Basis.X).Add(m.Xf.Basis.Y).Add(m.Xf.Basis.Z)
-					.Add(m.TwoSided ? 1 : 0);
+					.Add(m.TwoSided ? 1 : 0).Add(group);
+			}
 			return _staticSignature = kb.Finish();
 		}
 	}

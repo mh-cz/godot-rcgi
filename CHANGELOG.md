@@ -2,6 +2,10 @@
 
 All changes to the RCGI addon, newest first.
 
+## 2026-12-24
+
+- **Fixed: light leaking into rooms cut out of a mesh.** When a mesh had more than one surface (say a block of earth with a tunnel cut through it, and the tunnel walls in a different material), the probe placement took the room inside for solid and turned off every probe in it. The room then got the light of the probes outside, as flat bright patches. Rooms like that now get their own probes. The probe layout is placed again once (the old cached one is not used).
+
 ## 2026-12-23
 
 - **New setting Gamma** (next to Energy): a curve on how bright the GI is on surfaces. Above 1 lifts dark GI (dim rooms, corners) more than bright, below 1 makes it darker. The colour stays. 1 = no change (default). The GI is usually far below 1 indoors, so small steps (1.1 to 1.4) already make a big difference.

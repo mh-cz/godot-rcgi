@@ -10,6 +10,11 @@ using System.Runtime.InteropServices;
 /// Distances are in world units, exact for uniformly scaled instances and a lower bound otherwise.
 /// Negative inside a closed mesh: decided like the GPU does (rcgi_geometry), by whether a ray from the
 /// point first hits a triangle from behind. Open meshes (rcgi_two_sided) are never "inside".
+/// A mesh is often several pieces (one per surface: a dirt block and the concrete lining of the tunnel
+/// cut through it), none of them closed on its own; the inside test casts its ray against all pieces of
+/// the same mesh (Instance.Group) together, else the tunnel's air counted as inside the dirt (the ray
+/// passed the lining's ceiling, a different piece, and hit the dirt's top from below): every probe in it
+/// was turned off, and its surfaces got the light of the probes outside.
 public sealed class RCGIMeshSdf
 {
 	public struct Instance
@@ -19,6 +24,7 @@ public sealed class RCGIMeshSdf
 		public Aabb World;
 		public int NodeBase, TriBase;
 		public bool TwoSided;
+		public int Group; // pieces of the same mesh (MeshInstance3D) share it: the inside test takes them together
 	}
 
 	private readonly Instance[] _inst;
@@ -28,6 +34,8 @@ public sealed class RCGIMeshSdf
 	private readonly Vector3 _gridMin;
 	private readonly Vector3I _dims;
 	private readonly int[][] _grid;
+	private readonly int[][] _groupPieces; // per group: its closed (not two-sided) pieces
+	private readonly Aabb[] _groupWorld; // per group: the bounds of those pieces
 
 	public int Count => _inst.Length;
 
@@ -55,6 +63,28 @@ public sealed class RCGIMeshSdf
 		_grid = new int[lists.Length][];
 		for (int c = 0; c < lists.Length; c++)
 			_grid[c] = lists[c]?.ToArray() ?? [];
+		int groups = 0;
+		foreach (Instance i in _inst)
+			groups = Math.Max(groups, i.Group + 1);
+		var pieces = new List<int>[groups];
+		_groupWorld = new Aabb[groups];
+		for (int k = 0; k < _inst.Length; k++)
+		{
+			if (_inst[k].TwoSided)
+				continue;
+			int g = _inst[k].Group;
+			if (pieces[g] == null)
+			{
+				pieces[g] = [];
+				_groupWorld[g] = _inst[k].World;
+			}
+			else
+				_groupWorld[g] = _groupWorld[g].Merge(_inst[k].World);
+			pieces[g].Add(k);
+		}
+		_groupPieces = new int[groups][];
+		for (int g = 0; g < groups; g++)
+			_groupPieces[g] = pieces[g]?.ToArray() ?? [];
 	}
 
 	private void ForCells(Aabb box, Action<int> f)
@@ -79,6 +109,10 @@ public sealed class RCGIMeshSdf
 			return best;
 		var query = new Aabb(p - Vector3.One * maxDistance, Vector3.One * (2 * maxDistance));
 		Span<ulong> seen = stackalloc ulong[(_inst.Length + 63) / 64];
+		// Each mesh's inside test once per query: tested / inside bits per group.
+		int groupWords = (_groupPieces.Length + 63) / 64;
+		Span<ulong> tested = groupWords <= 256 ? stackalloc ulong[groupWords] : new ulong[groupWords];
+		Span<ulong> within = groupWords <= 256 ? stackalloc ulong[groupWords] : new ulong[groupWords];
 		bool inside = false;
 		Vector3 lo = ((query.Position - _gridMin) / Cell).Floor(), hi = ((query.End - _gridMin) / Cell).Floor();
 		int x0 = 0, x1 = 0, y0 = 0, y1 = 0, z0 = 0, z1 = 0;
@@ -102,7 +136,7 @@ public sealed class RCGIMeshSdf
 							continue;
 						Vector3 q = inst.WorldToLocal * p;
 						float d = NearestLocal(inst, q, best / inst.MinScale) * inst.MinScale;
-						if (!inst.TwoSided && inst.World.HasPoint(p) && InsideLocal(inst, q))
+						if (!inst.TwoSided && InsideGroup(inst.Group, p, tested, within))
 						{
 							inside = true;
 							best = MathF.Min(best, d);
@@ -210,11 +244,38 @@ public sealed class RCGIMeshSdf
 		return hit ? best : -1f;
 	}
 
-	/// Inside a closed mesh: a ray (fixed odd direction) first hits a triangle from behind.
-	private bool InsideLocal(in Instance inst, Vector3 q)
+	/// Inside a closed mesh: a ray (fixed odd direction) first hits a triangle of the mesh - any of its
+	/// pieces - from behind. Remembered per group for the rest of the query (tested / within bits).
+	private bool InsideGroup(int g, Vector3 p, Span<ulong> tested, Span<ulong> within)
 	{
-		var d = new Vector3(0.5773f, 0.5774f, 0.5772f);
-		return RayLocal(inst, q, d, 1e30f, out bool back) >= 0f && back;
+		ulong bit = 1UL << (g & 63);
+		if ((tested[g >> 6] & bit) != 0)
+			return (within[g >> 6] & bit) != 0;
+		tested[g >> 6] |= bit;
+		if (!_groupWorld[g].HasPoint(p))
+			return false;
+		var dir = new Vector3(0.5773f, 0.5774f, 0.5772f);
+		float best = float.PositiveInfinity;
+		bool back = false;
+		foreach (int k in _groupPieces[g])
+		{
+			ref readonly Instance inst = ref _inst[k];
+			Vector3 o = inst.WorldToLocal * p;
+			Vector3 d = inst.WorldToLocal.Basis * dir;
+			float len = d.Length();
+			if (len < 1e-8f)
+				continue;
+			// Local ray length per world unit is len: compare hits in world units.
+			float t = RayLocal(inst, o, d / len, float.IsPositiveInfinity(best) ? 1e30f : best * len, out bool b);
+			if (t >= 0f && t / len < best)
+			{
+				best = t / len;
+				back = b;
+			}
+		}
+		if (back)
+			within[g >> 6] |= bit;
+		return back;
 	}
 
 	private bool RayTriangle(int t, Vector3 o, Vector3 d, float maxT, out float th, out bool back)
