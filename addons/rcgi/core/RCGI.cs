@@ -1915,7 +1915,7 @@ public partial class RCGI : Node
 	private RCGI _preview; // editor: the running preview copy of this node
 	private string _previewLayout = "";
 	private ulong _restartAt;
-	private int _reapplyFrame, _syncFrame;
+	private int _reapplyFrame, _syncFrame, _litOnlyPruneFrame;
 	/// GI materials set on renderer instances: the editor preview's meshes, and (game and preview) lit-only
 	/// geometry (RegisterLitOnly). Surface -1: the whole instance's material override.
 	private readonly List<(GeometryInstance3D Mi, int Surface, ShaderMaterial Sm)> _rsOverrides = [];
@@ -2309,7 +2309,11 @@ public partial class RCGI : Node
 					if (IsInstanceValid(g) && g.IsInsideTree() && ShouldTrack(g))
 						RegisterLitOnly(g);
 			}
-			_litOnly.RemoveWhere(g => !IsInstanceValid(g));
+			// Freed lit-only nodes only take up room in the set (a new node never matches a stale entry):
+			// pruned now and then, not every frame - vegetation can be tens of thousands of nodes, and each
+			// IsInstanceValid is an engine call (milliseconds per frame in all).
+			if (++_litOnlyPruneFrame % 600 == 0)
+				_litOnly.RemoveWhere(g => !IsInstanceValid(g));
 			RegisterPendingLights();
 			_localLights.RemoveAll(l => !IsInstanceValid(l));
 			RebuildSkinnedIfChanged();
