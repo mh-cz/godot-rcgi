@@ -5,6 +5,7 @@ All changes to the RCGI addon, newest first.
 ## 2026-12-25
 
 - **Faster in levels with lots of vegetation.** RCGI checked every MultiMesh and particle node each frame to see if it was still there. With tens of thousands of them that took milliseconds per frame. Now it checks every 600 frames.
+- **Fixed**: the error "Unicode parsing error: Invalid unicode codepoint (b2)" at start and when the GI was switched on. It was only a character in a shader comment; the GI itself was fine.
 
 ## 2026-12-24
 

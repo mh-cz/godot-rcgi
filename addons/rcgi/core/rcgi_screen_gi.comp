@@ -87,7 +87,7 @@ vec3 rcgi_vpl_irradiance(vec3 P, vec3 N) {
 		vec3 d = vpls[i].pos.xyz - P;
 		vec3 l = normalize(d + vn * sqrt(vpls[i].pos.w * 0.3183)); // angles: from the lifted point
 		float c = max(dot(N, l), 0.0) * max(-dot(vn, l), 0.0);
-		e += f.rgb * (c / (dot(d, d) + vpls[i].pos.w + 1.0)); // falloff: the patch's own size (and 1 m²) keeps it finite and steady up close
+		e += f.rgb * (c / (dot(d, d) + vpls[i].pos.w + 1.0)); // falloff: the patch's own size (and 1 square metre) keeps it finite and steady up close
 	}
 	return e * p.vpl_info.y;
 }
