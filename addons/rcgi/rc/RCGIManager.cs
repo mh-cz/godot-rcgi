@@ -85,6 +85,8 @@ public partial class RCGIManager : Node
 	public float Gamma => Scene?.Gamma ?? 1f;
 	public float Energy { get => Scene?.Energy ?? 1.5f; set { if (Scene != null) Scene.Energy = value; } }
 	// SingleBounce: no light from the probes at ray hits (rc_scene bounce_light scales it by this).
+	public float ColorBleed => Mathf.Clamp(Scene?.ColorBleed ?? 1f, 0f, 1f);
+	public float BounceIntensity => Mathf.Max(Scene?.BounceIntensity ?? 1f, 0f);
 	public float BounceEnergy { get => Scene == null ? 2f : Scene.SingleBounce ? 0f : Scene.BounceEnergy; set { if (Scene != null) Scene.BounceEnergy = value; } }
 	private bool SingleBounce => Scene?.SingleBounce ?? false;
 	public float NormalBias { get => Scene?.NormalBias ?? 0.25f; set { if (Scene != null) Scene.NormalBias = value; } }
@@ -3041,10 +3043,16 @@ public partial class RCGIManager : Node
 		if (_prevBlur is Vector3 pb && !pb.IsEqualApprox(blur))
 			MarkAllChanged(ModeRelight);
 		_prevBlur = blur;
+		// Both are in the direct light cached at the hits.
+		var bounce = new Vector2(ColorBleed, BounceIntensity);
+		if (_prevBounce is Vector2 pc && !pc.IsEqualApprox(bounce))
+			MarkAllChanged(ModeRelight);
+		_prevBounce = bounce;
 	}
 
 	private float _prevClearance = -1f;
 	private Vector3? _prevBlur;
+	private Vector2? _prevBounce;
 
 	/// Lamps and the sun: a change relights the bricks that can see the affected area.
 	private void DetectLightChanges()
@@ -4651,7 +4659,7 @@ public partial class RCGIManager : Node
 		f[24] = NormalBias;
 		f[25] = ViewBias;
 		f[26] = BounceEnergy;
-		f[27] = 0f; // unused
+		f[27] = ColorBleed;
 		f[28] = BackfaceThreshold;
 		f[29] = VisibilityRange;
 		f[30] = UseVisibility ? 1 : 0;
@@ -4665,6 +4673,7 @@ public partial class RCGIManager : Node
 		f[38] = _scene.EmitterCount;
 		f[39] = _scene.TransparentCount;
 		f[40] = Mathf.Clamp(_scene.BlurMaxDifference, 0.01f, 1f);
+		f[41] = BounceIntensity;
 		f[42] = Mathf.Clamp(_scene.Blur, 0f, 1f);
 		f[43] = Mathf.Clamp(_scene.BlurRadius, 1, 4);
 		return RCGI.ToBytes(f);

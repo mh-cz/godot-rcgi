@@ -170,10 +170,18 @@ float light_attenuation(float dist, float range, float decay) {
 	return nd * pow(max(dist, 0.0001), -decay);
 }
 
+// A surface's or the sky's colour as the light carries it on: RCGI.ColorBleed 1 = as it is, 0 = grey of
+// the same brightness.
+vec3 bleed(vec3 color) {
+	return mix(vec3(dot(color, vec3(0.2126, 0.7152, 0.0722))), color, params.bias.w);
+}
+
 // Outgoing radiance at hit `hit` (rcgi_geometry id; point p, normal n, ray width footprint) from emission + sun + lamps. Changes only
 // when lights, emission or geometry change, so rc_trace caches it per ray.
 vec3 direct_light(uint hit, vec3 p, vec3 n, float footprint) {
-	vec3 albedo = hit_albedo(hit, p, footprint);
+	// RCGI.BounceIntensity on the light sent on, not in bounce_light: later bounces carry it along, so the
+	// result is proportional to it instead of growing with every bounce.
+	vec3 albedo = bleed(hit_albedo(hit, p, footprint)) * params.blur.y;
 	vec3 radiance = hit_emission(hit);
 	vec3 surface = p + n * 0.01;
 
@@ -225,6 +233,6 @@ vec3 bounce_light(uint hit, vec3 p, vec3 n, vec3 d, float footprint) {
 	if (params.bias.z <= 0.0) {
 		return vec3(0.0); // RCGI.SingleBounce (or BounceEnergy 0): no lookup
 	}
-	vec3 bounce_albedo = min(hit_albedo(hit, p, footprint) * params.bias.z, vec3(0.95));
+	vec3 bounce_albedo = min(bleed(hit_albedo(hit, p, footprint)) * params.bias.z, vec3(0.95));
 	return bounce_albedo * (params.misc2.z > 0.5 ? sample_rc_base(p, n, -d) : sample_rc(p, n, -d));
 }

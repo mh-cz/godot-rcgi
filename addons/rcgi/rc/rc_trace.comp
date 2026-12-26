@@ -96,7 +96,7 @@ void main() {
 
 	if (hit == GEO_NONE) {
 		bool top = c_upper(c) < 0;
-		rays_raw[out_index] = pack_ray(top ? sky(dir) * trans : vec3(0.0), RAY_MISS);
+		rays_raw[out_index] = pack_ray(top ? bleed(sky(dir)) * trans : vec3(0.0), RAY_MISS);
 		return;
 	}
 	uint state = best < 1e-4 ? RAY_INSIDE : RAY_HIT;

@@ -106,6 +106,6 @@ void main() {
 	vec3 p = pr.xyz + d * t;
 	vec3 nrm = hit_normal_facing(id, p, d);
 	float area = omega * t * t; // the ray's footprint (facing it)
-	vec3 albedo = hit_albedo(id, p, sqrt(area));
+	vec3 albedo = bleed(hit_albedo(id, p, sqrt(area))) * params.blur.y;
 	vpl_store(idx, true, vec4(p + nrm * 0.02, area), nrm, albedo * cd.rgb * att * area * vp.info.z);
 }

@@ -88,8 +88,18 @@ public partial class RCGI : Node
 	/// lifts dark GI (dim interiors, corners) more than bright, below 1 deepens it. Brightness 1 stays
 	/// as it is. Applied with Energy, after the lookup: the light the probes trace and bounce is unchanged.
 	[Export(PropertyHint.Range, "0.25,4,0.05")] public float Gamma = 1f;
-	/// Indirect at each bounce; reflectance (albedo x this) is capped at 0.95.
+	/// How strong the light is that the sun and lamps bounce off surfaces: 2 = twice as bright, 0 = none. The
+	/// light straight from the sky and from glowing things stays the same (Energy scales everything
+	/// together). Can be changed while the game runs.
+	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float BounceIntensity = 1f;
+	/// How much light is left at each further bounce, the first one not included (BounceIntensity);
+	/// reflectance (albedo x this) is capped at 0.95.
 	[Export(PropertyHint.Range, "0,4,0.05,or_greater")] public float BounceEnergy = 1f;
+	/// How much of their colour surfaces and the sky pass on with the light: 1 = all of it (red walls tint
+	/// what is near them red, a blue sky tints shadows blue), lower = weaker tints, 0 = none, the light
+	/// they give is grey. Brightness stays the same, and so do the colours of lamps, the sun and glowing
+	/// things. Can be changed while the game runs.
+	[Export(PropertyHint.Range, "0,1,0.01")] public float ColorBleed = 1f;
 	/// Light bounces only once: a ray's hit counts only the light shining on it directly (sun, lamps,
 	/// glowing things), not the light it got from other surfaces. Darker, mostly in places lit only
 	/// indirectly, and cheaper: changes settle in one update, with no bounce waves spreading from them.
