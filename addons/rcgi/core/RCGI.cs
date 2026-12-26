@@ -197,7 +197,8 @@ public partial class RCGI : Node
 	/// first DirectionalLight3D in the level.
 	[Export] public NodePath SunPath = "";
 	/// WorldEnvironment whose sky colours light rays that escape the level. Empty = the first one in the
-	/// scene.
+	/// scene. A sky picture (PanoramaSkyMaterial) lights the level with its own colours from each direction;
+	/// while there is a DirectionalLight3D, the picture's sun is left out (it would count twice).
 	[Export] public NodePath WorldEnvironmentPath = "";
 	/// Omni/spot lights feed GI unless their light_bake_mode is Disabled.
 	[Export] public bool IncludeLocalLights = true;
@@ -4387,6 +4388,7 @@ public partial class RCGI : Node
 		}
 		_lightSig = sig;
 		ReadSky(out _skyTop, out _skyHorizon, out _skyGround);
+		UpdateSkyMap();
 
 	}
 
@@ -5165,7 +5167,8 @@ public partial class RCGI : Node
 		}
 		else if (env?.BackgroundMode == Godot.Environment.BGMode.Sky && env.Sky?.SkyMaterial != null)
 		{
-			// Physical / panorama / shader skies can't be read here: a neutral daylight sky stands in.
+			// Physical / shader skies (and pictures not ready yet) can't be read here: a neutral daylight sky
+			// stands in. Sky pictures: SkyMap.
 			t = new(0.25f, 0.45f, 0.8f);
 			h = new(0.65f, 0.72f, 0.8f);
 			g = new(0.2f, 0.18f, 0.16f);

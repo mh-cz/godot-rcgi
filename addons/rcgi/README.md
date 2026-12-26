@@ -68,6 +68,10 @@ Building the level:
   only the bounces after the first.
 - `ColorBleed`: how much of their colour surfaces and the sky pass on with the light (default 0.5). 1 = all of it; lower it if
   shadows look too tinted (0 = grey light, equally bright). Lamps and the sun keep their colours.
+- Sky: a `ProceduralSkyMaterial`, a plain background colour or a sky picture (`PanoramaSkyMaterial`) lights the level
+  with its own colours, a picture from each direction as it is turned (`sky_rotation`). While the level has a sun
+  (DirectionalLight3D) the picture's own sun is left out, or it would count twice; without one it lights the level.
+  Physical and shader skies can't be read: a neutral daylight sky stands in.
 - `SingleBounce`: light bounces once only (darker where light arrives only indirectly, cheaper, changes
   settle in one update).
 - Omni / spot lights take part unless their bake mode is Disabled; glowing (emissive) materials light

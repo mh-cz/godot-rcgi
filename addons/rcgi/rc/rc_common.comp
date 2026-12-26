@@ -17,7 +17,7 @@ layout(set = 0, binding = 0, std140) uniform Params {
 	vec4 sun_color; // rgb linear colour * energy * PI * indirect energy
 	vec4 sky_top;
 	vec4 sky_horizon;
-	vec4 sky_ground;
+	vec4 sky_ground; // w = 1: sky_map instead of these three
 	vec4 bias; // x normal bias, y view bias (fractions of the region's level-0 spacing), z bounce energy, w colour bleed (rc_scene bleed)
 	vec4 misc; // x backface ratio for "probe inside geometry", y visibility range (fraction of level-0 spacing),
 	           // z use visibility test (debug toggle), w use merge line-of-sight (debug toggle)
@@ -26,6 +26,7 @@ layout(set = 0, binding = 0, std140) uniform Params {
 	            // w skeleton mesh clearance (fraction of the cascade's spacing; see rcgi_geometry geo_dynamic_min_t)
 	vec4 counts; // x traced primitives (boxes + mesh instances), y terrains, z emitters, w transparent primitives
 	vec4 blur; // x max relative brightness difference (1 = any), y bounce intensity (rc_scene direct_light), z blur strength (0..1), w its radius (probes; rc_blur)
+	vec4 sky_map[128]; // sky picture, 16 x 8 by world direction (RCGI.SkyMap)
 }
 params;
 

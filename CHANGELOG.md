@@ -4,6 +4,7 @@ All changes to the RCGI addon, newest first.
 
 ## 2026-12-26
 
+- **Sky pictures light the level with their own colours.** With a sky picture (`PanoramaSkyMaterial`), RCGI used a fixed blue sky for the light, whatever the picture showed. Now it reads the picture, and each side of the sky gives its own light. It follows the rotation and the brightness of the sky. If your level has a sun (`DirectionalLight3D`), the sun in the picture is left out, so it does not count twice. Levels with a sky picture will look a little different. Physical and shader skies still use the fixed sky.
 - **New setting Color Bleed**: how much of their colour surfaces and the sky pass on with the light. Lower it if shadows look too coloured. 1 = all of it (the look before this setting), 0 = grey light, equally bright. The default is 0.5, so shadows are now less coloured than before. Lamps, the sun and glowing things keep their colours.
 - **New setting Bounce Intensity**: how strong the light is that the sun and lamps bounce off surfaces. 1 = no change (default), 0 = none, 2 = twice as strong. Light straight from the sky and from glowing things stays the same. **Energy** still changes all of it together, and **Bounce Energy** only the bounces after the first.
 

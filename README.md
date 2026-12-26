@@ -69,7 +69,7 @@ Both parts work in C# projects only.
 2. Add an **RCGI** node. Click **Add Node** and search for `RCGI`. Put it next to your level in the scene tree. RCGI lights all nodes that are next to it or below it.
 3. Click **Play**. That is all. RCGI does these things by itself:
    - It uses the first `DirectionalLight3D` as the sun.
-   - It takes the sky colours from the first `WorldEnvironment`.
+   - It takes the sky colours from the first `WorldEnvironment`. This works with a `ProceduralSkyMaterial`, a sky picture (`PanoramaSkyMaterial`) or one background colour. Other skies give a normal daylight colour.
    - It puts GI in the whole level.
 4. Select the RCGI node. Choose a **Quality**: Low, Medium, High or Ultra.
 5. Every setting has a help text. Move the mouse over a setting to read it.

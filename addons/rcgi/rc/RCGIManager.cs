@@ -38,7 +38,7 @@ public partial class RCGIManager : Node
 {
 	private const int ProbeDataWidth = 1024; // must match RC_PROBE_DATA_WIDTH in rc_sample.gdshaderinc
 	private const int MaxTextureSize = 16384;
-	private const int ParamsFloats = 44; // 11 vec4
+	private const int ParamsFloats = 44 + RCGI.SkyMapFloats; // 11 vec4 + the sky map
 	private const int MaxGroupsX = 65535;
 	private const int BrickSize = 4;
 	private const float TopRayLength = 10000f; // "infinite" interval end of each region's top level
@@ -3020,7 +3020,7 @@ public partial class RCGIManager : Node
 			top.R, top.G, top.B, horizon.R, horizon.G, horizon.B, ground.R, ground.G, ground.B,
 			NormalBias, ViewBias, BounceEnergy, BackfaceThreshold, VisibilityRange,
 			UseVisibility ? 1 : 0, UseMergeLinks ? 1 : 0, UseMergeParallax ? MergeParallaxCascades : 0,
-			BounceFromBaseRegion ? 1 : 0,
+			BounceFromBaseRegion ? 1 : 0, _scene.SkyMapVersion,
 		];
 		const int visibilityRangeIndex = 13;
 		if (_prevSettingsSig != null && !SameFloats(sig, _prevSettingsSig))
@@ -4656,6 +4656,9 @@ public partial class RCGIManager : Node
 		RCGI.PutColor(f, 12, top, 1);
 		RCGI.PutColor(f, 16, horizon, 1);
 		RCGI.PutColor(f, 20, ground, 1);
+		float[] skyMap = _scene.SkyMap;
+		f[23] = skyMap != null ? 1 : 0;
+		skyMap?.CopyTo(f, 44);
 		f[24] = NormalBias;
 		f[25] = ViewBias;
 		f[26] = BounceEnergy;

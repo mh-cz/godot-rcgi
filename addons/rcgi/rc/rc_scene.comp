@@ -30,7 +30,20 @@ layout(set = 0, binding = 3) uniform sampler2D irradiance_atlas;
 // Nearest-filtered sampler (RCGIManager): read with textureGather, see load_visibility_factor.
 layout(set = 0, binding = 4) uniform sampler2D visibility_atlas;
 
+vec3 sky_cell(int x, int y) {
+	return params.sky_map[(y << 4) | (x & 15)].rgb; // wraps around
+}
+
+// The sky's light from direction d: the sky picture (bilinear), else a gradient of three colours.
 vec3 sky(vec3 d) {
+	if (params.sky_ground.w > 0.5) {
+		float around = d.x == 0.0 && d.z == 0.0 ? 0.0 : atan(d.x, -d.z) / (2.0 * PI);
+		vec2 at = vec2(around * 16.0 - 0.5, clamp(acos(clamp(d.y, -1.0, 1.0)) / PI * 8.0 - 0.5, 0.0, 7.0));
+		ivec2 c = ivec2(floor(at));
+		vec2 f = at - vec2(c);
+		int below = min(c.y + 1, 7);
+		return mix(mix(sky_cell(c.x, c.y), sky_cell(c.x + 1, c.y), f.x), mix(sky_cell(c.x, below), sky_cell(c.x + 1, below), f.x), f.y);
+	}
 	if (d.y >= 0.0) {
 		return mix(params.sky_horizon.rgb, params.sky_top.rgb, sqrt(d.y));
 	}
