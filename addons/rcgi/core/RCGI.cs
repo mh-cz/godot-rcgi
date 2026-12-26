@@ -99,7 +99,7 @@ public partial class RCGI : Node
 	/// what is near them red, a blue sky tints shadows blue), lower = weaker tints, 0 = none, the light
 	/// they give is grey. Brightness stays the same, and so do the colours of lamps, the sun and glowing
 	/// things. Can be changed while the game runs.
-	[Export(PropertyHint.Range, "0,1,0.01")] public float ColorBleed = 1f;
+	[Export(PropertyHint.Range, "0,1,0.01")] public float ColorBleed = 0.5f;
 	/// Light bounces only once: a ray's hit counts only the light shining on it directly (sun, lamps,
 	/// glowing things), not the light it got from other surfaces. Darker, mostly in places lit only
 	/// indirectly, and cheaper: changes settle in one update, with no bounce waves spreading from them.

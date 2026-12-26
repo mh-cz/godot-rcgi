@@ -66,7 +66,7 @@ Building the level:
 - `BounceIntensity`: how strong the light is that the sun and lamps bounce off surfaces (0 = none). Light
   straight from the sky and glowing things stays the same; `Energy` scales all of it together, `BounceEnergy`
   only the bounces after the first.
-- `ColorBleed`: how much of their colour surfaces and the sky pass on with the light. 1 = all of it; lower it if
+- `ColorBleed`: how much of their colour surfaces and the sky pass on with the light (default 0.5). 1 = all of it; lower it if
   shadows look too tinted (0 = grey light, equally bright). Lamps and the sun keep their colours.
 - `SingleBounce`: light bounces once only (darker where light arrives only indirectly, cheaper, changes
   settle in one update).

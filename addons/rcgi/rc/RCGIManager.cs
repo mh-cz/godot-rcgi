@@ -85,7 +85,7 @@ public partial class RCGIManager : Node
 	public float Gamma => Scene?.Gamma ?? 1f;
 	public float Energy { get => Scene?.Energy ?? 1.5f; set { if (Scene != null) Scene.Energy = value; } }
 	// SingleBounce: no light from the probes at ray hits (rc_scene bounce_light scales it by this).
-	public float ColorBleed => Mathf.Clamp(Scene?.ColorBleed ?? 1f, 0f, 1f);
+	public float ColorBleed => Mathf.Clamp(Scene?.ColorBleed ?? 0.5f, 0f, 1f);
 	public float BounceIntensity => Mathf.Max(Scene?.BounceIntensity ?? 1f, 0f);
 	public float BounceEnergy { get => Scene == null ? 2f : Scene.SingleBounce ? 0f : Scene.BounceEnergy; set { if (Scene != null) Scene.BounceEnergy = value; } }
 	private bool SingleBounce => Scene?.SingleBounce ?? false;
