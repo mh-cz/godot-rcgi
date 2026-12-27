@@ -608,12 +608,17 @@ public partial class RCGI : Node
 	/// Most rays re-traced for skeleton meshes per MovingUpdateRate update, within RayBudget. An animating
 	/// skeleton mesh changes the GI around it all the time; its updates beyond this wait for the next one
 	/// (farther ones move up the longer they wait), so it costs at most this, MovingUpdateRate times per
-	/// second. Moving objects and lights use RayBudget on those updates; doors stopping, lamps switching and
-	/// other changes aren't paced.
+	/// second. Moving objects have MovingObjectRayBudget, moving lights use RayBudget on those updates; doors
+	/// stopping, lamps switching and other changes aren't paced.
 	[Export(PropertyHint.Range, "10000,2000000,10000,or_greater")] public int SkeletonMeshRayBudget = 300_000;
 	/// Most probe directions re-merged for skeleton meshes per MovingUpdateRate update, within MergeBudget
 	/// (their changes re-merging into the levels below); beyond this they take more updates instead.
 	[Export(PropertyHint.Range, "10000,2000000,10000,or_greater")] public int SkeletonMeshMergeBudget = 300_000;
+	/// The same for moving objects (a door, a lift) while they move: the light nearest the camera follows
+	/// first, the rest takes a few updates more. Where they stop is caught up with at once, within RayBudget.
+	/// Higher = the light far from a door follows it sooner, and the frame rate drops more while it moves.
+	[Export(PropertyHint.Range, "10000,2000000,10000,or_greater")] public int MovingObjectRayBudget = 300_000;
+	[Export(PropertyHint.Range, "10000,2000000,10000,or_greater")] public int MovingObjectMergeBudget = 300_000;
 	/// Level-0 probes "Generate GI volumes" aims for (over all the rooms it makes);
 	/// probe spacing follows from the volume (never below 0.25 m). Set by Quality.
 	[Export(PropertyHint.Range, "5000,500000,5000,or_greater")] public int AutoProbeBudget = 60000;
@@ -4643,6 +4648,8 @@ public partial class RCGI : Node
 			Array.Resize(ref _primDynamic, prims);
 			Array.Resize(ref _primMovedTicks, prims);
 			Array.Resize(ref _primXfTicks, prims);
+			Array.Resize(ref _primSpeedXf, prims);
+			Array.Resize(ref _primSpeedTicks, prims);
 		}
 		long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
 		long settleTicks = (long)(Mathf.Max(MovingObjectSettleTime, 0.05f) * System.Diagnostics.Stopwatch.Frequency);
@@ -4690,8 +4697,7 @@ public partial class RCGI : Node
 			bool canMove = alive && !movingAffectsGi && CanGoDynamic(i, boxes);
 			if (canMove && _primAlive[i] && xf != _primXf[i])
 			{
-				if (_primXfTicks[i] != 0 && FastChange(_primXf[i], xf,
-						(double)(nowTicks - _primXfTicks[i]) / System.Diagnostics.Stopwatch.Frequency, fastMove, fastTurn, fastScale))
+				if (_primXfTicks[i] != 0 && MovedFast(i, xf, nowTicks, fastMove, fastTurn, fastScale))
 					_primMovedTicks[i] = nowTicks; // (_primMovedTicks: when it was last fast)
 				_primXfTicks[i] = nowTicks;
 			}
@@ -4784,8 +4790,7 @@ public partial class RCGI : Node
 		}
 		else if (deformMoved)
 			_geometryVersion++; // nothing to repack, but the top-level BVH changes below
-		if (soundMoved)
-			_soundGeometryVersion++;
+		SoundGeometryChanged(soundMoved, structural || aliveChanged, nowTicks);
 
 		if (!moved && !aliveChanged)
 			return;
@@ -4831,6 +4836,34 @@ public partial class RCGI : Node
 	private bool[] _primDynamic = [];
 	private long[] _primMovedTicks = [];
 	private long[] _primXfTicks = []; // when _primXf last changed (for the speed of the next change)
+	private Transform3D[] _primSpeedXf = []; // where it was at _primSpeedTicks: its speed is measured from there
+	private long[] _primSpeedTicks = [];
+	private const double SpeedWindow = 0.1; // s
+	private const float SpeedAtOnce = 3f; // times the limits: fast without waiting for the window
+
+	/// Primitive i has just gone from _primXf[i] to xf: faster than the limits? Over SpeedWindow, not from the last
+	/// step: physics moves things in steps, and two of them in frames 8 ms apart made a door at 70 degrees/s look
+	/// twice as fast. It went out of the GI and back several times a second, each time with a full update.
+	private bool MovedFast(int i, Transform3D xf, long now, float move, float turn, float scale)
+	{
+		double second = System.Diagnostics.Stopwatch.Frequency;
+		if ((now - _primXfTicks[i]) / second > SpeedWindow || _primSpeedTicks[i] == 0)
+		{
+			_primSpeedXf[i] = _primXf[i]; // it stood still until now
+			_primSpeedTicks[i] = now;
+			return false;
+		}
+		double step = Math.Max((now - _primXfTicks[i]) / second, 1.0 / Math.Max(Engine.PhysicsTicksPerSecond, 1));
+		if (FastChange(_primXf[i], xf, step, move * SpeedAtOnce, turn * SpeedAtOnce, scale * SpeedAtOnce))
+			return true;
+		double over = (now - _primSpeedTicks[i]) / second;
+		if (over < SpeedWindow)
+			return _primDynamic[i]; // as it was, until measured again
+		bool fast = FastChange(_primSpeedXf[i], xf, over, move, turn, scale);
+		_primSpeedXf[i] = xf;
+		_primSpeedTicks[i] = now;
+		return fast;
+	}
 
 	// Whether a transform went from a to b in dt seconds faster than the given move (m/s), turn (rad/s) or
 	// scale (log of the size ratio a second) speeds.

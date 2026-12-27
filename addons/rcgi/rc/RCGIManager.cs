@@ -105,6 +105,8 @@ public partial class RCGIManager : Node
 	public int MergeBudget { get => Scene?.MergeBudget ?? 500_000; set { if (Scene != null) Scene.MergeBudget = value; } }
 	public int SkeletonMeshRayBudget { get => Scene?.SkeletonMeshRayBudget ?? 300_000; set { if (Scene != null) Scene.SkeletonMeshRayBudget = value; } }
 	public int SkeletonMeshMergeBudget { get => Scene?.SkeletonMeshMergeBudget ?? 300_000; set { if (Scene != null) Scene.SkeletonMeshMergeBudget = value; } }
+	public int MovingObjectRayBudget => Scene?.MovingObjectRayBudget ?? 300_000;
+	public int MovingObjectMergeBudget => Scene?.MovingObjectMergeBudget ?? 300_000;
 	public float MovingUpdateRate { get => Scene?.MovingUpdateRate ?? 30f; set { if (Scene != null) Scene.MovingUpdateRate = value; } }
 	public float RelightCost { get => Scene?.RelightCost ?? 0.6f; set { if (Scene != null) Scene.RelightCost = value; } }
 	public float BounceCost { get => Scene?.BounceCost ?? 0.3f; set { if (Scene != null) Scene.BounceCost = value; } }
@@ -189,7 +191,7 @@ public partial class RCGIManager : Node
 	{
 		get
 		{
-			int n = 0;
+			int n = _movingMaskQueue.Count;
 			foreach (Queue<int> q in _maskQueue)
 				if (q != null)
 					n += q.Count;
@@ -287,7 +289,8 @@ public partial class RCGIManager : Node
 		// last update was moving work only, so the wakes and merges it causes are too. MoverWork /
 		// MoverSource: the same for moving objects and lights - moving work without them is skeleton meshes'
 		// alone, which also stays within SkeletonMeshRayBudget / SkeletonMeshMergeBudget.
-		public bool OtherWork = true, MovingSource, MoverWork, MoverSource;
+		// LightWork / LightSource: a moving light is part of it (not held to MovingObjectRayBudget).
+		public bool OtherWork = true, MovingSource, MoverWork, MoverSource, LightWork, LightSource;
 		public bool MovingChanged; // Changed by something moving (settles in MovingSettleUpdates unless also StaticChange)
 		public ulong MovingFrame; // last frame a moving thing's change reached it (marked, merged from, woken by): ReadBrickChanges
 		public bool Changed; // something near it changed: update first
@@ -335,6 +338,7 @@ public partial class RCGIManager : Node
 
 	// Merge-mask (links + parallax) refresh queues, one per non-top entry (null for top entries).
 	private Queue<int>[] _maskQueue = [];
+	private readonly Queue<(int Entry, int Probe)> _movingMaskQueue = new(); // MaskQueuedMoving ones; stale if _maskPending says otherwise
 	private byte[][] _maskPending = []; // per probe: MaskQueued / MaskQueuedMoving, 0 = not queued
 	private ulong _frame;
 
@@ -588,6 +592,7 @@ public partial class RCGIManager : Node
 
 		_brickOfProbe = null; // a previous start's bricks; the new ones come from BuildBricks
 		_maskQueue = new Queue<int>[_entries.Length];
+		_movingMaskQueue.Clear();
 		_maskPending = new byte[_entries.Length][];
 		for (int e = 0; e < _entries.Length; e++)
 		{
@@ -1498,12 +1503,18 @@ public partial class RCGIManager : Node
 			return; // disabled level-0 probe: never merged
 		if (_maskPending[e][probe] != 0)
 		{
-			if (!moving)
-				_maskPending[e][probe] = MaskQueued; // something static wants it too
+			if (!moving && _maskPending[e][probe] == MaskQueuedMoving)
+			{
+				_maskPending[e][probe] = MaskQueued; // something static wants it too: not paced any more
+				_maskQueue[e].Enqueue(probe);
+			}
 			return;
 		}
 		_maskPending[e][probe] = moving ? MaskQueuedMoving : MaskQueued;
-		_maskQueue[e].Enqueue(probe);
+		if (moving)
+			_movingMaskQueue.Enqueue((e, probe));
+		else
+			_maskQueue[e].Enqueue(probe);
 	}
 
 	/// Re-queue merge masks whose segments could cross `changed`: probe-to-upper-probe segments reach
@@ -1526,6 +1537,42 @@ public partial class RCGIManager : Node
 		}
 	}
 
+	/// Share of MaskRaysPerFrame for masks around things still moving, on MovingUpdateRate's updates only: they
+	/// are leak guards tracing long rays, and with a door moving their queue took the whole of it every frame
+	/// (~1.8 ms of GPU). Where it stops they are all redone at once.
+	private const int MovingMaskShare = 4;
+	private List<int>[] _movingMasks = []; // per entry
+
+	private long TakeMovingMasks(long budget)
+	{
+		if (_movingMasks.Length != _entries.Length)
+		{
+			_movingMasks = new List<int>[_entries.Length];
+			for (int e = 0; e < _movingMasks.Length; e++)
+				_movingMasks[e] = [];
+		}
+		foreach (List<int> l in _movingMasks)
+			l.Clear();
+		long spent = 0;
+		while (_movingTurn && _movingMaskQueue.Count > 0 && spent < budget)
+		{
+			(int e, int probe) = _movingMaskQueue.Dequeue();
+			if (e >= _entries.Length || _maskPending[e] == null || probe >= _maskPending[e].Length || _maskPending[e][probe] != MaskQueuedMoving)
+				continue; // gone, or in the other queue by now
+			_maskPending[e][probe] = 0;
+			if (_brickOfProbe[e][probe] is Brick owner)
+			{
+				owner.MergeGen = Math.Max(owner.MergeGen, 1);
+				owner.MovingFrame = _frame;
+				owner.MoverWork = true;
+			}
+			_mergePending = true;
+			_movingMasks[e].Add(probe);
+			spent += _entries[e].Dirs;
+		}
+		return spent;
+	}
+
 	/// Takes up to MaskRaysPerFrame probe directions of mask work. Returns the concatenated probe list;
 	/// offsets/counts per entry.
 	private int[] TakeMaskBatch(out int[] offsets, out int[] counts)
@@ -1534,32 +1581,29 @@ public partial class RCGIManager : Node
 		counts = new int[_entries.Length];
 		var list = new List<int>();
 		long budget = Math.Max(MaskRaysPerFrame, 1);
+		budget -= TakeMovingMasks(budget / MovingMaskShare);
 		for (int e = 0; e < _entries.Length; e++)
 		{
 			offsets[e] = list.Count;
+			list.AddRange(_movingMasks[e]);
+			counts[e] = _movingMasks[e].Count;
 			if (_maskQueue[e] == null)
 				continue;
 			int dirs = _entries[e].Dirs;
 			while (_maskQueue[e].Count > 0 && budget >= dirs)
 			{
 				int probe = _maskQueue[e].Dequeue();
-				bool ownerMoving = _maskPending[e][probe] == MaskQueuedMoving;
+				if (_maskPending[e][probe] == 0)
+					continue; // done already
 				_maskPending[e][probe] = 0;
 				// New masks change this probe's merge: re-merge its brick this frame (masks run first).
-				// Masks queued for something still moving: that re-merge is moving work (paced).
 				Brick owner = _brickOfProbe[e][probe];
 				if (owner != null)
 				{
 					owner.MergeGen = Math.Max(owner.MergeGen, 1);
-					if (ownerMoving)
-					{
-						owner.MovingFrame = _frame;
-						owner.MoverWork = true;
-					}
-					else
-						owner.OtherWork = true;
+					owner.OtherWork = true;
 				}
-					_mergePending = true;
+				_mergePending = true;
 				list.Add(probe);
 				budget -= dirs;
 			}
@@ -3092,7 +3136,9 @@ public partial class RCGIManager : Node
 				{
 					if (f[o + 15] < 0.5f)
 						continue; // light was/is not contributing
+					_markingLight = true;
 					MarkChanged(LightRegion(f, o), ModeRelight, maxReach, moving);
+					_markingLight = false;
 				}
 			}
 		}
@@ -3233,6 +3279,7 @@ public partial class RCGIManager : Node
 			b.MovingChanged = true;
 			b.MovingFrame = _frame;
 			b.MoverWork |= moving;
+			b.LightWork |= moving && _markingLight;
 		}
 		else
 		{
@@ -3245,6 +3292,7 @@ public partial class RCGIManager : Node
 	}
 
 	private bool _markingSkeletonMesh; // MarkBrick calls come from a skeleton mesh (DetectGeometryChanges)
+	private bool _markingLight; // MarkBrick calls come from a moving light (DetectLightChanges)
 	private bool _markingScroll; // MarkBrick calls fill in a scrolled region's new ground (Brick.ScrollNew)
 
 	/// b's pending work only comes from things that move (nothing static mixed in): it runs on
@@ -3324,6 +3372,7 @@ public partial class RCGIManager : Node
 			else
 				b.MovingFrame = _frame;
 			b.MoverWork |= source.MoverSource;
+			b.LightWork |= source.LightSource;
 			b.RealWoken |= source.RealChain;
 			b.Pending = Math.Max(b.Pending, gen);
 		}
@@ -3379,6 +3428,7 @@ public partial class RCGIManager : Node
 				else
 					lower.MovingFrame = _frame;
 				lower.MoverWork |= b.MoverSource;
+				lower.LightWork |= b.LightSource;
 				lower.MergeGen = Math.Max(lower.MergeGen, Math.Max(gen, 1));
 				_mergePending = true;
 			}
@@ -3515,6 +3565,7 @@ public partial class RCGIManager : Node
 		_movingTurnDecided = false;
 		double movingSpent = 0;
 		double skelBudget = Math.Max(SkeletonMeshRayBudget, 1), skelSpent = 0;
+		double objectBudget = Math.Max(MovingObjectRayBudget, 1) * _movingTurnShare, objectSpent = 0;
 		int waiting = 0;
 		foreach (var (_, b) in candidates)
 		{
@@ -3529,6 +3580,9 @@ public partial class RCGIManager : Node
 				continue;
 			if (skelMesh && skelSpent + cost > skelBudget && skelSpent > 0)
 				continue;
+			bool objectWork = moving && b.MoverWork && !b.LightWork;
+			if (objectWork && objectSpent + cost > objectBudget && objectSpent > 0)
+				continue; // MovingObjectRayBudget: the next update's
 			// A step turn (MovingTurnStep) gets its share of the budget only: moving work costs as much per
 			// second as at MovingUpdateRate, however often a fast object asks.
 			if (moving && movingSpent + cost > budget * _movingTurnShare && movingSpent > 0)
@@ -3542,12 +3596,15 @@ public partial class RCGIManager : Node
 			}
 			if (skelMesh)
 				skelSpent += cost;
+			if (objectWork)
+				objectSpent += cost;
 			traced[mode * n + b.Entry].Add(b);
 			spent += cost;
 			modeRays[mode] += b.Cost;
 			b.MovingSource = moving;
 			b.MoverSource = moving && b.MoverWork;
-			b.OtherWork = b.MoverWork = false; // its pending work is consumed by this update (traced bricks also merge now)
+			b.LightSource = moving && b.LightWork;
+			b.OtherWork = b.MoverWork = b.LightWork = false; // its pending work is consumed by this update (traced bricks also merge now)
 			// The change's own source decides how far its bounce settles, whatever else was pending here: one
 			// that only came from moving things settles in fewer generations.
 			int settle = !b.StaticChange && b.MovingChanged ? MovingSettleUpdates : SettleUpdates;
@@ -3734,6 +3791,7 @@ public partial class RCGIManager : Node
 	{
 		long budget = Math.Max(MergeBudget, 0), merges = 0;
 		long skelBudget = Math.Max(SkeletonMeshMergeBudget, 1), skelMerges = 0, movingMerges = 0;
+		double objectBudget = Math.Max(MovingObjectMergeBudget, 1) * _movingTurnShare, objectMerges = 0;
 		int waiting = 0, movingWaiting = 0;
 		var due = new List<Brick>();
 		for (int level = Cascades - 1; level >= 0; level--)
@@ -3775,7 +3833,8 @@ public partial class RCGIManager : Node
 				// skeleton meshes' within their own budget. Not in MergesWaiting (Warm): it never empties while
 				// they move.
 				bool moving = MovingWork(b), skelMesh = moving && !b.MoverWork;
-				if (moving && (!_movingTurn || (skelMesh && skelMerges > 0 && skelMerges + b.Cost > skelBudget)
+				bool objectWork = moving && b.MoverWork && !b.LightWork;
+				if (moving && (!_movingTurn || (objectWork && objectMerges > 0 && objectMerges + b.Cost > objectBudget) || (skelMesh && skelMerges > 0 && skelMerges + b.Cost > skelBudget)
 					|| (movingMerges > 0 && movingMerges + b.Cost > budget * _movingTurnShare)))
 				{
 					if (_movingTurn)
@@ -3794,6 +3853,8 @@ public partial class RCGIManager : Node
 					skelMerges += b.Cost;
 				if (moving)
 					movingMerges += b.Cost;
+				if (objectWork)
+					objectMerges += b.Cost;
 				any = true;
 				b.MergeWait = 0;
 				merges += b.Cost;
@@ -3801,7 +3862,8 @@ public partial class RCGIManager : Node
 				b.MergeGen = 0;
 				b.MovingSource = moving;
 				b.MoverSource = moving && b.MoverWork;
-				b.OtherWork = b.MoverWork = false; // consumed by this re-merge
+				b.LightSource = moving && b.LightWork;
+				b.OtherWork = b.MoverWork = b.LightWork = false; // consumed by this re-merge
 				merged[b.Entry].Add(b);
 				Propagate(b, gen, traced: false);
 			}

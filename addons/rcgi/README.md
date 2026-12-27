@@ -106,6 +106,9 @@ Building the level:
   objects where they are. `MovingObjectsAffectGi` (or the group `rcgi_moving_gi` on a node) keeps
   everything in the GI while it moves. Glowing objects always stay in it. `MovingProbeMargin` keeps
   probes on around anything moving.
+  What a moving object may cost is set by `MovingObjectRayBudget` and `MovingObjectMergeBudget`, per
+  `MovingUpdateRate` update: the light nearest the camera follows first, and where it stops everything is
+  caught up with at once.
 
 Choosing the setup (RCGI's **Volumes** group; the inspector only shows what applies):
 - **Volume Setup = Room Volumes** (default): placed RCGIVolume nodes (**Generate GI volumes** makes one

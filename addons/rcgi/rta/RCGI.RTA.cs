@@ -55,6 +55,23 @@ public partial class RCGI
 	public readonly record struct SoundVersion(int Geometry, int Terrain, int Heights, int Prims);
 
 	private volatile int _soundGeometryVersion;
+	/// Something that keeps moving (a door) counts as a change this often at most (s): each one has every sound
+	/// and the listener's kept paths traced anew, ~5 ms of GPU a run, and the answers are eased into anyway.
+	private const double SoundMoveEvery = 0.1;
+	private bool _soundMovePending;
+	private long _soundMoveTicks;
+
+	/// RefreshGeometry: moved = something that blocks sound did since the last call; at once = it came or went.
+	private void SoundGeometryChanged(bool moved, bool atOnce, long now)
+	{
+		_soundMovePending |= moved;
+		if (!_soundMovePending || (!atOnce && now - _soundMoveTicks < SoundMoveEvery * System.Diagnostics.Stopwatch.Frequency))
+			return; // (its last move is taken by a later frame's call)
+		_soundMovePending = false;
+		_soundMoveTicks = now;
+		_soundGeometryVersion++;
+	}
+
 	private int _soundPrimsVersion;
 
 	/// Now, as far as the scene has looked (any thread; may be a moment behind what the GPU traces through).

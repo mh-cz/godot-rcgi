@@ -2,6 +2,13 @@
 
 All changes to the RCGI addon, newest first.
 
+## 2026-12-27
+
+- **Fixed: big frame rate drops while a door moves.** RCGI leaves very fast objects out of the GI. It measured the speed over too short a time, so a normal door could look too fast. It went out of the GI and back in again and again, and every time the light around it was calculated anew. Now the speed is measured over 0.1 seconds.
+- **New settings Moving Object Ray Budget and Moving Object Merge Budget**: how much work the light around moving objects (doors, lifts) can take. The light near the camera follows first, the rest a little later. When the object stops, everything is updated at once. Higher = the light far away follows sooner, but the frame rate drops more.
+- **Raytraced audio is cheaper while something moves**: sounds follow a moving door 10 times per second.
+- **Fixed**: errors in the editor (`NullReferenceException` in `RCGIManager._Process`) when an `RCGIManager` node was saved in a scene.
+
 ## 2026-12-26
 
 - **Sky pictures light the level with their own colours.** With a sky picture (`PanoramaSkyMaterial`), RCGI used a fixed blue sky for the light, whatever the picture showed. Now it reads the picture, and each side of the sky gives its own light. It follows the rotation and the brightness of the sky. If your level has a sun (`DirectionalLight3D`), the sun in the picture is left out, so it does not count twice. Levels with a sky picture will look a little different. Physical and shader skies still use the fixed sky.

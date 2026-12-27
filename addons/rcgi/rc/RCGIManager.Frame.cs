@@ -99,6 +99,9 @@ public partial class RCGIManager
 
 	public override void _Process(double delta)
 	{
+		// Not attached: a manager saved in a scene, seen by the editor (GI runs in the preview's own there).
+		if (_scene == null || !IsInstanceValid(_scene))
+			return;
 		// Not waited for: a frame that runs long (scrolling, re-placing) delays the GI by a frame or
 		// two instead of stalling the game. Its inputs stay as captured (RCGI keeps its snapshot).
 		SubmitLightQueries(); // (whenever the last batch is back: through the geometry the GPU has)
