@@ -7,12 +7,12 @@ public partial class RCGI
 	private Node3D _bakedCsg; // baked CSG whose parent couldn't take a new child (see BakeCsgShape)
 	private StandardMaterial3D _csgMaterial; // for baked surfaces without a material
 
-	/// Before the scene is collected: each CSG tree in the level becomes a StaticBody3D in its place, with
+	/// Before the scene is collected: each CSG tree in `level` becomes a StaticBody3D in its place, with
 	/// the baked MeshInstance3D and (Use Collision) its trimesh shape, and the CSG is freed.
-	private void BakeCsgShapes()
+	private void BakeCsgShapes(Node level)
 	{
 		var roots = new List<CsgShape3D>();
-		FindCsgRoots(_level, roots);
+		FindCsgRoots(level, roots);
 		if (roots.Count == 0)
 			return;
 		long t0 = System.Diagnostics.Stopwatch.GetTimestamp();

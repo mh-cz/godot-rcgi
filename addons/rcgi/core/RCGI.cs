@@ -1260,7 +1260,7 @@ public partial class RCGI : Node
 			else if (!path.IsEmpty)
 				GD.PushWarning($"GI: terrain mesh '{path}' not found.");
 		if (BakeCsg && _level != null && !Engine.IsEditorHint())
-			BakeCsgShapes();
+			BakeCsgShapes(_level);
 		if (LoadBudget > 0f && !_isPreview && !Engine.IsEditorHint())
 		{
 			ConnectTree(); // what comes from now on is registered once this is done
@@ -1335,20 +1335,26 @@ public partial class RCGI : Node
 				});
 			}
 		if (LevelVolume)
+			AddLevelVolume(MainScene != null ? Room : null);
+	}
+
+	/// The Level Volume of a room (null: around everything there is).
+	private void AddLevelVolume(Node room)
+	{
+		Aabb bounds = StaticBounds(room).Grow(LevelVolumeSpacing);
+		var level = new RCGIVolume
 		{
-			Aabb bounds = StaticBounds().Grow(LevelVolumeSpacing);
-			var level = new RCGIVolume
-			{
-				Name = "LevelVolume",
-				Generated = true,
-				Size = bounds.Size,
-				ProbeSpacing = LevelVolumeSpacing,
-				AlwaysLoaded = true,
-				Priority = -200,
-			};
-			AddChild(level);
-			level.GlobalPosition = bounds.GetCenter();
-		}
+			Name = "LevelVolume",
+			Generated = true,
+			Size = bounds.Size,
+			ProbeSpacing = LevelVolumeSpacing,
+			AlwaysLoaded = true,
+			Priority = -200,
+		};
+		AddChild(level, true);
+		level.GlobalPosition = bounds.GetCenter();
+		if (room != null)
+			_levelVolumes[room] = level;
 	}
 
 	/// Starts Radiance Cascades: an RCGIManager already in the scene (older scenes) or a new one under this
@@ -1752,13 +1758,14 @@ public partial class RCGI : Node
 	}
 
 	/// World bounds of the static traced geometry (boxes and rigid meshes; skeleton meshes left out), as at load.
-	public Aabb StaticBounds()
+	/// `within`: only of what is under that node.
+	public Aabb StaticBounds(Node within = null)
 	{
 		Snapshot();
 		Aabb? b = null;
 		for (int i = 0; i < _boxes.Count; i++)
 		{
-			if (!_boxes[i].Alive || !IsInstanceValid(_boxes[i].Node))
+			if (!_boxes[i].Alive || !IsInstanceValid(_boxes[i].Node) || (within != null && !within.IsAncestorOf(_boxes[i].Node)))
 				continue;
 			RCGIBoxBvh.BoxBounds(_boxXf[i] * new Transform3D(Basis.FromScale(_boxes[i].Size), Vector3.Zero), out Vector3 lo, out Vector3 hi);
 			var box = new Aabb(lo, hi - lo);
@@ -1766,13 +1773,14 @@ public partial class RCGI : Node
 		}
 		for (int i = 0; i < _meshes.Count; i++)
 		{
-			if (!_meshes[i].Alive || _meshes[i].Skeleton != null || !IsInstanceValid(_meshes[i].Node))
+			if (!_meshes[i].Alive || _meshes[i].Skeleton != null || !IsInstanceValid(_meshes[i].Node) || (within != null && !within.IsAncestorOf(_meshes[i].Node)))
 				continue;
 			Aabb box = MeshBounds(i, MeshTransform(i));
 			b = b?.Merge(box) ?? box;
 		}
 		foreach (TerrainSource t in _terrains)
-			b = b?.Merge(t.Terrain.Bounds) ?? t.Terrain.Bounds;
+			if (within == null || (IsInstanceValid(t.Node) && within.IsAncestorOf(t.Node)))
+				b = b?.Merge(t.Terrain.Bounds) ?? t.Terrain.Bounds;
 		return b ?? new Aabb(-Vector3.One * 5f, Vector3.One * 10f);
 	}
 
@@ -2068,7 +2076,68 @@ public partial class RCGI : Node
 					yield return child;
 	}
 
-	private bool IsShared(Node child, Node main) => child != Room && child.GetParent() == main && (GetParent() as RCGIRooms)?.IsRoom(child) != true;
+	private bool IsShared(Node child, Node main) => child != Room && child.GetParent() == main &&
+		(_joined.Contains(child) || (GetParent() as RCGIRooms)?.IsRoom(child) != true);
+
+	/// Rooms that came into the main scene while this one was on: their meshes, lamps and volumes are in the GI too.
+	private readonly List<Node> _joined = [];
+	private readonly List<Node> _levelVolumeWaits = []; // rooms whose meshes are still on their way
+	private readonly Dictionary<Node, RCGIVolume> _levelVolumes = [];
+
+	/// Takes in another room of the main scene, without starting again: its meshes come in as any that are added while the
+	/// game runs (AddBudget), its volumes stream in. The settings stay as they are.
+	public void Join(Node room)
+	{
+		if (room == Room || _joined.Contains(room))
+			return;
+		_joined.Add(room);
+		if (BakeCsg)
+			BakeCsgShapes(room);
+		foreach (Node n in room.FindChildren("*", "GeometryInstance3D", true, false))
+			OnNodeAdded(n);
+		foreach (Node n in room.FindChildren("*", "Light3D", true, false))
+			OnNodeAdded(n);
+		if (LevelVolume)
+			_levelVolumeWaits.Add(room);
+		RCGILog.Info($"GI: {room.Name} joined {Room?.Name}");
+	}
+
+	public bool Covers(Node room) => room == Room || _joined.Contains(room);
+
+	/// A room is about to leave the tree: its meshes and lamps are out of the GI, all at once. False when it was the only one:
+	/// nothing is left to light.
+	public bool Leave(Node room)
+	{
+		if (room == Room)
+		{
+			if (_joined.Count == 0)
+				return false;
+			Room = _joined[0];
+			if (LevelPath.IsEmpty)
+				_level = Room;
+		}
+		_joined.Remove(room);
+		_joined.Remove(Room);
+		_levelVolumeWaits.Remove(room);
+		if (_levelVolumes.Remove(room, out RCGIVolume volume) && IsInstanceValid(volume))
+			volume.QueueFree();
+		JoinGi();
+		_pendingAdd.RemoveWhere(mi => !IsInstanceValid(mi) || room.IsAncestorOf(mi));
+		_pendingLights.RemoveWhere(l => !IsInstanceValid(l) || room.IsAncestorOf(l));
+		_localLights.RemoveAll(l => !IsInstanceValid(l) || room.IsAncestorOf(l));
+		Unregister(_tracked.Where(mi => IsInstanceValid(mi) && room.IsAncestorOf(mi)).ToHashSet());
+		return true;
+	}
+
+	/// The Level Volumes of rooms that joined, each once its meshes are in.
+	private void AddWaitingLevelVolumes()
+	{
+		if (_levelVolumeWaits.Count == 0 || _pendingAdd.Count > 0 || _blasJobs.Count > 0)
+			return;
+		foreach (Node room in _levelVolumeWaits)
+			AddLevelVolume(room);
+		_levelVolumeWaits.Clear();
+	}
 
 	/// Whether a node is one of them or under one.
 	private bool InShared(Node node)
@@ -2410,8 +2479,10 @@ public partial class RCGI : Node
 	{
 		if (node is MeshInstance3D mi)
 		{
-			JoinGi();
 			_pendingAdd.Remove(mi);
+			if (!_tracked.Contains(mi))
+				return;
+			JoinGi();
 			Unregister(mi);
 		}
 		else if (node is Viewport vp)
@@ -2521,6 +2592,7 @@ public partial class RCGI : Node
 		UpdateBoneBoxes();
 		UpdateVolumeDebug();
 		UpdateFps();
+		AddWaitingLevelVolumes();
 		UpdateStreaming(delta);
 	}
 
@@ -3499,21 +3571,30 @@ public partial class RCGI : Node
 	/// Stops tracing a node: its slots are freed (and parked until reused). Its converted materials stay.
 	private void Unregister(MeshInstance3D mi)
 	{
-		if (!_tracked.Remove(mi))
+		if (_tracked.Contains(mi))
+			Unregister([mi]);
+	}
+
+	/// Any number of tracked meshes at once: one pass over the scene, and one change of it.
+	private void Unregister(HashSet<MeshInstance3D> gone)
+	{
+		if (gone.Count == 0)
 			return;
-		_registerGen.Remove(mi); // a BVH still being built for it isn't added (IsCurrent)
-		if (_terrains.RemoveAll(t => t.Node == mi) > 0)
+		_tracked.ExceptWith(gone);
+		foreach (MeshInstance3D mi in gone)
+			_registerGen.Remove(mi); // a BVH still being built for it isn't added (IsCurrent)
+		if (_terrains.RemoveAll(t => gone.Contains(t.Node)) > 0)
 			TerrainsChanged();
 		_structureChanged = true;
 		_snapFrame = ulong.MaxValue;
 		for (int i = 0; i < _boxes.Count; i++)
-			if (_boxes[i].Alive && _boxes[i].Node == mi)
+			if (_boxes[i].Alive && _boxes[i].Node != null && gone.Contains(_boxes[i].Node))
 			{
 				_boxes[i] = _boxes[i] with { Alive = false };
 				_freeBoxes.Push(i);
 			}
 		for (int i = 0; i < _meshes.Count; i++)
-			if (_meshes[i].Alive && _meshes[i].Node == mi)
+			if (_meshes[i].Alive && _meshes[i].Node is MeshInstance3D mesh && gone.Contains(mesh))
 			{
 				_meshes[i] = _meshes[i] with { Alive = false };
 				_freeMeshes.Push(i);

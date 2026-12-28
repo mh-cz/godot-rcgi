@@ -52,7 +52,9 @@ own volumes go under a Node3D called `RCGIVolumes` in the level: RCGI finds it b
 warning. A second RCGI stays off, with a warning.
 - The autoload has to be named `RCGIRooms`, or the editor doesn't find it.
 - Levels are noticed directly under the tree's root, as with `ChangeSceneToFile`, and directly under a main scene there (not
-  deeper). With two of them loaded, the GI is in the one that came last. What else is directly
+  deeper). With two of them loaded next to each other in the main scene, one
+  RCGI lights both, with the settings of the one that came first; when that one leaves, the other stays lit.
+  A big level is best freed a few nodes at a time, after one call of `RCGIRooms.Leaves(level)`. What else is directly
   under the main scene (the player, a WorldEnvironment) belongs to the level that is on: traced, and its lamps light the GI.
   Every level that goes in there has to be in *Rooms* (*On* or not), or it is taken for such a thing.
 

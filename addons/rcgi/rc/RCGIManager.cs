@@ -601,7 +601,8 @@ public partial class RCGIManager : Node
 			$"(placement {Time.GetTicksMsec() - t0} ms)");
 		ComputeAtlasLayout();
 
-		_visPending = new bool[ProbeCount0];
+		// As long as the probe data (whole rows): a volume that streams into the rest of the last row grows nothing.
+		_visPending = new bool[_probeData.Length / 4];
 		for (int gp = 0; gp < ProbeCount0; gp++)
 			if (_probeData[gp * 4 + 3] > 0.5f)
 				EnqueueVisibility(gp);

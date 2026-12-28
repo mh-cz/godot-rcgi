@@ -125,7 +125,7 @@ Does your game have many levels? You do not need an RCGI node in each of them.
 3. Add the scene to **Project Settings > Globals > Autoload**. The name must be `RCGIRooms`.
 4. Remove the RCGI nodes from your levels. Did a node have volumes under it? Move them under a `Node3D` with the name `RCGIVolumes` in the same level first.
 
-RCGI starts when a level from the list opens, and stops when it closes. This works for levels you open with `ChangeSceneToFile` or `ChangeSceneToPacked`. It also works for levels you add to a main scene that stays: put them directly under its top node. The other things you keep there, like the player, are then part of the GI too, and their lamps light it. Add every level you put there to **Rooms**, also the ones with RCGI off. With two levels open, the GI is in the one that came last.
+RCGI starts when a level from the list opens, and stops when it closes. This works for levels you open with `ChangeSceneToFile` or `ChangeSceneToPacked`. It also works for levels you add to a main scene that stays: put them directly under its top node. The other things you keep there, like the player, are then part of the GI too, and their lamps light it. Add every level you put there to **Rooms**, also the ones with RCGI off. With two levels open, one RCGI lights both, with the settings of the level that came first. To remove a big level without a freeze, call `Leaves(level)` on the RCGIRooms node, then free its nodes a few at a time.
 
 ### Load a level without a freeze
 

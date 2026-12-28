@@ -4,6 +4,9 @@ All changes to the RCGI addon, newest first.
 
 ## 2026-12-28
 
+- **Fixed: an error when a volume loads while the game runs** (`IndexOutOfRangeException` in `RCGIManager.EnqueueVisibility`). It came only with some volume sizes, and the GI of that frame was not updated.
+- **New: two levels at the same time.** Put the next level into your main scene while the last one is still there. One RCGI lights both, and the light does not go out when the first level leaves. The settings are those of the level that came first. All loaded levels together can have 16 volumes.
+- **New: `RCGIRooms.Leaves(level)`** for big levels. Call it once, then free the nodes of the level a few at a time. RCGI lets go of the whole level at once, so freeing the nodes costs it nothing more.
 - **New: RCGIRooms works with a main scene that stays.** Put your levels directly under its top node. Before, RCGI only noticed levels directly under the root of the scene tree. The other things you keep in the main scene, like the player, are part of the GI too, and their lamps light it. Add every level you put there to **Rooms**, also the ones with RCGI off.
 - **Changed: Volume Setup is now a checkbox, Camera Volume.** The old list looked as if you had to choose between the camera volume and your own volumes. They always worked together. Your scenes keep their setting.
 - **New setting Camera Volume Priority**: which volume is used where the camera volume and your own volumes overlap. -100 = your volumes (default, as before). Higher than the priority of your volume = the camera volume.

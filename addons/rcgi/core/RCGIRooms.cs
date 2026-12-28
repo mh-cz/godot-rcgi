@@ -16,7 +16,6 @@ public partial class RCGIRooms : Node
 	public RCGI Current { get; private set; }
 
 	private RCGI _settings;
-	private Node _room;
 
 	/// The name a room is listed by: its scene's file name.
 	public static string RoomName(Node room) => room.SceneFilePath.GetFile().GetBaseName();
@@ -88,22 +87,38 @@ public partial class RCGIRooms : Node
 			GD.PushWarning($"GI: {RoomName(room)} has an RCGI of its own ({other.GetPath()}): that one is used. Remove it from the scene to use the settings in RCGIRooms.");
 			return;
 		}
-		Stop();
-		if ((Current = Make(room)) == null)
-			return;
-		_room = room;
 		// The last child leaves the tree first: the RCGI goes while the room is still whole.
 		var last = new Node { Name = "RCGIRoomLeaves" };
-		last.TreeExiting += () => { if (_room == room) Stop(); };
+		last.TreeExiting += () => Leaves(room);
+		// Next to the one that is on, in the same main scene: one RCGI for both, so that the light doesn't go out.
+		if (Current != null && IsInstanceValid(Current.Room) && Current.Room != room && room.GetParent() != GetTree().Root && Current.Room.GetParent() == room.GetParent())
+		{
+			room.AddChild(last, false, InternalMode.Back);
+			Current.Join(room);
+			return;
+		}
+		Stop();
+		if ((Current = Make(room)) == null)
+		{
+			last.Free();
+			return;
+		}
 		room.AddChild(last, false, InternalMode.Back);
 		AddChild(Current);
+	}
+
+	/// Takes a room out of the GI before it leaves the tree, for a game that frees its nodes a few at a time: done here in one
+	/// go they cost the GI nothing more. (A room that just leaves the tree needs no call.)
+	public void Leaves(Node room)
+	{
+		if (Current != null && Current.Covers(room) && !Current.Leave(room))
+			Stop();
 	}
 
 	private void Stop()
 	{
 		RCGI old = Current;
 		Current = null;
-		_room = null;
 		if (old == null || !IsInstanceValid(old))
 			return;
 		RemoveChild(old);
