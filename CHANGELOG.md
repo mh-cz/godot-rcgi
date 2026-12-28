@@ -2,6 +2,12 @@
 
 All changes to the RCGI addon, newest first.
 
+## 2026-12-28
+
+- **Fixed: objects that never quite come to rest kept the GI busy.** A physics body can tremble by a tiny amount for as long as the game runs. RCGI took that for level geometry that moves, and placed the probes around it anew several times per second. Now it follows an object only after some part of it has moved 1 mm. Slow movement is still followed, in steps of 1 mm.
+- **Much less memory traffic when probes are placed again.** RCGI copied the triangles of the whole level each time (more than 100 MB in a big level), and the garbage collector stopped the game for it. Now it keeps one copy until a mesh is added or removed.
+- **Smoother frames in levels with many materials.** RCGI looked for edited materials all at once every 15 frames, a hitch of a few milliseconds. Now it checks a few materials each frame. Edits show up as fast as before.
+
 ## 2026-12-27
 
 - **Fixed: big frame rate drops while a door moves.** RCGI leaves very fast objects out of the GI. It measured the speed over too short a time, so a normal door could look too fast. It went out of the GI and back in again and again, and every time the light around it was calculated anew. Now the speed is measured over 0.1 seconds.

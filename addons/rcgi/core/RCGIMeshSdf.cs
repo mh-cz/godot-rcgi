@@ -1,7 +1,6 @@
 using Godot;
 using System;
 using System.Collections.Generic;
-using System.Runtime.InteropServices;
 
 /// Distance queries against the mesh pieces present at load (probe placement: RCGI.SceneDistance /
 /// DistanceBelow), on their bottom-level BVHs (RCGIMeshBlas). A frozen snapshot: arrays are never changed
@@ -39,11 +38,12 @@ public sealed class RCGIMeshSdf
 
 	public int Count => _inst.Length;
 
-	public RCGIMeshSdf(List<Instance> instances, byte[] nodes, byte[] tris)
+	/// The arrays are kept, not copied: they must not be changed afterwards.
+	public RCGIMeshSdf(List<Instance> instances, float[] nodes, float[] tris)
 	{
 		_inst = instances.ToArray();
-		_nodes = MemoryMarshal.Cast<byte, float>(nodes).ToArray();
-		_tris = MemoryMarshal.Cast<byte, float>(tris).ToArray();
+		_nodes = nodes;
+		_tris = tris;
 		Vector3 min = Vector3.Inf, max = -Vector3.Inf;
 		foreach (Instance i in _inst)
 		{

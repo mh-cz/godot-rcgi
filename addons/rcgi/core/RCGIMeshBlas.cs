@@ -775,15 +775,14 @@ public sealed class RCGIMeshBlas
 	/// empty (its triangles' area under 40% of half its surface), up to 16 parts: a long or bent glowing
 	/// mesh then lights from where it is instead of from one box around all of it. `tris` = the shared
 	/// triangle buffer this BVH's TriBase refers to.
-	public (Vector3 Lo, Vector3 Hi, float Area)[] EmitterParts(byte[] tris)
+	public (Vector3 Lo, Vector3 Hi, float Area)[] EmitterParts(ReadOnlySpan<byte> tris)
 	{
 		if (Parts != null)
 			return Parts;
 		var items = new List<(Vector3 C, Vector3 Lo, Vector3 Hi, float A)>(TriCount);
-		ReadOnlySpan<byte> all = tris;
-		for (int k = 0; k < TriCount && (TriBase + k + 1) * TriangleStride <= all.Length; k++)
+		for (int k = 0; k < TriCount && (TriBase + k + 1) * TriangleStride <= tris.Length; k++)
 		{
-			ReadOnlySpan<byte> s = all.Slice((TriBase + k) * TriangleStride, TriangleStride);
+			ReadOnlySpan<byte> s = tris.Slice((TriBase + k) * TriangleStride, TriangleStride);
 			Vector3 a = Read3(s), e1 = Read3(s.Slice(16)), e2 = Read3(s.Slice(32));
 			Vector3 b = a + e1, c = a + e2;
 			items.Add(((a + b + c) / 3f, a.Min(b).Min(c), a.Max(b).Max(c), 0.5f * e1.Cross(e2).Length()));

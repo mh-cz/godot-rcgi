@@ -338,15 +338,15 @@ public partial class RCGI
 			? BaseMaterial3D.CullModeEnum.Disabled : BaseMaterial3D.CullModeEnum.Back;
 	}
 
-	/// Every 15 frames (PollMaterialEdits, before it compares signatures): custom materials whose code or
-	/// values changed update their injected copy and their stand-in (whose new signature then re-traces them);
-	/// engine-generated ones whose values changed get them copied (their code: PumpNativeShaders).
-	private void SyncMaterialValues()
+	/// Before PollMaterialEdits compares a material's signature: a custom material whose code or values
+	/// changed updates its injected copy and its stand-in `src` (whose new signature then re-traces it); an
+	/// engine-generated one whose values changed gets them copied (its code: PumpNativeShaders).
+	private void SyncMaterialValues(BaseMaterial3D src)
 	{
-		foreach (var (standIn, info) in _custom)
+		if (!_converted.TryGetValue(src, out ShaderMaterial sm))
+			return;
+		if (_custom.TryGetValue(src, out CustomInfo info) && IsInstanceValid(info.User))
 		{
-			if (!IsInstanceValid(info.User) || !_converted.TryGetValue(standIn, out ShaderMaterial sm))
-				continue;
 			string code = info.User.Shader?.Code;
 			if (code != null && code != info.Code)
 			{
@@ -367,12 +367,11 @@ public partial class RCGI
 					CopyCustomParams(sm, info);
 				else
 					info.Values = Array.ConvertAll(info.Params, n => info.User.GetShaderParameter(n).Obj);
-				UpdateStandIn(standIn, info);
+				UpdateStandIn(src, info);
 			}
 		}
-		foreach (var (src, info) in _native)
-			if (IsInstanceValid(src) && _converted.TryGetValue(src, out ShaderMaterial sm) && NativeValuesChanged(src, info))
-				CopyNativeParams(sm, src, info);
+		if (_native.TryGetValue(src, out NativeInfo native) && IsInstanceValid(src) && NativeValuesChanged(src, native))
+			CopyNativeParams(sm, src, native);
 	}
 
 	// ---------------------------------------------------------------- injection

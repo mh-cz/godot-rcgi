@@ -1733,7 +1733,8 @@ public partial class RCGIManager : Node
 				// Static geometry moved / came / went / changed glow: probe placement around it is stale.
 				if (isBox || meshes[m].Skeleton == null)
 				{
-					bool placementChange = !_prevAlive[k] || _prevNode[k] != node || xf != _prevBoxTransform[k]
+					bool placementChange = !_prevAlive[k] || _prevNode[k] != node
+						|| (xf != _prevBoxTransform[k] && !xf.IsEqualApprox(_prevBoxTransform[k]))
 						|| Glows(emission) != Glows(_prevBoxEmission[k]) || transparent != _prevTransparent[k];
 					if (placementChange)
 					{

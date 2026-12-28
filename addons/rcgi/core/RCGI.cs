@@ -991,7 +991,8 @@ public partial class RCGI : Node
 				emissiveBounds.Add(new Aabb(elo, ehi - elo));
 			}
 		}
-		byte[] tris = _triangleList.ToArray();
+		SyncSdfMeshData();
+		ReadOnlySpan<byte> tris = System.Runtime.InteropServices.MemoryMarshal.AsBytes(_sdfTris.AsSpan());
 		for (int mi = 0; mi < _meshes.Count; mi++)
 		{
 			MeshSource m = _meshes[mi];
@@ -1037,6 +1038,28 @@ public partial class RCGI : Node
 		_staticSignature = null;
 	}
 
+	// The meshes' BVH nodes and triangles as the distance field reads them, shared by every one built until
+	// the meshes change (_blasEdits): a level's are 100 MB and more, too much to copy for each re-place.
+	private float[] _sdfNodes = [], _sdfTris = [];
+	private int _sdfEdits = -1;
+	private readonly object _sdfMeshLock = new();
+
+	/// New arrays when the meshes changed (a background layout may be reading the old ones).
+	private void SyncSdfMeshData()
+	{
+		lock (_sdfMeshLock)
+		{
+			int edits = _blasEdits;
+			if (_sdfEdits == edits)
+				return;
+			_sdfNodes = Floats(_blasNodeList);
+			_sdfTris = Floats(_triangleList);
+			_sdfEdits = edits;
+		}
+		static float[] Floats(List<byte> bytes) => System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(
+			System.Runtime.InteropServices.CollectionsMarshal.AsSpan(bytes)).ToArray();
+	}
+
 	/// The mesh distance field from the lists RefreshPlacementGeometry(buildSdf: false) read: the costly
 	/// part, which needs no scene tree access (a GI re-place builds it on its background task).
 	public void BuildPlacementSdf() => RebuildMeshSdf(Vector3.Zero);
@@ -1066,7 +1089,8 @@ public partial class RCGI : Node
 				Group = group,
 			});
 		}
-		_meshSdf = new RCGIMeshSdf(instances, _blasNodeList.ToArray(), _triangleList.ToArray());
+		SyncSdfMeshData();
+		_meshSdf = new RCGIMeshSdf(instances, _sdfNodes, _sdfTris);
 		if (_meshSdf.Count > 0 && !_meshSdfReported)
 		{
 			_meshSdfReported = true;
@@ -2971,7 +2995,11 @@ public partial class RCGI : Node
 	// ---------------------------------------------------------------- material edits
 
 	private readonly Dictionary<BaseMaterial3D, string> _materialSigs = [];
-	private int _materialPollFrame;
+	// PollMaterialEdits' round: the materials it looks at, and how far it got.
+	private readonly List<BaseMaterial3D> _materialRound = [];
+	private int _materialRoundAt;
+	/// Frames one round over all materials takes: how late an edit is seen at most.
+	private const int MaterialPollFrames = 15;
 
 	/// Everything of a source material that its GI material or its traced colours depend on.
 	private static string MaterialSignature(BaseMaterial3D m) =>
@@ -2979,18 +3007,27 @@ public partial class RCGI : Node
 		$"{m.EmissionEnergyMultiplier}|{m.Roughness}|{m.Metallic}|{m.NormalEnabled}|{m.NormalTexture?.GetInstanceId()}|{m.NormalScale}|" +
 		$"{m.Uv1Scale}|{m.Uv1Offset}|{m.Uv1Triplanar}|{m.Uv1WorldTriplanar}|{m.Uv1TriplanarSharpness}|{m.AlphaScissorThreshold}";
 
-	/// Every 15 frames: source materials edited since they were converted (inspector, scripts) update
+	/// A share of the materials each frame, all of them within MaterialPollFrames (all at once was a hitch of
+	/// milliseconds): source materials edited since they were converted (inspector, scripts) update
 	/// their GI material and the traced colours / transparency of everything using them; the GI then
 	/// relights (or, for glass, re-traces) around those objects.
 	private void PollMaterialEdits()
 	{
-		if (++_materialPollFrame % 15 != 0)
-			return;
-		SyncMaterialValues();
+		if (_materialRoundAt >= _materialRound.Count)
+		{
+			_materialRound.Clear();
+			_materialRound.AddRange(_materialSigs.Keys);
+			_materialRoundAt = 0;
+		}
+		int end = Math.Min(_materialRoundAt + (_materialRound.Count + MaterialPollFrames - 1) / MaterialPollFrames, _materialRound.Count);
 		List<BaseMaterial3D> changed = null;
-		foreach (var (src, sig) in _materialSigs)
-			if (IsInstanceValid(src) && MaterialSignature(src) != sig)
+		for (; _materialRoundAt < end; _materialRoundAt++)
+		{
+			BaseMaterial3D src = _materialRound[_materialRoundAt];
+			SyncMaterialValues(src);
+			if (IsInstanceValid(src) && MaterialSignature(src) != _materialSigs[src])
 				(changed ??= []).Add(src);
+		}
 		if (changed == null)
 			return;
 		_soundSlots = []; // what sound takes them for may have changed too
@@ -3397,7 +3434,13 @@ public partial class RCGI : Node
 		}
 	}
 
-	private void PublishBlas() => _blasDirty = true; // applied by the next RefreshGeometry
+	private void PublishBlas()
+	{
+		_blasDirty = true; // applied by the next RefreshGeometry
+		_blasEdits++;
+	}
+
+	private int _blasEdits; // changes to _blasNodeList / _triangleList
 
 	/// Drops the cached BVHs no live piece uses (removed meshes) and packs the rest to the front of the
 	/// buffers. Moved BVHs only change NodeBase / TriBase: node skip indices and hit ids are relative to
@@ -4312,6 +4355,8 @@ public partial class RCGI : Node
 				{
 					Transform3D xf = b.Node.GlobalTransform;
 					visible = b.Node.IsVisibleInTree();
+					if (!all && Trembles(xf, _boxXf[i], Vector3.Zero, b.Size * 0.5f))
+						xf = _boxXf[i];
 					bool changed = all || xf != _boxXf[i] || visible != _primVisible[i];
 					_boxIdle[i] = changed ? 0 : Math.Min(_boxIdle[i] + 1, BoxHotFrames);
 					_boxXf[i] = xf;
@@ -4447,6 +4492,23 @@ public partial class RCGI : Node
 	private bool[] _meshXfFresh = [];
 	private ulong _meshXfFrame = ulong.MaxValue;
 
+	/// How far (metres) any point of a rigid object may be from where the GI has it before the GI moves it.
+	/// A physics body that never quite comes to rest trembles by a fraction of this for good; followed, it
+	/// re-traced and re-placed the probes around it several times a second.
+	private const float TrembleDistance = 0.001f;
+
+	/// `xf` is within TrembleDistance of `held` (where the GI has the object) for a box at `center` with
+	/// half size `half` in its space. Against the held transform, not the last frame's: slow movement adds up
+	/// and is followed in steps.
+	private static bool Trembles(in Transform3D xf, in Transform3D held, Vector3 center, Vector3 half)
+	{
+		if (xf == held)
+			return true;
+		Vector3 x = xf.Basis.X - held.Basis.X, y = xf.Basis.Y - held.Basis.Y, z = xf.Basis.Z - held.Basis.Z;
+		Vector3 middle = xf.Origin - held.Origin + x * center.X + y * center.Y + z * center.Z;
+		return middle.Length() + x.Length() * half.X + y.Length() * half.Y + z.Length() * half.Z < TrembleDistance;
+	}
+
 	/// Once per frame: rigid meshes every frame, skinned pieces every SkinnedUpdateInterval frames (bone
 	/// poses read once here instead of by every user).
 	private void RefreshMeshTransforms()
@@ -4527,6 +4589,8 @@ public partial class RCGI : Node
 			}
 			else if (skinned)
 				xf *= BonePose(m.Skeleton, m.Bone); // as drawn, SkeletonModifier3Ds included
+			if (fresh && !skinned && Trembles(xf, _meshXf[i], (m.Blas.Lo + m.Blas.Hi) * 0.5f, (m.Blas.Hi - m.Blas.Lo) * 0.5f))
+				xf = _meshXf[i];
 			_meshIdle[i] = fresh && xf == _meshXf[i] ? Math.Min(_meshIdle[i] + 1, BoxHotFrames) : 0;
 			_meshXf[i] = xf;
 		}
