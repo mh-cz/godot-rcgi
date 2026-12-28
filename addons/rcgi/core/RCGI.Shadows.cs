@@ -299,11 +299,16 @@ public partial class RCGI
 		_lampScanRoot = root;
 		_lampScanNodes = nodes;
 		var lamps = new List<Light3D>();
-		if (root != null)
+		var roots = new List<Node> { root };
+		if (ShadowLampsPath.IsEmpty)
+			roots.AddRange(SharedNodes());
+		foreach (Node from in roots)
 		{
-			if (root is OmniLight3D or SpotLight3D)
-				lamps.Add((Light3D)root);
-			foreach (Node n in root.FindChildren("*", "Light3D", true, false))
+			if (from == null)
+				continue;
+			if (from is OmniLight3D or SpotLight3D)
+				lamps.Add((Light3D)from);
+			foreach (Node n in from.FindChildren("*", "Light3D", true, false))
 				if (n is OmniLight3D or SpotLight3D)
 					lamps.Add((Light3D)n);
 		}

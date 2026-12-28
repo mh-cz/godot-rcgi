@@ -51,8 +51,10 @@ own volumes go under a Node3D called `RCGIVolumes` in the level: RCGI finds it b
 3D toolbar makes it. Volumes elsewhere in the level are used as well. An `RCGIVolumes` node with no volume in it gives a
 warning. A second RCGI stays off, with a warning.
 - The autoload has to be named `RCGIRooms`, or the editor doesn't find it.
-- Only levels directly under the tree's root are noticed, as with `ChangeSceneToFile`. A level added inside a main scene that
-  stays is not: for that, keep one RCGI in the main scene.
+- Levels are noticed directly under the tree's root, as with `ChangeSceneToFile`, and directly under a main scene there (not
+  deeper). With two of them loaded, the GI is in the one that came last. What else is directly
+  under the main scene (the player, a WorldEnvironment) belongs to the level that is on: traced, and its lamps light the GI.
+  Every level that goes in there has to be in *Rooms* (*On* or not), or it is taken for such a thing.
 
 Editing volumes in the 3D view (plugin enabled):
 - click a volume's box to select it; the **Show RCGI Volumes** toggle in the 3D toolbar hides all volumes

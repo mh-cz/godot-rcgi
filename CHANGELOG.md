@@ -4,6 +4,7 @@ All changes to the RCGI addon, newest first.
 
 ## 2026-12-28
 
+- **New: RCGIRooms works with a main scene that stays.** Put your levels directly under its top node. Before, RCGI only noticed levels directly under the root of the scene tree. The other things you keep in the main scene, like the player, are part of the GI too, and their lamps light it. Add every level you put there to **Rooms**, also the ones with RCGI off.
 - **Changed: Volume Setup is now a checkbox, Camera Volume.** The old list looked as if you had to choose between the camera volume and your own volumes. They always worked together. Your scenes keep their setting.
 - **New setting Camera Volume Priority**: which volume is used where the camera volume and your own volumes overlap. -100 = your volumes (default, as before). Higher than the priority of your volume = the camera volume.
 - **Moved: the Generate GI volumes button is now in the toolbar of the 3D view**, and its new name is **Generate RCGI volumes**. It also works in a level without an RCGI node.

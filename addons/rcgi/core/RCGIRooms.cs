@@ -1,8 +1,8 @@
 using Godot;
 
 /// One RCGI for the whole game, as an autoload: a scene with this node on top, the RCGI under it, and the list of rooms it
-/// runs in. When a room (a scene directly under the tree's root) is ready the RCGI starts for it, when the room leaves it
-/// is gone, before the room's own nodes are. A room that isn't listed, or not On, has none.
+/// runs in. When a room (a scene directly under the tree's root, or under a main scene there) is ready the RCGI starts for it,
+/// when the room leaves it is gone, before the room's own nodes are. A room that isn't listed, or not On, has none.
 ///
 /// The RCGI under this node only holds the settings: each room gets a new one made from it, so nothing of
 /// the last room is left in it. There is never more than one.
@@ -54,13 +54,24 @@ public partial class RCGIRooms : Node
 
 	private void OnRoomEntered(Node node)
 	{
-		if (node.SceneFilePath.Length == 0 || Listed(RoomName(node)) is not { On: true })
+		if (node.SceneFilePath.Length == 0)
 			return;
+		if (Listed(RoomName(node)) is not { On: true })
+		{
+			// Not a room, but it may be a main scene with rooms in it, now or later. (Its children enter after this.)
+			Callable entered = new(this, MethodName.OnRoomEntered);
+			if (node.GetParent() == GetTree().Root && Listed(RoomName(node)) == null && !node.IsConnected(Node.SignalName.ChildEnteredTree, entered))
+				node.Connect(Node.SignalName.ChildEnteredTree, entered);
+			return;
+		}
 		if (node.IsNodeReady())
 			Start(node);
 		else // (once everything in it is in place)
 			node.Connect(Node.SignalName.Ready, Callable.From(() => Start(node)), (uint)ConnectFlags.OneShot);
 	}
+
+	/// Whether a node is one of the listed rooms, on or off.
+	public bool IsRoom(Node node) => node.SceneFilePath.Length > 0 && Listed(RoomName(node)) != null;
 
 	private RCGIRoom Listed(string name)
 	{

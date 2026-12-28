@@ -1243,9 +1243,9 @@ public partial class RCGI : Node
 		// Empty paths: the level is this node's parent, the sun and environment the first ones found.
 		_level = LevelPath.IsEmpty ? Room ?? GetParent() : PathBase.GetNodeOrNull(LevelPath);
 		Sun = !SunPath.IsEmpty ? PathBase.GetNodeOrNull<DirectionalLight3D>(SunPath)
-			: FindFirst<DirectionalLight3D>(_level) ?? FindFirst<DirectionalLight3D>(SearchRoot);
+			: FindFirst<DirectionalLight3D>(_level) ?? FindFirst<DirectionalLight3D>();
 		WorldEnvironment env = !WorldEnvironmentPath.IsEmpty ? PathBase.GetNodeOrNull<WorldEnvironment>(WorldEnvironmentPath)
-			: FindFirst<WorldEnvironment>(SearchRoot);
+			: FindFirst<WorldEnvironment>();
 		Environment = env?.Environment ?? GetViewport()?.World3D?.Environment;
 		if (_level == null)
 			GD.PushWarning($"GI: level node '{LevelPath}' not found; only nodes in the \"{RCGISN.rcgi}\" group are traced.");
@@ -1294,9 +1294,10 @@ public partial class RCGI : Node
 	/// The scene has been collected: its lights, volumes and the GI itself.
 	private void StartGi()
 	{
-		foreach (Node n in (SearchRoot ?? GetTree().Root).FindChildren("*", "", true, false))
-			if (n is OmniLight3D or SpotLight3D && !_localLights.Contains((Light3D)n))
-				_localLights.Add((Light3D)n);
+		foreach (Node root in SearchRoots())
+			foreach (Node n in root.FindChildren("*", "", true, false).Prepend(root))
+				if (n is OmniLight3D or SpotLight3D && !_localLights.Contains((Light3D)n))
+					_localLights.Add((Light3D)n);
 		foreach (Node n in GetTree().Root.FindChildren("*", "Viewport", true, false))
 			_subViewports.Add((Viewport)n);
 		SetMaterialParam(RCGISN.rcgi_mode, EffectiveMode);
@@ -1490,8 +1491,9 @@ public partial class RCGI : Node
 		return found;
 	}
 
-	/// An RCGI made for a room (RCGIRooms) uses that room's volumes and the ones it made itself; one in a level all there are.
-	public bool Uses(RCGIVolume v) => Room == null || Room.IsAncestorOf(v) || IsAncestorOf(v);
+	/// An RCGI made for a room (RCGIRooms) uses that room's volumes, the ones it made itself and any next to the room in the
+	/// main scene; one in a level all there are.
+	public bool Uses(RCGIVolume v) => Room == null || Room.IsAncestorOf(v) || IsAncestorOf(v) || InShared(v);
 
 	/// Says which of the level's volumes were found, and points out a volumes node with none in it.
 	private void CheckVolumes()
@@ -1726,6 +1728,15 @@ public partial class RCGI : Node
 			if (VolumeBounds(c) is Aabb cb)
 				b = b?.Merge(cb) ?? cb;
 		return b;
+	}
+
+	/// The first one in the level, else next to it in the main scene.
+	private T FindFirst<T>() where T : Node
+	{
+		foreach (Node root in SearchRoots())
+			if (FindFirst<T>(root) is T found)
+				return found;
+		return null;
 	}
 
 	private static T FindFirst<T>(Node root) where T : Node
@@ -2044,6 +2055,38 @@ public partial class RCGI : Node
 	/// Null for an RCGI that is in the level itself.
 	public Node Room { get; set; }
 	private Node PathBase => Room ?? this;
+
+	/// The scene the room is in, when it isn't directly under the tree's root (a main scene that levels are loaded into).
+	private Node MainScene => Room != null && !Engine.IsEditorHint() && Room.IsInsideTree() && Room.GetParent() is Node p && p != GetTree().Root ? p : null;
+
+	/// What is in that scene next to the room and isn't a room too, like the player: it belongs to the room that is on.
+	private IEnumerable<Node> SharedNodes()
+	{
+		if (MainScene is Node main)
+			foreach (Node child in main.GetChildren())
+				if (IsShared(child, main))
+					yield return child;
+	}
+
+	private bool IsShared(Node child, Node main) => child != Room && child.GetParent() == main && (GetParent() as RCGIRooms)?.IsRoom(child) != true;
+
+	/// Whether a node is one of them or under one.
+	private bool InShared(Node node)
+	{
+		if (MainScene is not Node main)
+			return false;
+		while (node != null && node.GetParent() != main)
+			node = node.GetParent();
+		return node != null && IsShared(node, main);
+	}
+
+	/// Where lights, sun and environment are looked for: SearchRoot, then what the main scene shares with the room.
+	private IEnumerable<Node> SearchRoots()
+	{
+		yield return SearchRoot ?? GetTree().Root;
+		foreach (Node shared in SharedNodes())
+			yield return shared;
+	}
 
 	/// The RCGI the game runs with: one at a time (a second one stays off). Null in the editor.
 	public static RCGI Running { get; private set; }
@@ -2397,7 +2440,7 @@ public partial class RCGI : Node
 			return;
 		Node root = SearchRoot ?? GetTree().Root;
 		foreach (Light3D l in _pendingLights)
-			if (IsInstanceValid(l) && l.IsInsideTree() && (root == l || root.IsAncestorOf(l)) && !_localLights.Contains(l))
+			if (IsInstanceValid(l) && l.IsInsideTree() && (root == l || root.IsAncestorOf(l) || InShared(l)) && !_localLights.Contains(l))
 				_localLights.Add(l);
 		_pendingLights.Clear();
 	}
@@ -2692,7 +2735,7 @@ public partial class RCGI : Node
 		Node owner = cam;
 		Compositor comp = cam.Compositor;
 		bool created = false;
-		if (comp == null && !_isPreview && FindFirst<WorldEnvironment>(SearchRoot) is WorldEnvironment we && we.Compositor != null)
+		if (comp == null && !_isPreview && FindFirst<WorldEnvironment>() is WorldEnvironment we && we.Compositor != null)
 		{
 			owner = we;
 			comp = we.Compositor;
@@ -3022,7 +3065,7 @@ public partial class RCGI : Node
 				return false;
 			inGroup |= n.IsInGroup(RCGISN.rcgi);
 		}
-		return inGroup || (_level != null && _level.IsAncestorOf(mi));
+		return inGroup || (_level != null && _level.IsAncestorOf(mi)) || InShared(mi);
 	}
 
 	/// The material a surface really uses, seen through our own conversion (a node that left and came

@@ -163,6 +163,13 @@ public partial class RCGI
 		if (_level != null)
 			foreach (Node n in _level.FindChildren("*", "MeshInstance3D", true, false))
 				yield return ((MeshInstance3D)n, false);
+		foreach (Node shared in SharedNodes())
+		{
+			if (shared is MeshInstance3D sharedMesh)
+				yield return (sharedMesh, false);
+			foreach (Node n in shared.FindChildren("*", "MeshInstance3D", true, false))
+				yield return ((MeshInstance3D)n, false);
+		}
 		foreach (Node root in GetTree().GetNodesInGroup(RCGISN.rcgi))
 		{
 			if (root is MeshInstance3D rootMesh)
@@ -176,6 +183,7 @@ public partial class RCGI
 	{
 		var found = new List<GeometryInstance3D>();
 		var roots = new List<Node> { _level };
+		roots.AddRange(SharedNodes());
 		roots.AddRange(GetTree().GetNodesInGroup(RCGISN.rcgi));
 		foreach (Node root in roots)
 		{
