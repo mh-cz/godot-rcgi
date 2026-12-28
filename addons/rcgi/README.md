@@ -36,17 +36,18 @@ music stops, and at the camera for a moment on a clap (left mouse).
    *Advanced* (probe layout, settling, leak prevention), *Debug* - and the inspector tooltips explain each.
    *Shadows* tunes Godot's own shadows (atlas, filtering, per-lamp overrides, how many lamps cast them);
    the GI doesn't use them.
-4. Optional, for denser probes where it matters: press **Generate GI volumes** in the 3D toolbar, next to
-   **RCGI preview**. It creates one RCGIVolume per room (each child of the level with geometry) under the level's
-   `RCGIVolumes` node (without one: under the RCGI in the level, or a new `RCGIVolumes` node), sized to the room and spaced for the Quality's probe budget, with smaller rooms (corridors) winning at doorways. Edit or
-   add volumes freely; Ctrl+Z undoes the generation.
+4. Optional, for denser probes where it matters: press **Generate RCGI volumes** in the 3D toolbar, left of
+   **Show RCGI Volumes**. It creates one RCGIVolume per room (each child of the level with geometry) under the level's
+   `RCGIVolumes` node (without one: under the RCGI in the level, or a new `RCGIVolumes` node), sized to the room
+   and spaced for the Quality's probe budget, with smaller rooms (corridors) winning at doorways. Edit or add volumes freely;
+   Ctrl+Z undoes the generation.
 
 One RCGI for a game with several levels: instead of a node in each, make a scene with an **RCGIRooms** node on top and an
 **RCGI** under it, and add it as an autoload named `RCGIRooms`. The RCGI there holds the settings, *Rooms* lists the levels it
 runs in by the file name of their scenes, with *On* and the *Settings* that are different there (name of the setting -> value).
 The GI starts when such a level is ready and is gone when it leaves; levels that aren't listed have none. In the editor an open
 level gets those settings too (also for the **RCGI preview**), read again when the autoload's scene is saved. The level's
-own volumes go under a Node3D called `RCGIVolumes` in the level: RCGI finds it by that name, and **Generate GI volumes** in the
+own volumes go under a Node3D called `RCGIVolumes` in the level: RCGI finds it by that name, and **Generate RCGI volumes** in the
 3D toolbar makes it. Volumes elsewhere in the level are used as well. An `RCGIVolumes` node with no volume in it gives a
 warning. A second RCGI stays off, with a warning.
 - The autoload has to be named `RCGIRooms`, or the editor doesn't find it.
@@ -54,7 +55,7 @@ warning. A second RCGI stays off, with a warning.
   stays is not: for that, keep one RCGI in the main scene.
 
 Editing volumes in the 3D view (plugin enabled):
-- click a volume's box to select it; the **RCGI Volumes** toggle in the 3D toolbar hides all volumes
+- click a volume's box to select it; the **Show RCGI Volumes** toggle in the 3D toolbar hides all volumes
   (outlines, probe dots, clicks) except the selected one - select others in the scene tree;
 - a selected volume shows tinted faces and six dots: drag a dot to move that face, the opposite face
   stays; hold **Ctrl** to snap the face to 0.25 m. Ctrl+Z undoes.
@@ -124,7 +125,7 @@ Building the level:
 
 Where there is GI (RCGI's **Volumes** group). All of these work together; where they overlap, a placed volume wins, then Camera Volume, then Level Volume
 (change that with **Camera Volume Priority**):
-- **RCGIVolume** nodes you place (**Generate GI volumes** makes one per room): always used, whatever else is on. On their
+- **RCGIVolume** nodes you place (**Generate RCGI volumes** makes one per room): always used, whatever else is on. On their
   own: indoor levels.
 - **Camera Volume**: nested volumes that follow the camera (**Camera Volume Levels**, each twice the size and spacing of
   the one inside), scrolling in place. GI everywhere, also in open areas and big worlds; placed volumes add finer probes

@@ -6,7 +6,8 @@ All changes to the RCGI addon, newest first.
 
 - **Changed: Volume Setup is now a checkbox, Camera Volume.** The old list looked as if you had to choose between the camera volume and your own volumes. They always worked together. Your scenes keep their setting.
 - **New setting Camera Volume Priority**: which volume is used where the camera volume and your own volumes overlap. -100 = your volumes (default, as before). Higher than the priority of your volume = the camera volume.
-- **Moved: the Generate GI volumes button is now in the toolbar of the 3D view**, next to **RCGI preview**. It also works in a level without an RCGI node.
+- **Moved: the Generate GI volumes button is now in the toolbar of the 3D view**, and its new name is **Generate RCGI volumes**. It also works in a level without an RCGI node.
+- **Renamed: the RCGI Volumes button in the same toolbar is now Show RCGI Volumes.**
 - **New: RCGI looks for a node with the name `RCGIVolumes` in your level.** Keep your volumes there. An empty one gives a warning. With RCGIRooms, RCGI uses only the volumes of the level that is open.
 - **New: levels can load without a long freeze.** RCGI did all its work for a new level in one go. Set **Load Budget** (Performance) to spread it over many frames: it is the time in milliseconds RCGI may use per frame. There is no GI until it is done (`RCGI.LoadingScene` is null again), so keep a loading screen up and pause your game yourself. 0 = everything at once, as before (default).
 - **New setting Add Budget**: the same for meshes you add while the game runs. 0 = no limit (default).

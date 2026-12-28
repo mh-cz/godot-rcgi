@@ -82,7 +82,7 @@ Both parts work in C# projects only.
 
 | Your level | What to do |
 |------------|------------|
-| **Rooms and corridors** (indoor) | Click **Generate GI volumes** in the toolbar of the 3D view, next to **RCGI preview**. RCGI makes one volume (box) for every room. This gives more detail. To change the size of a box, drag its sides in the 3D view. Hold <kbd>Ctrl</kbd> to snap. |
+| **Rooms and corridors** (indoor) | Click **Generate RCGI volumes** in the toolbar of the 3D view, left of **Show RCGI Volumes**. RCGI makes one volume (box) for every room. This gives more detail. To change the size of a box, drag its sides in the 3D view. Hold <kbd>Ctrl</kbd> to snap. |
 | **Big open world**, or you do not want to set anything up | Turn on **Camera Volume**. The GI moves with the camera. It stays fast in a world of any size. |
 | **Both**: a big level with some important rooms | Turn on **Camera Volume** and place volumes in those rooms too. |
 
@@ -103,7 +103,7 @@ If the priority is the same, RCGI uses the volume with more detail (smaller **Pr
 
 ### Where to put your volumes
 
-Keep the volumes of a level under a `Node3D` with the name `RCGIVolumes`. **Generate GI volumes** makes this node for you if your level has no RCGI node. If you press the button again, it replaces the volumes that are there. <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings the old ones back.
+Keep the volumes of a level under a `Node3D` with the name `RCGIVolumes`. **Generate RCGI volumes** makes this node for you if your level has no RCGI node. If you press the button again, it replaces the volumes that are there. <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings the old ones back.
 
 RCGI also uses volumes in other places of the level. If the `RCGIVolumes` node is empty, you get a warning.
 

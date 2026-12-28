@@ -620,7 +620,7 @@ public partial class RCGI : Node
 	/// Higher = the light far from a door follows it sooner, and the frame rate drops more while it moves.
 	[Export(PropertyHint.Range, "10000,2000000,10000,or_greater")] public int MovingObjectRayBudget = 300_000;
 	[Export(PropertyHint.Range, "10000,2000000,10000,or_greater")] public int MovingObjectMergeBudget = 300_000;
-	/// Level-0 probes "Generate GI volumes" aims for (over all the rooms it makes);
+	/// Level-0 probes "Generate RCGI volumes" aims for (over all the rooms it makes);
 	/// probe spacing follows from the volume (never below 0.25 m). Set by Quality.
 	[Export(PropertyHint.Range, "5000,500000,5000,or_greater")] public int AutoProbeBudget = 60000;
 	/// Most mesh triangles traced at once (all mesh surfaces in use, ~112 bytes of GPU memory each with
@@ -1578,7 +1578,7 @@ public partial class RCGI : Node
 	}
 
 #if TOOLS
-	/// "Generate GI volumes" (RCGIPlugin's button in the 3D toolbar): one RCGIVolume per room of the open level - each child of
+	/// "Generate RCGI volumes" (RCGIPlugin's button in the 3D toolbar): one RCGIVolume per room of the open level - each child of
 	/// it that has geometry (descending through single-child wrappers) gets a volume fitted to its meshes, probe spacing
 	/// for this RCGI's AutoProbeBudget, smaller rooms (corridors, ducts) taking priority where they overlap. They go under
 	/// the level's "RCGIVolumes" node, or under an RCGI in the level, or a new "RCGIVolumes" node, replacing the ones
@@ -1607,7 +1607,7 @@ public partial class RCGI : Node
 		// The volumes are the children of `into`: the previous ones (saved with the scene - not the ones
 		// Camera / Level Volume generate at runtime, which have no owner) are replaced.
 		EditorUndoRedoManager ur = EditorInterface.Singleton.GetEditorUndoRedo();
-		ur.CreateAction("Generate GI volumes", UndoRedo.MergeMode.Disable, sceneRoot);
+		ur.CreateAction("Generate RCGI volumes", UndoRedo.MergeMode.Disable, sceneRoot);
 		if (isNew)
 		{
 			ur.AddDoMethod(sceneRoot, Node.MethodName.AddChild, into, true);
@@ -1648,7 +1648,7 @@ public partial class RCGI : Node
 	}
 #endif
 
-	/// The volumes "Generate GI volumes" creates: one per room (child of the level with static geometry,
+	/// The volumes "Generate RCGI volumes" creates: one per room (child of the level with static geometry,
 	/// looking through a lone wrapper node), largest first (priority = index + 1), and their probe spacing.
 	public List<(string Name, Aabb Box)> PlanVolumes(Node level, out float spacing, out float total)
 	{

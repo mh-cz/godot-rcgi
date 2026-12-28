@@ -3,8 +3,8 @@ using Godot;
 
 /// Registers the export plugin that puts the compute shader sources into exports (RCGIExportPlugin: required
 /// for GI in an exported game), the RCGIVolume gizmo (Project Settings > Plugins > "Radiance Cascades GI") and two toggles in
-/// the 3D viewport toolbar: "RCGI Volumes" (click volume faces to select them, or not) and "RCGI preview"
-/// (run the GI in the editor viewport; see RCGI's editor preview). Next to them a button, "Generate GI volumes".
+/// the 3D viewport toolbar: "Show RCGI Volumes" (click volume faces to select them, or not) and "RCGI preview"
+/// (run the GI in the editor viewport; see RCGI's editor preview). Left of them a button, "Generate RCGI volumes".
 [Tool]
 public partial class RCGIPlugin : EditorPlugin
 {
@@ -21,9 +21,19 @@ public partial class RCGIPlugin : EditorPlugin
 		AddExportPlugin(_export); // the compute shader sources, which exports would leave out
 		_sliders = new RCGISliderInspector();
 		AddInspectorPlugin(_sliders); // whole-number settings as sliders
+		_generate = new Button
+		{
+			Text = "Generate RCGI volumes",
+			Flat = true,
+			TooltipText = "Make one RCGIVolume per room of the open level (each child of it with geometry), under its\n" +
+				"RCGIVolumes node (made if there is none). Replaces the volumes there; Ctrl+Z brings them back.\n" +
+				"The level needs no RCGI node.",
+		};
+		_generate.Connect(BaseButton.SignalName.Pressed, new Callable(this, MethodName.OnGenerate));
+		AddControlToContainer(CustomControlContainer.SpatialEditorMenu, _generate);
 		_pickToggle = new Button
 		{
-			Text = "RCGI Volumes",
+			Text = "Show RCGI Volumes",
 			ToggleMode = true,
 			ButtonPressed = RCGIVolume.EditorShowVolumes,
 			Flat = true,
@@ -43,16 +53,6 @@ public partial class RCGIPlugin : EditorPlugin
 		};
 		_previewToggle.Connect(BaseButton.SignalName.Toggled, new Callable(this, MethodName.OnPreviewToggled));
 		AddControlToContainer(CustomControlContainer.SpatialEditorMenu, _previewToggle);
-		_generate = new Button
-		{
-			Text = "Generate GI volumes",
-			Flat = true,
-			TooltipText = "Make one RCGIVolume per room of the open level (each child of it with geometry), under its\n" +
-				"RCGIVolumes node (made if there is none). Replaces the volumes there; Ctrl+Z brings them back.\n" +
-				"The level needs no RCGI node.",
-		};
-		_generate.Connect(BaseButton.SignalName.Pressed, new Callable(this, MethodName.OnGenerate));
-		AddControlToContainer(CustomControlContainer.SpatialEditorMenu, _generate);
 		// Before the editor reloads C# (after every build), stop previews and free their GPU resources:
 		// nothing of the old assembly may stay referenced. Static method, so no plugin instance is held.
 		System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(typeof(RCGI).Assembly)!.Unloading += OnAssemblyUnloading;
@@ -119,7 +119,7 @@ public partial class RCGIPlugin : EditorPlugin
 
 	private void OnSceneChanged(Node sceneRoot) => RefreshVolumes();
 
-	/// "Generate GI volumes": for the open level, with the settings of its RCGI (the hidden one of an RCGIRooms autoload too), or
+	/// "Generate RCGI volumes": for the open level, with the settings of its RCGI (the hidden one of an RCGIRooms autoload too), or
 	/// an RCGI's defaults if it has none.
 	private void OnGenerate()
 	{
@@ -141,7 +141,7 @@ public partial class RCGIPlugin : EditorPlugin
 			done != null ? EditorToaster.Severity.Info : EditorToaster.Severity.Warning);
 	}
 
-	/// "RCGI Volumes": draw volumes (and take clicks on them), or only the selected one.
+	/// "Show RCGI Volumes": draw volumes (and take clicks on them), or only the selected one.
 	private void OnPickToggled(bool on)
 	{
 		RCGIVolume.EditorShowVolumes = on;

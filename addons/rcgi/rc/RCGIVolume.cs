@@ -87,7 +87,7 @@ public partial class RCGIVolume : Node3D
 		}
 	}
 
-	/// Editor: whether volumes are drawn and clickable (RCGIPlugin's "RCGI Volumes" toggle). When off, only
+	/// Editor: whether volumes are drawn and clickable (RCGIPlugin's "Show RCGI Volumes" toggle). When off, only
 	/// the selected volume shows (outline, probe dots, handles); off by default. Kept on the main loop object so it
 	/// survives the C# reload after a build.
 	public static bool EditorShowVolumes
@@ -162,7 +162,7 @@ public partial class RCGIVolume : Node3D
 	}
 
 	/// Redraws the editor view (outline, probe dots, gizmo): after edits, selection changes and the
-	/// "RCGI Volumes" toggle (RCGIPlugin).
+	/// "Show RCGI Volumes" toggle (RCGIPlugin).
 	public void RefreshEditorView()
 	{
 		if (!Engine.IsEditorHint() || !IsInsideTree())

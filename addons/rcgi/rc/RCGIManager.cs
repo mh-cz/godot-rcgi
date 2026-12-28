@@ -553,7 +553,7 @@ public partial class RCGIManager : Node
 		if (_regions.Count == 0)
 		{
 			if (Layout == null)
-				GD.PushWarning("RC: no RCGIVolume in the scene, so no GI: place volumes (\"Generate GI volumes\" in the 3D " +
+				GD.PushWarning("RC: no RCGIVolume in the scene, so no GI: place volumes (\"Generate RCGI volumes\" in the 3D " +
 					"toolbar makes one per room), or tick Camera Volume or Level Volume.");
 			_layoutOk = false;
 			ApplyMode(); // the materials use the engine's ambient light
