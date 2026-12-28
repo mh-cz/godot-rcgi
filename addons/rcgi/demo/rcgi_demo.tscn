@@ -126,7 +126,7 @@ script = ExtResource("1_scene")
 
 [node name="RCGI" type="Node" parent="."]
 script = ExtResource("2_rcgi")
-VolumeSetup = 1
+CameraVolume = true
 
 [node name="WorldEnvironment" type="WorldEnvironment" parent="."]
 environment = SubResource("Env")

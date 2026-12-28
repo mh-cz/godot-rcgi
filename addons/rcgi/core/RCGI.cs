@@ -50,7 +50,7 @@ public partial class RCGI : Node
 	public enum ShadowAtlasSlots { Disabled, One, Four, Sixteen, SixtyFour, Slots256, Slots1024 }
 	public enum OmniShadowProjection { Keep, DualParaboloid, Cube }
 
-	private VolumeSetupMode _volumeSetup = VolumeSetupMode.RoomVolumes;
+	private bool _cameraVolume;
 	private bool _levelVolume;
 
 	/// Master switch for the global illumination (Radiance Cascades). Off = materials use the
@@ -118,32 +118,28 @@ public partial class RCGI : Node
 		}
 	}
 	[ExportGroup("Volumes")]
-	/// Where the GI's probes are (each choice shows its own options below; Load Distance and Level Volume
-	/// work with both):
-	/// - Room Volumes: the RCGIVolume nodes placed in the scene ("Generate GI volumes" makes one per
-	///   room). With none placed there is no GI (unless Level Volume is on).
-	///   Best for indoor levels.
-	/// - Camera Volumes: nested volumes around the camera, for open areas and big worlds - fine probes
-	///   close by, each next one twice the size and CameraVolumeSpacingScale x the spacing (CameraVolumeLevels): detail near the camera,
-	///   light from far away, at a fixed cost however big the world. They scroll with the camera in place
-	///   (only the strip of new ground is traced). Placed RCGIVolumes still add their detail where they
-	///   exist (they win over them).
+	/// Volumes around the camera, for GI everywhere with nothing to set up, at a fixed cost however big the world is.
+	/// Several nested ones: fine probes close by, each next one twice the size and CameraVolumeSpacingScale x the spacing
+	/// (CameraVolumeLevels). They scroll with the camera in place (only the strip of new ground is traced).
+	/// RCGIVolumes you place work with it on or off. With it on they win where they are: use them for finer probes in some
+	/// rooms. A coarse one wins as well, unless CameraVolumePriority is above its Priority.
+	/// With it off there is GI only in the placed volumes (and in the Level Volume).
 	[Export]
-	public VolumeSetupMode VolumeSetup
+	public bool CameraVolume
 	{
-		get => _volumeSetup;
+		get => _cameraVolume;
 		set
 		{
-			_volumeSetup = value;
+			_cameraVolume = value;
 			NotifyPropertyListChanged();
 		}
 	}
-	/// Editor: one RCGIVolume per room - each child of the level node that has geometry (descending through
-	/// single-child wrappers) gets a volume fitted to its meshes, probe spacing from Quality, smaller rooms
-	/// (corridors, ducts) taking priority where they overlap. They become children of this node, replacing
-	/// the previous ones; adjust them freely afterwards.
-	[ExportToolButton("Generate GI volumes")]
-	public Callable GenerateVolumesButton => Callable.From(GenerateVolumes);
+	/// CameraVolume as scenes and code from before it was a checkbox set it. Not saved any more.
+	public VolumeSetupMode VolumeSetup
+	{
+		get => CameraVolume ? VolumeSetupMode.CameraVolume : VolumeSetupMode.RoomVolumes;
+		set => CameraVolume = value == VolumeSetupMode.CameraVolume;
+	}
 	/// Extent (m) of the innermost camera volume, centred on the camera.
 	[Export] public Vector3 CameraVolumeSize = new(48, 16, 48);
 	/// Level-0 probe spacing (m) of the innermost camera volume.
@@ -156,6 +152,11 @@ public partial class RCGI : Node
 	/// 2 = about the same probe count per level; lower = finer probes farther out (more probes, more cost:
 	/// 1.5 about 2.4x as many in the second level, 1 = 8x); higher = fewer, coarser ones.
 	[Export(PropertyHint.Range, "1,4,0.05")] public float CameraVolumeSpacingScale = 2f;
+	/// The camera volumes against the RCGIVolumes you place, like the Priority of those: where they overlap the higher one is
+	/// used, with the same number the one with finer probes. -100 = placed volumes win; higher than a placed volume's
+	/// Priority (0 unless you changed it) = the camera volumes win and that one lights what lies outside them.
+	/// Among themselves the finest camera volume always comes first. The Level Volume has -200. Takes effect at the start.
+	[Export(PropertyHint.Range, "-100,10,1,or_greater,or_less")] public int CameraVolumePriority = -100;
 	/// Placed RCGIVolumes only: just those within this distance (m) of the camera are built and kept in
 	/// GPU memory; the others cost nothing. Where a placed volume isn't loaded, whatever lies under it
 	/// lights the area (Camera Volume, Level Volume, or an AlwaysLoaded volume). When the nearby set
@@ -761,7 +762,7 @@ public partial class RCGI : Node
 	/// bone for skeleton meshes (colour per bone), per surface for other meshes. On top of everything, in
 	/// the game and the editor preview.
 	[Export] public bool ShowBoneBoxes;
-	/// Draws each camera volume (Volume Setup = Camera Volumes) where it is now - they scroll with the
+	/// Draws each camera volume (Camera Volume) where it is now - they scroll with the
 	/// camera - as a translucent box with solid edges, one colour per level: finest cyan, then yellow,
 	/// magenta, green... In the game and the editor preview.
 	[Export] public bool ShowCameraVolumes;
@@ -1217,13 +1218,14 @@ public partial class RCGI : Node
 		}
 	}
 
-	/// Inspector: only the options that apply to the chosen Volume Setup / Level Volume.
+	/// Inspector: the options of Camera Volume / Level Volume only while those are on.
 	public override void _ValidateProperty(Godot.Collections.Dictionary property)
 	{
 		string name = property["name"].AsString();
 		bool hide = name switch
 		{
-			nameof(CameraVolumeSize) or nameof(CameraVolumeSpacing) or nameof(CameraVolumeLevels) or nameof(CameraVolumeSpacingScale) => VolumeSetup != VolumeSetupMode.CameraVolume,
+			nameof(CameraVolumeSize) or nameof(CameraVolumeSpacing) or nameof(CameraVolumeLevels) or nameof(CameraVolumeSpacingScale)
+				or nameof(CameraVolumePriority) => !CameraVolume,
 			nameof(LevelVolumeSpacing) => !LevelVolume,
 			_ => false,
 		};
@@ -1304,6 +1306,7 @@ public partial class RCGI : Node
 		if (_skinnedBones > 0)
 			RCGILog.Info($"GI: skinned meshes: {_skinnedBones} bone pieces before merging -> {_skinnedPieces} traced " +
 				$"(MinBonePieceSize {MinBonePieceSize} m, MergeLeafBones {MergeLeafBones})");
+		CheckVolumes();
 		AddLargeWorldVolumes();
 		AttachRc();
 		StartSound();
@@ -1313,7 +1316,7 @@ public partial class RCGI : Node
 	/// (never saved).
 	private void AddLargeWorldVolumes()
 	{
-		if (VolumeSetup == VolumeSetupMode.CameraVolume)
+		if (CameraVolume)
 			for (int k = 0; k < Mathf.Clamp(CameraVolumeLevels, 1, 6); k++)
 			{
 				float scale = 1 << k;
@@ -1327,7 +1330,7 @@ public partial class RCGI : Node
 					// Blend into the next one over its own probe spacing x 2 (inside its faces).
 					BlendDistance = spacing * 2f,
 					FollowCamera = true,
-					Priority = -100 - k, // finer wins
+					Priority = CameraVolumePriority, // (the same for all: the finer one wins)
 				});
 			}
 		if (LevelVolume)
@@ -1438,7 +1441,7 @@ public partial class RCGI : Node
 		var volumes = new List<RCGIVolume>();
 		bool follow = false;
 		foreach (Node n in GetTree().GetNodesInGroup(RCGISN.rcgi_volumes))
-			if (n is RCGIVolume v && v.IsVisibleInTree())
+			if (n is RCGIVolume v && v.IsVisibleInTree() && Uses(v))
 			{
 				volumes.Add(v);
 				follow |= v.FollowCamera;
@@ -1474,6 +1477,37 @@ public partial class RCGI : Node
 				wanted[v] = own;
 		}
 		return wanted;
+	}
+
+	/// The node a level keeps its RCGIVolumes under, by its name (any type; a Node3D is best).
+	public const string VolumesNodeName = "RCGIVolumes";
+
+	private static Node FindVolumesNode(Node level)
+	{
+		Node found = level?.GetNodeOrNull(VolumesNodeName);
+		if (found == null && level?.FindChildren(VolumesNodeName, "", true, false) is { Count: > 0 } deeper)
+			found = deeper[0];
+		return found;
+	}
+
+	/// An RCGI made for a room (RCGIRooms) uses that room's volumes and the ones it made itself; one in a level all there are.
+	public bool Uses(RCGIVolume v) => Room == null || Room.IsAncestorOf(v) || IsAncestorOf(v);
+
+	/// Says which of the level's volumes were found, and points out a volumes node with none in it.
+	private void CheckVolumes()
+	{
+		Node home = FindVolumesNode(_level);
+		int inside = 0, elsewhere = 0;
+		foreach (Node n in GetTree().GetNodesInGroup(RCGISN.rcgi_volumes))
+			if (n is RCGIVolume { Generated: false } v && Uses(v))
+				if (home != null && home.IsAncestorOf(v))
+					inside++;
+				else
+					elsewhere++;
+		if (home != null && inside == 0)
+			GD.PushWarning($"GI: {home.GetPath()} has no RCGIVolume under it.");
+		RCGILog.Info(home != null ? $"GI: {inside} placed volumes under {home.GetPath()}, {elsewhere} elsewhere in the level"
+			: $"GI: {elsewhere} placed volumes; no \"{VolumesNodeName}\" node in the level");
 	}
 
 	/// A camera-following volume's starting box: centred on the camera (RCGIManager then scrolls it).
@@ -1543,33 +1577,49 @@ public partial class RCGI : Node
 			$"({string.Join(", ", Rc.BuiltVolumes.Select(v => v.FollowCamera && Rc.Layout != null && Rc.Layout.TryGetValue(v, out Aabb b) ? $"{v.Name} at {b.GetCenter()}" : v.Name.ToString()))})");
 	}
 
-	/// "Generate GI volumes" (editor): see GenerateVolumesButton.
-	private void GenerateVolumes()
-	{
 #if TOOLS
-		if (!Engine.IsEditorHint())
-			return;
-		Node sceneRoot = EditorInterface.Singleton.GetEditedSceneRoot();
-		Node level = LevelPath.IsEmpty ? GetParent() : GetNodeOrNull(LevelPath);
-		if (level == null || sceneRoot == null)
-		{
-			GD.PushError("GI: no level node to generate volumes for (set LevelPath, or put the GI node next to the level).");
-			return;
-		}
+	/// "Generate GI volumes" (RCGIPlugin's button in the 3D toolbar): one RCGIVolume per room of the open level - each child of
+	/// it that has geometry (descending through single-child wrappers) gets a volume fitted to its meshes, probe spacing
+	/// for this RCGI's AutoProbeBudget, smaller rooms (corridors, ducts) taking priority where they overlap. They go under
+	/// the level's "RCGIVolumes" node, or under an RCGI in the level, or a new "RCGIVolumes" node, replacing the ones
+	/// there. This RCGI needn't be in the level. Returns what was done, null if the level has no geometry.
+	public string GenerateVolumes(Node sceneRoot)
+	{
+		RCGI inLevel = null;
+		foreach (Node n in sceneRoot.FindChildren("*", "Node", true, false))
+			if (n is RCGI r && r.Owner == sceneRoot)
+			{
+				inLevel = r;
+				break;
+			}
+		Node level = inLevel == null ? sceneRoot
+			: inLevel.LevelPath.IsEmpty ? inLevel.GetParent() : inLevel.GetNodeOrNull(inLevel.LevelPath) ?? sceneRoot;
 		List<(string Name, Aabb Box)> bySize = PlanVolumes(level, out float spacing, out float total);
 		if (bySize == null)
-			return;
+			return null;
 
-		// The volumes are this node's children: the previous ones (saved with the scene - not the ones
+		Node into = FindVolumesNode(sceneRoot) ?? inLevel;
+		bool isNew = into == null;
+		into ??= new Node3D { Name = VolumesNodeName };
+		var at = (isNew ? sceneRoot : into) as Node3D;
+		Transform3D toLocal = at?.GlobalTransform.AffineInverse() ?? Transform3D.Identity;
+
+		// The volumes are the children of `into`: the previous ones (saved with the scene - not the ones
 		// Camera / Level Volume generate at runtime, which have no owner) are replaced.
 		EditorUndoRedoManager ur = EditorInterface.Singleton.GetEditorUndoRedo();
-		ur.CreateAction("Generate GI volumes");
-		foreach (Node old in GetChildren())
+		ur.CreateAction("Generate GI volumes", UndoRedo.MergeMode.Disable, sceneRoot);
+		if (isNew)
+		{
+			ur.AddDoMethod(sceneRoot, Node.MethodName.AddChild, into, true);
+			ur.AddDoProperty(into, Node.PropertyName.Owner, sceneRoot);
+			ur.AddDoReference(into);
+		}
+		foreach (Node old in into.GetChildren())
 		{
 			if (old is not RCGIVolume || old.Owner != sceneRoot)
 				continue;
-			ur.AddDoMethod(this, Node.MethodName.RemoveChild, old);
-			ur.AddUndoMethod(this, Node.MethodName.AddChild, old, true);
+			ur.AddDoMethod(into, Node.MethodName.RemoveChild, old);
+			ur.AddUndoMethod(into, Node.MethodName.AddChild, old, true);
 			ur.AddUndoProperty(old, Node.PropertyName.Owner, sceneRoot);
 			ur.AddUndoReference(old);
 		}
@@ -1579,22 +1629,24 @@ public partial class RCGI : Node
 			var v = new RCGIVolume
 			{
 				Name = name,
-				Position = box.GetCenter(),
+				Position = toLocal * box.GetCenter(),
 				Size = box.Size,
 				ProbeSpacing = spacing,
 				Priority = i + 1,
 				BlendDistance = VolumeMargin,
 			};
-			ur.AddDoMethod(this, Node.MethodName.AddChild, v, true);
+			ur.AddDoMethod(into, Node.MethodName.AddChild, v, true);
 			ur.AddDoProperty(v, Node.PropertyName.Owner, sceneRoot);
 			ur.AddDoReference(v);
-			ur.AddUndoMethod(this, Node.MethodName.RemoveChild, v);
+			ur.AddUndoMethod(into, Node.MethodName.RemoveChild, v);
 		}
+		if (isNew)
+			ur.AddUndoMethod(sceneRoot, Node.MethodName.RemoveChild, into);
 		ur.CommitAction();
-		RCGILog.Info($"GI: {bySize.Count} volumes under {Name}, probe spacing {spacing:0.##} m " +
-			$"(~{total / (spacing * spacing * spacing):0} level-0 probes for AutoProbeBudget {AutoProbeBudget}).");
-#endif
+		return $"GI: {bySize.Count} volumes under {into.Name}, probe spacing {spacing:0.##} m " +
+			$"(~{total / (spacing * spacing * spacing):0} level-0 probes for AutoProbeBudget {AutoProbeBudget}).";
 	}
+#endif
 
 	/// The volumes "Generate GI volumes" creates: one per room (child of the level with static geometry,
 	/// looking through a lone wrapper node), largest first (priority = index + 1), and their probe spacing.
@@ -2291,7 +2343,7 @@ public partial class RCGI : Node
 			.Append(VisibilityResolution).Append(Clearance).Append(MaxRelocation).Append(ProbesInGeometry).Append(FarFromSurface)
 			.Append(KeepAboveFloor).Append(EmissiveClearance).Append(AutoProbeBudget).Append(TriangleCapacity)
 			.Append(MinBonePieceSize).Append(MergeLeafBones).Append(LevelPath).Append(SunPath).Append(WorldEnvironmentPath)
-			.Append(VolumeSetup).Append(CameraVolumeSize).Append(CameraVolumeSpacing).Append(CameraVolumeLevels).Append(CameraVolumeSpacingScale)
+			.Append(CameraVolume).Append(CameraVolumeSize).Append(CameraVolumeSpacing).Append(CameraVolumeLevels).Append(CameraVolumeSpacingScale).Append(CameraVolumePriority)
 			.Append(LevelVolume).Append(LevelVolumeSpacing).Append(string.Join(",", TerrainMeshes));
 		foreach (Node n in root.FindChildren("*", "", true, false))
 			if (n is RCGIVolume v && v.IsVisibleInTree())

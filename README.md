@@ -38,7 +38,7 @@ Both parts work in C# projects only.
 
 ## How the GI works
 
-1. RCGI places **probes** inside **volumes**. You can place the volumes yourself. Or you can use a **Camera Volume**: one volume that moves with the camera.
+1. RCGI places **probes** inside **volumes**. You can place the volumes yourself, or use a **Camera Volume**, which moves with the camera. You can also use both together.
 2. Every probe looks in all directions and measures the light that comes to it.
 3. The probes are in layers (**cascades**). Close to the camera, there are many probes. Far away, there are few. This keeps it fast.
 4. Every surface takes its light from the probes near it.
@@ -67,25 +67,47 @@ Both parts work in C# projects only.
 
 1. Open your level scene.
 2. Add an **RCGI** node. Click **Add Node** and search for `RCGI`. Put it next to your level in the scene tree. RCGI lights all nodes that are next to it or below it.
-3. Click **Play**. That is all. RCGI does these things by itself:
+3. Select the RCGI node and turn on **Camera Volume** (in **Volumes**). Now there is GI everywhere around the camera. Without it, there is GI only in volumes you place.
+4. Click **Play**. RCGI does these things by itself:
    - It uses the first `DirectionalLight3D` as the sun.
    - It takes the sky colours from the first `WorldEnvironment`. This works with a `ProceduralSkyMaterial`, a sky picture (`PanoramaSkyMaterial`) or one background colour. Other skies give a normal daylight colour.
-   - It puts GI in the whole level.
-4. Select the RCGI node. Choose a **Quality**: Low, Medium, High or Ultra.
-5. Every setting has a help text. Move the mouse over a setting to read it.
-6. To see the GI in the editor, click the **RCGI preview** button in the toolbar of the 3D view.
+5. Choose a **Quality**: Low, Medium, High or Ultra.
+6. Every setting has a help text. Move the mouse over a setting to read it.
+7. To see the GI in the editor, click the **RCGI preview** button in the toolbar of the 3D view.
 
 ## Settings for your level
 
 > [!TIP]
-> Do you want the GI to just work, without any setup? Select the RCGI node and set **Volume Setup** to **Camera Volume**. It works in every level: indoor, outdoor, small or big.
+> Do you want the GI to just work, without any setup? Select the RCGI node and turn on **Camera Volume**. It works in every level: indoor, outdoor, small or big.
 
 | Your level | What to do |
 |------------|------------|
-| **Rooms and corridors** (indoor) | Select the RCGI node and click **Generate GI volumes**. RCGI makes one volume (box) for every room. This gives more detail. To change the size of a box, drag its sides in the 3D view. Hold <kbd>Ctrl</kbd> to snap. |
-| **Big open world**, or you do not want to set anything up | Set **Volume Setup** to **Camera Volume**. The GI moves with the camera. It stays fast in a world of any size. |
+| **Rooms and corridors** (indoor) | Click **Generate GI volumes** in the toolbar of the 3D view, next to **RCGI preview**. RCGI makes one volume (box) for every room. This gives more detail. To change the size of a box, drag its sides in the 3D view. Hold <kbd>Ctrl</kbd> to snap. |
+| **Big open world**, or you do not want to set anything up | Turn on **Camera Volume**. The GI moves with the camera. It stays fast in a world of any size. |
+| **Both**: a big level with some important rooms | Turn on **Camera Volume** and place volumes in those rooms too. |
 
-More things to know:
+### Which volume is used?
+
+You can use all kinds of volumes together. In a place with more than one volume, RCGI uses the one with the highest priority:
+
+| Volume | Priority |
+|--------|----------|
+| Volumes you place | **Priority** of the volume: 0 if you do not change it, 1 or more for generated volumes |
+| **Camera Volume** | **Camera Volume Priority** (-100) |
+| **Level Volume**: one big volume with few probes for the whole level | -200 |
+
+If the priority is the same, RCGI uses the volume with more detail (smaller **Probe Spacing**).
+
+> [!TIP]
+> Do you have one very big volume with few probes, and the light near the camera has too little detail? Set **Camera Volume Priority** higher than the priority of that volume, for example 1. The big volume then lights only the places far from the camera.
+
+### Where to put your volumes
+
+Keep the volumes of a level under a `Node3D` with the name `RCGIVolumes`. **Generate GI volumes** makes this node for you if your level has no RCGI node. If you press the button again, it replaces the volumes that are there. <kbd>Ctrl</kbd>+<kbd>Z</kbd> brings the old ones back.
+
+RCGI also uses volumes in other places of the level. If the `RCGIVolumes` node is empty, you get a warning.
+
+### More things to know
 
 - **Glass:** light goes through glass and other see-through materials, and takes their colour. Red glass makes red light.
 - **Moving objects:** slow objects (doors, lifts) block light and sound while they move. Fast objects (a fan, a spinning block, a thrown box) do not block light while they move fast. This stops dark spots on them. They only get light, and make a soft shadow near them. When they are slow again for some time (**Moving Object Settle Time**, 0.2 seconds), they block light again. Sound always hears them. You set what "fast" means in **Moving Object Dynamic Speed** (3 m/s), **Turn Speed** (120° per second) and **Scale Speed**.
@@ -101,7 +123,7 @@ Does your game have many levels? You do not need an RCGI node in each of them.
 1. Make a new scene with an **RCGIRooms** node at the top. Add an **RCGI** node below it. Its settings are for all levels.
 2. Select the RCGIRooms node and add your levels to **Rooms**. **Room** is the file name of the level scene without `.tscn`. **On** switches RCGI on or off there. **Settings** is for the settings that are different in this level, for example `LevelVolume` = `true`.
 3. Add the scene to **Project Settings > Globals > Autoload**. The name must be `RCGIRooms`.
-4. Remove the RCGI nodes from your levels.
+4. Remove the RCGI nodes from your levels. Did a node have volumes under it? Move them under a `Node3D` with the name `RCGIVolumes` in the same level first.
 
 RCGI starts when a level from the list opens, and stops when it closes. This works for levels you open with `ChangeSceneToFile` or `ChangeSceneToPacked`. It does not see levels that you add inside a main scene: for that, keep one RCGI node in the main scene.
 

@@ -4,14 +4,14 @@ using Godot;
 /// Registers the export plugin that puts the compute shader sources into exports (RCGIExportPlugin: required
 /// for GI in an exported game), the RCGIVolume gizmo (Project Settings > Plugins > "Radiance Cascades GI") and two toggles in
 /// the 3D viewport toolbar: "RCGI Volumes" (click volume faces to select them, or not) and "RCGI preview"
-/// (run the GI in the editor viewport; see RCGI's editor preview).
+/// (run the GI in the editor viewport; see RCGI's editor preview). Next to them a button, "Generate GI volumes".
 [Tool]
 public partial class RCGIPlugin : EditorPlugin
 {
 	private RCGIVolumeGizmoPlugin _gizmo;
 	private RCGIExportPlugin _export;
 	private RCGISliderInspector _sliders;
-	private Button _pickToggle, _previewToggle;
+	private Button _pickToggle, _previewToggle, _generate;
 
 	public override void _EnterTree()
 	{
@@ -43,6 +43,16 @@ public partial class RCGIPlugin : EditorPlugin
 		};
 		_previewToggle.Connect(BaseButton.SignalName.Toggled, new Callable(this, MethodName.OnPreviewToggled));
 		AddControlToContainer(CustomControlContainer.SpatialEditorMenu, _previewToggle);
+		_generate = new Button
+		{
+			Text = "Generate GI volumes",
+			Flat = true,
+			TooltipText = "Make one RCGIVolume per room of the open level (each child of it with geometry), under its\n" +
+				"RCGIVolumes node (made if there is none). Replaces the volumes there; Ctrl+Z brings them back.\n" +
+				"The level needs no RCGI node.",
+		};
+		_generate.Connect(BaseButton.SignalName.Pressed, new Callable(this, MethodName.OnGenerate));
+		AddControlToContainer(CustomControlContainer.SpatialEditorMenu, _generate);
 		// Before the editor reloads C# (after every build), stop previews and free their GPU resources:
 		// nothing of the old assembly may stay referenced. Static method, so no plugin instance is held.
 		System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(typeof(RCGI).Assembly)!.Unloading += OnAssemblyUnloading;
@@ -88,6 +98,12 @@ public partial class RCGIPlugin : EditorPlugin
 			_previewToggle.QueueFree();
 			_previewToggle = null;
 		}
+		if (_generate != null)
+		{
+			RemoveControlFromContainer(CustomControlContainer.SpatialEditorMenu, _generate);
+			_generate.QueueFree();
+			_generate = null;
+		}
 		System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(typeof(RCGI).Assembly)!.Unloading -= OnAssemblyUnloading;
 		OnPreviewToggled(false); // plugin disabled: previews stop (RCGI sees the flag)
 		if (_gizmo != null)
@@ -102,6 +118,28 @@ public partial class RCGIPlugin : EditorPlugin
 	}
 
 	private void OnSceneChanged(Node sceneRoot) => RefreshVolumes();
+
+	/// "Generate GI volumes": for the open level, with the settings of its RCGI (the hidden one of an RCGIRooms autoload too), or
+	/// an RCGI's defaults if it has none.
+	private void OnGenerate()
+	{
+		Node root = EditorInterface.Singleton.GetEditedSceneRoot();
+		if (root == null)
+			return;
+		RCGI rcgi = root.GetNodeOrNull(RCGIRooms.EditorNode) as RCGI;
+		if (rcgi == null)
+			foreach (Node n in root.FindChildren("*", "Node", true, false))
+				if (n is RCGI r)
+				{
+					rcgi = r;
+					break;
+				}
+		RCGI made = rcgi == null ? new RCGI() : null;
+		string done = (rcgi ?? made).GenerateVolumes(root);
+		made?.Free();
+		EditorInterface.Singleton.GetEditorToaster().PushToast(done ?? "GI: no static geometry in this scene to make volumes for.",
+			done != null ? EditorToaster.Severity.Info : EditorToaster.Severity.Warning);
+	}
 
 	/// "RCGI Volumes": draw volumes (and take clicks on them), or only the selected one.
 	private void OnPickToggled(bool on)
@@ -162,7 +200,7 @@ public partial class RCGIPlugin : EditorPlugin
 			return;
 		_roomId = root.GetInstanceId();
 		_roomsSavedAt = saved;
-		if (root.GetNodeOrNull(RoomNode) is Node old)
+		if (root.GetNodeOrNull(RCGIRooms.EditorNode) is Node old)
 		{
 			root.RemoveChild(old); // (its preview stops)
 			old.QueueFree();
@@ -174,12 +212,10 @@ public partial class RCGIPlugin : EditorPlugin
 				return; // one of its own
 		if (RCGIRooms.MakeForEditor(scene, root) is not RCGI rcgi)
 			return;
-		rcgi.Name = RoomNode;
+		rcgi.Name = RCGIRooms.EditorNode;
 		root.AddChild(rcgi, false, InternalMode.Back);
 		RCGILog.Info($"Radiance Cascades GI: {RCGIRooms.RoomName(root)}: settings from {scene}.");
 	}
-
-	private const string RoomNode = "RCGIOfThisRoom";
 
 	// ---------------------------------------------------------------- scripted test (RCGI_EDITOR_TEST=dir)
 

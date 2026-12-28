@@ -116,6 +116,9 @@ public partial class RCGIRooms : Node
 	}
 
 #if TOOLS
+	/// The name of the hidden RCGI the editor gives the open room (RCGIPlugin).
+	public const string EditorNode = "RCGIOfThisRoom";
+
 	/// The scene of the project's RCGIRooms autoload, empty when it has none.
 	public static string AutoloadScene()
 	{

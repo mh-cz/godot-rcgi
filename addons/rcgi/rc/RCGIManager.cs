@@ -553,8 +553,8 @@ public partial class RCGIManager : Node
 		if (_regions.Count == 0)
 		{
 			if (Layout == null)
-				GD.PushWarning("RC: no RCGIVolume in the scene, so no GI: place volumes (\"Generate GI volumes\" on the RCGI " +
-					"node makes one per room), tick Level Volume, or use Camera Volumes.");
+				GD.PushWarning("RC: no RCGIVolume in the scene, so no GI: place volumes (\"Generate GI volumes\" in the 3D " +
+					"toolbar makes one per room), or tick Camera Volume or Level Volume.");
 			_layoutOk = false;
 			ApplyMode(); // the materials use the engine's ambient light
 			return;
@@ -654,13 +654,15 @@ public partial class RCGIManager : Node
 	{
 		var nodes = new List<RCGIVolume>();
 		foreach (Node n in GetTree().GetNodesInGroup(RCGISN.rcgi_volumes))
-			if (n is RCGIVolume v && v.IsVisibleInTree() && (Layout == null || Layout.ContainsKey(v)))
+			if (n is RCGIVolume v && v.IsVisibleInTree() && _scene.Uses(v) && (Layout == null || Layout.ContainsKey(v)))
 				nodes.Add(v);
-		// Highest priority first; ties: denser region first. Shaders walk regions in this order.
+		// Highest priority first; ties: denser region first, then the smaller one. Shaders walk regions in this order.
 		nodes.Sort((a, b) =>
 		{
 			int p = b.Priority.CompareTo(a.Priority);
-			return p != 0 ? p : a.ProbeSpacing.CompareTo(b.ProbeSpacing);
+			if (p == 0)
+				p = a.ProbeSpacing.CompareTo(b.ProbeSpacing);
+			return p != 0 ? p : (a.Size.X * a.Size.Y * a.Size.Z).CompareTo(b.Size.X * b.Size.Y * b.Size.Z);
 		});
 		foreach (RCGIVolume v in nodes)
 		{

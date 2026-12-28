@@ -26,28 +26,29 @@ music stops, and at the camera for a moment on a clap (left mouse).
 1. Copy `addons/rcgi` into the project, build the C# solution, and enable **Radiance Cascades GI** in
    Project Settings > Plugins. Required: besides the volume gizmos, the plugin puts the GI's compute
    shader sources (`*.comp`) into exports - without it an exported game runs with no GI.
-2. Add a **RCGI** node (Add Node > RCGI) next to your level. That's all that's required:
+2. Add a **RCGI** node (Add Node > RCGI) next to your level. Then:
    - the level is RCGI's parent (everything next to and below it), the sun is the first
      DirectionalLight3D, the sky comes from the first WorldEnvironment (override them under *Scene*);
-   - with no RCGIVolume in the scene, one volume covers the whole level automatically;
+   - tick **Camera Volume** for GI everywhere, or place volumes (step 4): with neither there is no GI;
    - Radiance Cascades starts by itself (no manager node, no node order to keep).
 3. Pick a **Quality** (Low / Medium / High / Ultra). The other settings are grouped by topic - *Look*,
    *Skeleton meshes*, *Dynamic* (moving lights and objects), *Shadows*, *Performance* (every budget),
    *Advanced* (probe layout, settling, leak prevention), *Debug* - and the inspector tooltips explain each.
    *Shadows* tunes Godot's own shadows (atlas, filtering, per-lamp overrides, how many lamps cast them);
    the GI doesn't use them.
-4. Optional, for denser probes where it matters: press **Generate GI volumes** on RCGI. It creates one
-   RCGIVolume per room (each child of the level with geometry) as children of the RCGI node, sized to the
-   room and spaced for the Quality's probe budget, with smaller rooms (corridors) winning at doorways. Edit or
+4. Optional, for denser probes where it matters: press **Generate GI volumes** in the 3D toolbar, next to
+   **RCGI preview**. It creates one RCGIVolume per room (each child of the level with geometry) under the level's
+   `RCGIVolumes` node (without one: under the RCGI in the level, or a new `RCGIVolumes` node), sized to the room and spaced for the Quality's probe budget, with smaller rooms (corridors) winning at doorways. Edit or
    add volumes freely; Ctrl+Z undoes the generation.
 
 One RCGI for a game with several levels: instead of a node in each, make a scene with an **RCGIRooms** node on top and an
 **RCGI** under it, and add it as an autoload named `RCGIRooms`. The RCGI there holds the settings, *Rooms* lists the levels it
 runs in by the file name of their scenes, with *On* and the *Settings* that are different there (name of the setting -> value).
 The GI starts when such a level is ready and is gone when it leaves; levels that aren't listed have none. In the editor an open
-level gets those settings too (also for the **RCGI preview**), read again when the autoload's scene is saved. RCGIVolumes can be
-anywhere in the level. **Generate GI volumes** needs an RCGI in the level: add one for that, move its volumes out, delete it. A
-second RCGI stays off, with a warning.
+level gets those settings too (also for the **RCGI preview**), read again when the autoload's scene is saved. The level's
+own volumes go under a Node3D called `RCGIVolumes` in the level: RCGI finds it by that name, and **Generate GI volumes** in the
+3D toolbar makes it. Volumes elsewhere in the level are used as well. An `RCGIVolumes` node with no volume in it gives a
+warning. A second RCGI stays off, with a warning.
 - The autoload has to be named `RCGIRooms`, or the editor doesn't find it.
 - Only levels directly under the tree's root are noticed, as with `ChangeSceneToFile`. A level added inside a main scene that
   stays is not: for that, keep one RCGI in the main scene.
@@ -121,14 +122,17 @@ Building the level:
   `MovingUpdateRate` update: the light nearest the camera follows first, and where it stops everything is
   caught up with at once.
 
-Choosing the setup (RCGI's **Volumes** group; the inspector only shows what applies):
-- **Volume Setup = Room Volumes** (default): placed RCGIVolume nodes (**Generate GI volumes** makes one
-  per room). With none placed there is no GI unless **Level Volume** is on. Indoor levels.
-- **Volume Setup = Camera Volume**: nested volumes follow the camera (**Camera Volume Levels**, each
-  twice the size and spacing of the one inside), scrolling in place; placed RCGIVolumes still add detail
-  where they exist. Open areas and big worlds.
-- With either: **Load Distance** streams the placed volumes, **Level Volume** adds a coarse always-loaded
-  volume under everything. **Terrain Meshes** (own group) works with any setup; **Use Disk Cache** is in
+Where there is GI (RCGI's **Volumes** group). All of these work together; where they overlap, a placed volume wins, then Camera Volume, then Level Volume
+(change that with **Camera Volume Priority**):
+- **RCGIVolume** nodes you place (**Generate GI volumes** makes one per room): always used, whatever else is on. On their
+  own: indoor levels.
+- **Camera Volume**: nested volumes that follow the camera (**Camera Volume Levels**, each twice the size and spacing of
+  the one inside), scrolling in place. GI everywhere, also in open areas and big worlds; placed volumes add finer probes
+  where you want them. A coarse placed volume wins over it as well: set **Camera Volume Priority** (-100) above
+  that volume's **Priority** (0 unless changed), and it only lights what lies outside the camera volumes.
+- **Level Volume**: one coarse, always loaded volume over the whole level, under everything else.
+- With none of them there is no GI.
+- **Load Distance** streams the placed volumes. **Terrain Meshes** (own group) works with all of them; **Use Disk Cache** is in
   Advanced > Performance.
 - **No freeze at the start:** *Performance > Load Budget* spreads the start over many frames (ms of work a frame) and
   places the probes on background threads. There is no GI until `RCGI.LoadingScene` is null again: the game has to keep
