@@ -287,12 +287,12 @@ public partial class RCGI
 	/// Omni and spot lights under ShadowLampsPath, or anywhere in the scene when it is empty.
 	private List<Light3D> CollectShadowLamps()
 	{
-		Node scene = GetTree().CurrentScene;
+		Node scene = SearchRoot;
 #if TOOLS
 		if (Engine.IsEditorHint())
 			scene = EditorInterface.Singleton.GetEditedSceneRoot();
 #endif
-		Node root = ShadowLampsPath.IsEmpty ? scene : GetNodeOrNull(ShadowLampsPath);
+		Node root = ShadowLampsPath.IsEmpty ? scene : PathBase.GetNodeOrNull(ShadowLampsPath);
 		int nodes = GetTree().GetNodeCount();
 		if (root == _lampScanRoot && nodes == _lampScanNodes && _lampScan.TrueForAll(IsInstanceValid))
 			return _lampScan;

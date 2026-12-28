@@ -41,6 +41,17 @@ music stops, and at the camera for a moment on a clap (left mouse).
    room and spaced for the Quality's probe budget, with smaller rooms (corridors) winning at doorways. Edit or
    add volumes freely; Ctrl+Z undoes the generation.
 
+One RCGI for a game with several levels: instead of a node in each, make a scene with an **RCGIRooms** node on top and an
+**RCGI** under it, and add it as an autoload named `RCGIRooms`. The RCGI there holds the settings, *Rooms* lists the levels it
+runs in by the file name of their scenes, with *On* and the *Settings* that are different there (name of the setting -> value).
+The GI starts when such a level is ready and is gone when it leaves; levels that aren't listed have none. In the editor an open
+level gets those settings too (also for the **RCGI preview**), read again when the autoload's scene is saved. RCGIVolumes can be
+anywhere in the level. **Generate GI volumes** needs an RCGI in the level: add one for that, move its volumes out, delete it. A
+second RCGI stays off, with a warning.
+- The autoload has to be named `RCGIRooms`, or the editor doesn't find it.
+- Only levels directly under the tree's root are noticed, as with `ChangeSceneToFile`. A level added inside a main scene that
+  stays is not: for that, keep one RCGI in the main scene.
+
 Editing volumes in the 3D view (plugin enabled):
 - click a volume's box to select it; the **RCGI Volumes** toggle in the 3D toolbar hides all volumes
   (outlines, probe dots, clicks) except the selected one - select others in the scene tree;
@@ -119,6 +130,10 @@ Choosing the setup (RCGI's **Volumes** group; the inspector only shows what appl
 - With either: **Load Distance** streams the placed volumes, **Level Volume** adds a coarse always-loaded
   volume under everything. **Terrain Meshes** (own group) works with any setup; **Use Disk Cache** is in
   Advanced > Performance.
+- **No freeze at the start:** *Performance > Load Budget* spreads the start over many frames (ms of work a frame) and
+  places the probes on background threads. There is no GI until `RCGI.LoadingScene` is null again: the game has to keep
+  a loading screen up and pause itself (`GetTree().Paused = true`) meanwhile, the addon does neither. RCGI goes on loading
+  while the game is paused. *Add Budget* does the same for meshes added while the game runs. Both are off (0) by default.
 
 **Load Distance** (metres): Only volumes that close to the camera are built
 and use GPU memory. When the camera brings new volumes into range (or leaves old ones behind), the GI

@@ -94,6 +94,27 @@ More things to know:
 - **Single bounce:** turn on **Single Bounce** if light should bounce only once. Rooms lit only by bounced light get darker, and the GI is a little faster.
 - **Cache:** RCGI saves some work in the folder `user://rcgi_cache`. The level loads faster the next time. You can delete this folder at any time.
 
+### One RCGI for many levels
+
+Does your game have many levels? You do not need an RCGI node in each of them.
+
+1. Make a new scene with an **RCGIRooms** node at the top. Add an **RCGI** node below it. Its settings are for all levels.
+2. Select the RCGIRooms node and add your levels to **Rooms**. **Room** is the file name of the level scene without `.tscn`. **On** switches RCGI on or off there. **Settings** is for the settings that are different in this level, for example `LevelVolume` = `true`.
+3. Add the scene to **Project Settings > Globals > Autoload**. The name must be `RCGIRooms`.
+4. Remove the RCGI nodes from your levels.
+
+RCGI starts when a level from the list opens, and stops when it closes. This works for levels you open with `ChangeSceneToFile` or `ChangeSceneToPacked`. It does not see levels that you add inside a main scene: for that, keep one RCGI node in the main scene.
+
+### Load a level without a freeze
+
+Set **Load Budget** (in **Performance**) to spread the work over many frames, for example 25 (milliseconds per frame). There is no GI until RCGI is done, so your game has to show a loading screen and pause itself:
+
+```csharp
+GetTree().Paused = RCGI.LoadingScene != null; // each frame while the level loads, in a node that also runs while the game is paused
+```
+
+**Add Budget** does the same for meshes that you add while the game runs.
+
 ### Node groups
 
 Put a node in one of these groups to change how RCGI uses it:

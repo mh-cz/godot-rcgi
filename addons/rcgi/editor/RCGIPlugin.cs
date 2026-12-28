@@ -140,6 +140,47 @@ public partial class RCGIPlugin : EditorPlugin
 		}
 	}
 
+	// ---------------------------------------------------------------- the RCGI of an RCGIRooms autoload
+
+	private ulong _roomId, _roomCheckAt;
+	private ulong _roomsSavedAt;
+
+	/// With an RCGIRooms autoload the open room has no RCGI in it. It gets a hidden one with the settings it has in the
+	/// game (no owner: never saved, internal: not in the scene dock), so that shadows and the preview are as in the game.
+	/// Made again when the autoload's scene is saved.
+	private void UpdateRoom()
+	{
+		if (Time.GetTicksMsec() < _roomCheckAt)
+			return;
+		_roomCheckAt = Time.GetTicksMsec() + 500;
+		string scene = RCGIRooms.AutoloadScene();
+		Node root = EditorInterface.Singleton.GetEditedSceneRoot();
+		if (root == null || scene.Length == 0 || !FileAccess.FileExists(scene))
+			return;
+		ulong saved = FileAccess.GetModifiedTime(scene);
+		if (root.GetInstanceId() == _roomId && saved == _roomsSavedAt)
+			return;
+		_roomId = root.GetInstanceId();
+		_roomsSavedAt = saved;
+		if (root.GetNodeOrNull(RoomNode) is Node old)
+		{
+			root.RemoveChild(old); // (its preview stops)
+			old.QueueFree();
+		}
+		if (root is RCGIRooms || root is RCGI)
+			return;
+		foreach (Node child in root.FindChildren("*", "Node", true, false))
+			if (child is RCGI)
+				return; // one of its own
+		if (RCGIRooms.MakeForEditor(scene, root) is not RCGI rcgi)
+			return;
+		rcgi.Name = RoomNode;
+		root.AddChild(rcgi, false, InternalMode.Back);
+		RCGILog.Info($"Radiance Cascades GI: {RCGIRooms.RoomName(root)}: settings from {scene}.");
+	}
+
+	private const string RoomNode = "RCGIOfThisRoom";
+
 	// ---------------------------------------------------------------- scripted test (RCGI_EDITOR_TEST=dir)
 
 	private bool _pausedForGame;
@@ -160,6 +201,7 @@ public partial class RCGIPlugin : EditorPlugin
 			RCGILog.Info($"Radiance Cascades GI: editor preview {(paused ? "paused while the game runs" : "resumed")}.");
 		}
 		UpdateRedraw();
+		UpdateRoom();
 		if (string.IsNullOrEmpty(_testDir))
 			return;
 		_testTime += delta;

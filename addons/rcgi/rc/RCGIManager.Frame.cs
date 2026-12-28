@@ -266,6 +266,7 @@ public partial class RCGIManager
 		public byte[] Params;
 		public byte[] Boxes = [], Instances = [], HitPages = [], Emitters = [], TransparentBvh = [], TransparentBvhPrims = [];
 		public byte[] Bvh = [], BvhPrims = [], Terrains = [], TerrainHeights = [], Blas = [], Triangles = [], Lights = [];
+		public int BlasVersion, BlasKept, TrianglesKept; // (RCGI.BlasNodesKept)
 		public TextureAtlasUpload Atlas;
 		public RCGI.DeformStaticData DeformStatic;
 		public RCGI.DeformFrameData DeformFrame;
@@ -305,6 +306,9 @@ public partial class RCGIManager
 			_uploadedBlasVersion = _scene.BlasVersion;
 			g.Blas = _scene.BlasNodeData;
 			g.Triangles = _scene.TriangleData;
+			g.BlasVersion = _uploadedBlasVersion;
+			g.BlasKept = _scene.BlasNodesKept;
+			g.TrianglesKept = _scene.TrianglesKept;
 		}
 		// Deformed skeleton meshes (reflections): their vertices etc. when they changed, this frame's bones always.
 		if (_scene.DeformStaticVersion != _uploadedDeformVersion)

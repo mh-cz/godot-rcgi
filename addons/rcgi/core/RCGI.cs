@@ -654,6 +654,14 @@ public partial class RCGI : Node
 	/// that didn't change starts faster (and so does a rebuild after an origin shift).
 	/// Entries are keyed by everything they depend on, so edits just miss the cache.
 	[Export] public bool UseDiskCache = true;
+	/// Spreads the start over many frames: this many milliseconds of work a frame while the level loads, and the probes
+	/// are placed on background threads. 0: everything at once, before the first frame. Until RCGI.LoadingScene is null
+	/// again there is no GI, so keep something over the picture (and the game paused) meanwhile.
+	[Export(PropertyHint.Range, "0,50,1,or_greater,suffix:ms")] public float LoadBudget;
+	/// The same for meshes added while the game runs (a room streamed in): at most about this many milliseconds a frame
+	/// for reading them and as much for their textures; once everything is there it joins the GI in one go. 0: all in
+	/// the frame after they came.
+	[Export(PropertyHint.Range, "0,20,0.5,or_greater,suffix:ms")] public float AddBudget;
 	[ExportGroup("Advanced")]
 	// Everything here can change while the game runs, except "Probe layout" (read when the scene starts).
 	[ExportSubgroup("Probe layout (startup)")]
@@ -1176,6 +1184,11 @@ public partial class RCGI : Node
 	public int BlasVersion { get { RefreshGeometry(); return _blasVersion; } }
 	private byte[] _blasNodeData = [], _triangleData = [];
 	private int _blasVersion;
+	/// The first bytes of BlasNodeData / TriangleData that this BlasVersion left as they were in the one before
+	/// (meshes are added at the end): only what follows has to go to the GPU again.
+	public int BlasNodesKept { get; private set; }
+	public int TrianglesKept { get; private set; }
+	private bool _blasCompacted; // ReclaimUnused moved things: nothing is where it was
 	private bool _blasDirty;
 	public IReadOnlyList<Light3D> LocalLights => _localLights;
 	public IReadOnlyList<ShaderMaterial> LevelMaterials => _levelMaterials;
@@ -1223,11 +1236,13 @@ public partial class RCGI : Node
 		RCGILog.Enabled = _printInfo; // the setter doesn't run when the scene keeps the default
 		if (Engine.IsEditorHint() && !_isPreview)
 			return; // in the editor the GI runs in a hidden preview copy (see ManagePreview)
+		if (_off)
+			return;
 		// Empty paths: the level is this node's parent, the sun and environment the first ones found.
-		_level = LevelPath.IsEmpty ? GetParent() : GetNodeOrNull(LevelPath);
-		Sun = !SunPath.IsEmpty ? GetNodeOrNull<DirectionalLight3D>(SunPath)
+		_level = LevelPath.IsEmpty ? Room ?? GetParent() : PathBase.GetNodeOrNull(LevelPath);
+		Sun = !SunPath.IsEmpty ? PathBase.GetNodeOrNull<DirectionalLight3D>(SunPath)
 			: FindFirst<DirectionalLight3D>(_level) ?? FindFirst<DirectionalLight3D>(SearchRoot);
-		WorldEnvironment env = !WorldEnvironmentPath.IsEmpty ? GetNodeOrNull<WorldEnvironment>(WorldEnvironmentPath)
+		WorldEnvironment env = !WorldEnvironmentPath.IsEmpty ? PathBase.GetNodeOrNull<WorldEnvironment>(WorldEnvironmentPath)
 			: FindFirst<WorldEnvironment>(SearchRoot);
 		Environment = env?.Environment ?? GetViewport()?.World3D?.Environment;
 		if (_level == null)
@@ -1236,7 +1251,7 @@ public partial class RCGI : Node
 		if (!_isPreview)
 			MarkGameRunning();
 		// The editor preview copy resolves paths from the node it copies (its parent).
-		Node pathBase = _isPreview && GetParent() != null ? GetParent() : this;
+		Node pathBase = _isPreview && GetParent() != null ? ((RCGI)GetParent()).PathBase : PathBase;
 		foreach (NodePath path in TerrainMeshes)
 			if (!path.IsEmpty && pathBase.GetNodeOrNull(path) is MeshInstance3D terrain)
 				_terrainNodes.Add(terrain); // not metadata: in the editor preview that would be saved
@@ -1244,39 +1259,41 @@ public partial class RCGI : Node
 				GD.PushWarning($"GI: terrain mesh '{path}' not found.");
 		if (BakeCsg && _level != null && !Engine.IsEditorHint())
 			BakeCsgShapes();
+		if (LoadBudget > 0f && !_isPreview && !Engine.IsEditorHint())
+		{
+			ConnectTree(); // what comes from now on is registered once this is done
+			BeginLoading();
+			return;
+		}
 		long collectStart = System.Diagnostics.Stopwatch.GetTimestamp();
 		_initialCollect = true;
-		if (_level != null)
-			foreach (Node n in _level.FindChildren("*", "MeshInstance3D", true, false))
-				if (ShouldTrack((MeshInstance3D)n))
-					Register(n as MeshInstance3D);
-		foreach (Node root in GetTree().GetNodesInGroup(RCGISN.rcgi))
-		{
-			if (root is MeshInstance3D rootMesh)
-				Register(rootMesh);
-			foreach (Node n in root.FindChildren("*", "MeshInstance3D", true, false))
-				Register(n as MeshInstance3D);
-		}
-		foreach (Node root in new[] { _level }.Concat(GetTree().GetNodesInGroup(RCGISN.rcgi)))
-		{
-			if (root == null)
-				continue;
-			if (IsLitOnlyKind(root) && ShouldTrack((Node3D)root))
-				RegisterLitOnly((GeometryInstance3D)root);
-			foreach (Node n in root.FindChildren("*", "GeometryInstance3D", true, false))
-				if (IsLitOnlyKind(n) && ShouldTrack((Node3D)n))
-					RegisterLitOnly((GeometryInstance3D)n);
-		}
+		foreach ((MeshInstance3D mi, bool grouped) in MeshesToTrace())
+			if (grouped || ShouldTrack(mi))
+				Register(mi);
+		foreach (GeometryInstance3D g in LitOnlyToTrack())
+			RegisterLitOnly(g);
 		_initialCollect = false;
 		FinishBlasJobs(wait: true); // the BVHs were built in parallel; added in registration order
 		BuildMeshSdf();
+		ConnectTree();
+		double collectMs = (System.Diagnostics.Stopwatch.GetTimestamp() - collectStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+		RCGILog.Info($"GI: scene collected in {collectMs:0} ms (mesh BVHs {_blasMs:0} ms, texture averages {_textureMs:0} ms)");
+		StartGi();
+	}
+
+	private void ConnectTree()
+	{
 		// By method name, not C# events: in the editor a C# rebuild reloads the assembly, and a delegate
 		// connection into the old one crashes the editor.
 		GetTree().Connect(SceneTree.SignalName.NodeAdded, new Callable(this, MethodName.OnNodeAdded));
 		GetTree().Connect(SceneTree.SignalName.NodeRemoved, new Callable(this, MethodName.OnNodeRemoved));
-		double collectMs = (System.Diagnostics.Stopwatch.GetTimestamp() - collectStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+	}
+
+	/// The scene has been collected: its lights, volumes and the GI itself.
+	private void StartGi()
+	{
 		foreach (Node n in (SearchRoot ?? GetTree().Root).FindChildren("*", "", true, false))
-			if (n is OmniLight3D or SpotLight3D)
+			if (n is OmniLight3D or SpotLight3D && !_localLights.Contains((Light3D)n))
 				_localLights.Add((Light3D)n);
 		foreach (Node n in GetTree().Root.FindChildren("*", "Viewport", true, false))
 			_subViewports.Add((Viewport)n);
@@ -1287,7 +1304,6 @@ public partial class RCGI : Node
 		if (_skinnedBones > 0)
 			RCGILog.Info($"GI: skinned meshes: {_skinnedBones} bone pieces before merging -> {_skinnedPieces} traced " +
 				$"(MinBonePieceSize {MinBonePieceSize} m, MergeLeafBones {MergeLeafBones})");
-		RCGILog.Info($"GI: scene collected in {collectMs:0} ms (mesh BVHs {_blasMs:0} ms, texture averages {_textureMs:0} ms)");
 		AddLargeWorldVolumes();
 		AttachRc();
 		StartSound();
@@ -1341,10 +1357,11 @@ public partial class RCGI : Node
 				{
 					Rc = existing;
 					existing.Layout = WantedLayout(null);
+					existing.Background = _loadSteps != null;
 					existing.Attach(this);
 					return;
 				}
-		Rc = new RCGIManager { Name = "RCGIManager", Layout = WantedLayout(null) };
+		Rc = new RCGIManager { Name = "RCGIManager", Layout = WantedLayout(null), Background = _loadSteps != null };
 		Rc.Attach(this); // before AddChild: its _Ready starts it
 		AddChild(Rc);
 	}
@@ -1916,9 +1933,30 @@ public partial class RCGI : Node
 		AutoProbeBudget = probes;
 	}
 
+	private bool _off; // another one runs already
+
+	public override void _EnterTree()
+	{
+		if (Engine.IsEditorHint())
+			return;
+		if (Running != null && IsInstanceValid(Running) && Running != this)
+		{
+			_off = true;
+			SetProcess(false);
+			GD.PushWarning($"GI: {GetPath()} stays off: {Running.GetPath()} runs already, and there can be only one.");
+			return;
+		}
+		Running = this;
+	}
+
 	public override void _ExitTree()
 	{
+		if (_off)
+			return;
+		if (Running == this)
+			Running = null;
 		UnhookSkeletons();
+		EndLoading();
 		if (!_isPreview)
 		{
 			ReleaseShadows();
@@ -1948,7 +1986,15 @@ public partial class RCGI : Node
 	// ---------------------------------------------------------------- editor preview
 
 	/// Where scene-wide searches (lights, sun, environment) look: the edited scene for the editor preview.
-	private Node SearchRoot => _isPreview ? _previewRoot : GetTree().CurrentScene;
+	private Node SearchRoot => _isPreview ? _previewRoot : Room ?? GetTree().CurrentScene;
+
+	/// The room this RCGI was made for (RCGIRooms): its level, searched for lights and environment, and where paths start.
+	/// Null for an RCGI that is in the level itself.
+	public Node Room { get; set; }
+	private Node PathBase => Room ?? this;
+
+	/// The RCGI the game runs with: one at a time (a second one stays off). Null in the editor.
+	public static RCGI Running { get; private set; }
 
 	private bool _isPreview; // this node is the hidden editor preview copy
 	private Node _previewRoot; // preview: the edited scene's root
@@ -2141,7 +2187,7 @@ public partial class RCGI : Node
 				}
 		}
 		Node root = EditorInterface.Singleton.GetEditedSceneRoot();
-		bool want = EditorPreviewEnabled && !GameRunning && root != null && (root == this || root.IsAncestorOf(this));
+		bool want = EditorPreviewEnabled && !GameRunning && root != null && (root == this || root.IsAncestorOf(this)) && GetParent() is not RCGIRooms;
 		if (!want)
 		{
 			StopPreview();
@@ -2179,11 +2225,11 @@ public partial class RCGI : Node
 		p.SetMeta(RCGISN.rcgi_preview_copy, true);
 		CopySettings(this, p);
 		// Paths resolved against this node, made absolute for the copy (it sits one level lower).
-		Node level = LevelPath.IsEmpty ? GetParent() : GetNodeOrNull(LevelPath);
+		Node level = LevelPath.IsEmpty ? GetParent() : PathBase.GetNodeOrNull(LevelPath);
 		p.LevelPath = (level ?? root).GetPath();
-		p.SunPath = SunPath.IsEmpty ? new NodePath() : GetNodeOrNull(SunPath)?.GetPath() ?? new NodePath();
+		p.SunPath = SunPath.IsEmpty ? new NodePath() : PathBase.GetNodeOrNull(SunPath)?.GetPath() ?? new NodePath();
 		p.WorldEnvironmentPath = WorldEnvironmentPath.IsEmpty ? new NodePath()
-			: GetNodeOrNull(WorldEnvironmentPath)?.GetPath() ?? new NodePath();
+			: PathBase.GetNodeOrNull(WorldEnvironmentPath)?.GetPath() ?? new NodePath();
 		_preview = p;
 		PreviewOwners.Add(this);
 		AddChild(p, false, InternalMode.Back); // no owner: never saved; internal: not in the scene dock
@@ -2324,6 +2370,11 @@ public partial class RCGI : Node
 			return;
 		}
 		UpdateUpscale(); // the game viewport's 3D render scale (Upscaling group)
+		if (_loadSteps != null)
+		{
+			LoadSome();
+			return;
+		}
 		// The editor re-sends a node's own materials to the renderer whenever it touches the node (e.g.
 		// editing a material): put the GI ones back now and then.
 		if (_isPreview && ++_reapplyFrame % 30 == 0)
@@ -2332,11 +2383,15 @@ public partial class RCGI : Node
 		{
 			if (_pendingAdd.Count > 0)
 			{
-				var pending = new List<MeshInstance3D>(_pendingAdd);
-				_pendingAdd.Clear();
-				foreach (MeshInstance3D mi in pending)
+				long until = Until(AddBudget);
+				foreach (MeshInstance3D mi in new List<MeshInstance3D>(_pendingAdd))
+				{
+					_pendingAdd.Remove(mi);
 					if (IsInstanceValid(mi) && mi.IsInsideTree() && ShouldTrack(mi))
 						Register(mi);
+					if (System.Diagnostics.Stopwatch.GetTimestamp() >= until)
+						break; // the rest in the next frames
+				}
 			}
 			foreach (MeshInstance3D mi in new List<MeshInstance3D>(_tracked))
 				if (!IsInstanceValid(mi))
@@ -2357,11 +2412,13 @@ public partial class RCGI : Node
 			RegisterPendingLights();
 			_localLights.RemoveAll(l => !IsInstanceValid(l));
 			RebuildSkinnedIfChanged();
-			if (_blasJobs.Count > 0)
+			bool gathering = Gathering(delta);
+			if (_blasJobs.Count > 0 && !gathering)
 				FinishBlasJobs(wait: false); // meshes added at runtime: their BVHs were built in the background
 			PollMaterialEdits();
 			PumpNativeShaders();
-			UpdateTracedTextures();
+			if (!gathering)
+				UpdateTracedTextures(long.MaxValue);
 		}
 		UpdateCapsules();
 		UpdateContactShadows();
@@ -3310,6 +3367,8 @@ public partial class RCGI : Node
 				});
 				_structureChanged = true;
 			}
+			if (AddBudget > 0f && _loadSteps == null && src.AlbedoTexture != null && !src.Uv1Triplanar)
+				_texWaiting.Enqueue(src.AlbedoTexture);
 			if (_blasCache.TryGetValue(key, out RCGIMeshBlas cached))
 				Add(cached);
 			else
@@ -3493,6 +3552,7 @@ public partial class RCGI : Node
 		byte[] nodes = _blasNodeList.ToArray(), tris = _triangleList.ToArray();
 		_blasNodeList.Clear();
 		_triangleList.Clear();
+		_blasCompacted = true;
 		foreach (RCGIMeshBlas b in live)
 		{
 			int nodeBase = _blasNodeList.Count / RCGIBoxBvh.NodeStride, triBase = _triangleList.Count / RCGIMeshBlas.TriangleStride;
@@ -3803,28 +3863,35 @@ public partial class RCGI : Node
 				j.Job.Wait();
 				_blasMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
 			}
-			_blasJobs.RemoveAt(i);
-			_blasJobByKey.Remove(j.Key);
-			Dictionary<int, RCGIMeshBlas> built = null;
-			List<RCGIMeshBlas> fitted = BuildWithinCapacity(() =>
-			{
-				built = j.Job.Append(_blasNodeList, _triangleList, out string error);
-				return (built.Count > 0 ? new List<RCGIMeshBlas>(built.Values) : null, error);
-			}, j.What, out bool noRoom);
-			if (noRoom)
-			{
-				_noRoom.Add(j.Key);
-				continue;
-			}
-			Dictionary<int, RCGIMeshBlas> pieces = fitted != null ? built : [];
-			if (fitted != null && j.Job.Deform is RCGIMeshBlas.DeformSource deform)
-				_deformTemplates[j.Key] = deform; // CPU only: each instance appends its own copy (AddDeformed)
-			j.Cache(pieces);
-			foreach (var done in j.Waiters)
-				done(pieces);
-			_snapFrame = ulong.MaxValue;
-			_pollAll = true;
+			FinishBlasJob(i);
 		}
+	}
+
+	/// A build that is done.
+	private void FinishBlasJob(int i)
+	{
+		BlasJob j = _blasJobs[i];
+		_blasJobs.RemoveAt(i);
+		_blasJobByKey.Remove(j.Key);
+		Dictionary<int, RCGIMeshBlas> built = null;
+		List<RCGIMeshBlas> fitted = BuildWithinCapacity(() =>
+		{
+			built = j.Job.Append(_blasNodeList, _triangleList, out string error);
+			return (built.Count > 0 ? new List<RCGIMeshBlas>(built.Values) : null, error);
+		}, j.What, out bool noRoom);
+		if (noRoom)
+		{
+			_noRoom.Add(j.Key);
+			return;
+		}
+		Dictionary<int, RCGIMeshBlas> pieces = fitted != null ? built : [];
+		if (fitted != null && j.Job.Deform is RCGIMeshBlas.DeformSource deform)
+			_deformTemplates[j.Key] = deform; // CPU only: each instance appends its own copy (AddDeformed)
+		j.Cache(pieces);
+		foreach (var done in j.Waiters)
+			done(pieces);
+		_snapFrame = ulong.MaxValue;
+		_pollAll = true;
 	}
 
 	private int _untracedTransparent;
@@ -3962,7 +4029,11 @@ public partial class RCGI : Node
 			return cached;
 		long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
 		var avg = new Color(1, 1, 1);
-		Image img = SmallMip(tex.GetImage(), 64);
+		Image whole = tex.GetImage();
+		// its traced layer needs the picture too: kept small until that is made (BuildTextureLayer), not read twice
+		if (TracedTextures != TracedTextureMode.Average && !_texLayerOf.ContainsKey(tex))
+			_texImages[tex] = SmallMip(whole, PowerOfTwoSize(TracedTextureSize));
+		Image img = SmallMip(whole, 64);
 		if (img != null && !img.IsEmpty() && (!img.IsCompressed() || img.Decompress() == Error.Ok))
 		{
 			// The smallest mip of at least 64 px (the full 4k image decompressed and read pixel by pixel
@@ -4683,6 +4754,9 @@ public partial class RCGI : Node
 		if (_blasDirty)
 		{
 			_blasDirty = false;
+			BlasNodesKept = _blasCompacted ? 0 : Math.Min(_blasNodeData.Length, _blasNodeList.Count);
+			TrianglesKept = _blasCompacted ? 0 : Math.Min(_triangleData.Length, _triangleList.Count);
+			_blasCompacted = false;
 			_blasNodeData = _blasNodeList.ToArray();
 			_triangleData = _triangleList.ToArray();
 			_blasVersion++;

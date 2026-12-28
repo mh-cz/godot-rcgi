@@ -4,6 +4,11 @@ All changes to the RCGI addon, newest first.
 
 ## 2026-12-28
 
+- **New: levels can load without a long freeze.** RCGI did all its work for a new level in one go. Set **Load Budget** (Performance) to spread it over many frames: it is the time in milliseconds RCGI may use per frame. There is no GI until it is done (`RCGI.LoadingScene` is null again), so keep a loading screen up and pause your game yourself. 0 = everything at once, as before (default).
+- **New setting Add Budget**: the same for meshes you add while the game runs. 0 = no limit (default).
+- **Adding meshes while the game runs is faster.** Only the new triangles and textures go to the graphics card. Before, RCGI sent all of them again.
+- **New: RCGIRooms, one RCGI for a game with many levels.** It is an autoload with a list of your levels. For each level you switch RCGI on or off and choose the settings that are different there. The editor preview uses the same settings. You do not have to use it: an RCGI node in your level works as before.
+- **Only one RCGI runs at a time.** A second one stays off and prints a warning.
 - **Fixed: objects that never quite come to rest kept the GI busy.** A physics body can tremble by a tiny amount for as long as the game runs. RCGI took that for level geometry that moves, and placed the probes around it anew several times per second. Now it follows an object only after some part of it has moved 1 mm. Slow movement is still followed, in steps of 1 mm.
 - **Much less memory traffic when probes are placed again.** RCGI copied the triangles of the whole level each time (more than 100 MB in a big level), and the garbage collector stopped the game for it. Now it keeps one copy until a mesh is added or removed.
 - **Smoother frames in levels with many materials.** RCGI looked for edited materials all at once every 15 frames, a hitch of a few milliseconds. Now it checks a few materials each frame. Edits show up as fast as before.

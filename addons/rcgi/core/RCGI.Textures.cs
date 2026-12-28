@@ -46,6 +46,9 @@ public partial class RCGI
 	private byte[][] _texAtlas = [];
 	private long _texAtlasVersion;
 	private double _texMs;
+	private readonly Dictionary<Texture2D, Image> _texImages = []; // read for the average colour, for the layer to use
+	private int _texAdded; // layers read, not published yet
+	private bool _texAtlasDirty;
 
 	/// The texture array (RCGIManager binding 37): layers (each its mips one after another, RGBA8 sRGB),
 	/// their size and mip count; empty with TracedTextures = Average. Changes with TextureAtlasVersion.
@@ -58,7 +61,9 @@ public partial class RCGI
 
 	/// Main thread, while the GI isn't reading the scene (_Process): follows TracedTextures /
 	/// TracedTextureSize, gives each newly traced texture its layer and republishes the texture array.
-	private void UpdateTracedTextures()
+	/// Reading the textures stops at `until` (a Stopwatch time; one at least is read): false, and the ones read so far are
+	/// not shown until the rest is there too.
+	private bool UpdateTracedTextures(long until)
 	{
 		TracedTextureMode mode = TracedTextures;
 		bool smooth = SmoothTracedNormals;
@@ -71,7 +76,6 @@ public partial class RCGI
 			_snapFrame = ulong.MaxValue;
 		}
 		int size = PowerOfTwoSize(TracedTextureSize);
-		bool atlasChanged = false;
 		bool on = mode != TracedTextureMode.Average;
 		if (on != (_texMode != TracedTextureMode.Average))
 			RetraceTexturedBoxes(); // textured boxes: meshes while textures show, else boxes
@@ -85,7 +89,7 @@ public partial class RCGI
 				_texLayers.Clear();
 				_texLayerOf.Clear();
 				_texSize = size;
-				atlasChanged = true;
+				_texAtlasDirty = true;
 				for (int i = 0; i < _meshes.Count; i++)
 					if (_meshes[i].Tex.Layer > 0)
 					{
@@ -98,14 +102,24 @@ public partial class RCGI
 			_snapFrame = ulong.MaxValue;
 		}
 		long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-		int added = 0;
+		for (int i = 0; i < _meshes.Count; i++)
+		{
+			MeshSource m = _meshes[i];
+			if (!m.Alive || m.Tex.Layer != 0 || !(on || m.AlphaTest) || m.Tex.Texture == null || _texLayerOf.ContainsKey(m.Tex.Texture))
+				continue;
+			TextureLayer(m.Tex.Texture, ref _texAdded);
+			if (System.Diagnostics.Stopwatch.GetTimestamp() < until)
+				continue;
+			_texMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+			return false;
+		}
 		for (int i = 0; i < _meshes.Count; i++)
 		{
 			MeshSource m = _meshes[i];
 			// Average: only alpha-tested meshes need their texture (its holes).
 			if (!m.Alive || m.Tex.Layer != 0 || !(on || m.AlphaTest))
 				continue;
-			m.Tex.Layer = m.Tex.Texture == null ? -1 : TextureLayer(m.Tex.Texture, ref added) + 1;
+			m.Tex.Layer = m.Tex.Texture == null ? -1 : TextureLayer(m.Tex.Texture, ref _texAdded) + 1;
 			if (m.Tex.Layer == 0)
 				m.Tex.Layer = -1;
 			_meshes[i] = m;
@@ -113,21 +127,26 @@ public partial class RCGI
 			if (m.AlphaTest)
 				_snapFrame = ulong.MaxValue; // from glass to cut-out: other colours, other BVH
 		}
-		if (added > 0)
+		if (_texAdded > 0)
 		{
-			atlasChanged = true;
-			_texMs = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-			RCGILog.Info($"GI: traced textures: {_texLayers.Count} at {_texSize} px (+{added} in {_texMs:0} ms), " +
+			_texAtlasDirty = true;
+			_texMs += (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+			RCGILog.Info($"GI: traced textures: {_texLayers.Count} at {_texSize} px (+{_texAdded} in {_texMs:0} ms), " +
 				$"{_texLayers.Count * (long)_texLayers[0].Length / (1024 * 1024.0):0.0} MB");
+			_texAdded = 0;
+			_texImages.Clear();
+			_texMs = 0;
 		}
-		if (atlasChanged)
+		if (_texAtlasDirty)
 			PublishTextureAtlas();
+		return true;
 	}
 
 	private void PublishTextureAtlas()
 	{
 		_texAtlas = _texLayers.ToArray();
 		_texAtlasVersion++;
+		_texAtlasDirty = false;
 	}
 
 	/// The texture's layer, building it if new; -1 if there's no room or it can't be read.
@@ -157,7 +176,8 @@ public partial class RCGI
 	private byte[] BuildTextureLayer(Texture2D tex, int size, out int mips)
 	{
 		mips = 1;
-		Image img = SmallMip(tex.GetImage(), size);
+		Image img = _texImages.Remove(tex, out Image kept) && kept != null && Math.Min(kept.GetWidth(), kept.GetHeight()) >= size
+			? kept : SmallMip(tex.GetImage(), size);
 		if (img == null || img.IsEmpty() || (img.IsCompressed() && img.Decompress() != Error.Ok))
 		{
 			GD.PushWarning($"GI: couldn't read {tex.ResourcePath} for traced textures; traced with its average colour.");

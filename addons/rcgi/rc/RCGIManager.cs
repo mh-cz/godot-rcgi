@@ -129,6 +129,12 @@ public partial class RCGIManager : Node
 	/// Drives the materials (material parameters, Mode). A streaming rebuild runs inactive next to the
 	/// active manager until it is Warm, then takes over (Activate) and the old one is freed.
 	public bool Active = true;
+	/// Lays the probes out on background threads though it is Active (RCGI.LoadBudget); lights nothing until it has Started.
+	public bool Background;
+	/// Its start is over: laid out and on the GPU, it lights the scene from the next frame on (or it can't:
+	/// no RenderingDevice, a shader that doesn't compile).
+	public bool Started => _gpuTried;
+	private volatile bool _gpuTried;
 	/// Startup work done: probe layout, visibility maps, merge masks, the first full trace, and bounce
 	/// light mostly settled (or 3 s). An inactive manager is ready to take over.
 	public bool Warm => _layoutOk && _gpuReady && _gpuFrames >= 8 && VisibilityPending == 0 && MaskPending == 0
@@ -561,7 +567,17 @@ public partial class RCGIManager : Node
 		// A streaming rebuild lays out probes on a worker thread (the active manager keeps lighting
 		// meanwhile); it only reads this manager's own data and the scene's static geometry.
 		_staticSignature = RCGIDiskCache.Enabled ? _scene.StaticSignature : null; // main thread
-		if (Active)
+		if (Active && Background)
+		{
+			_setupTask = System.Threading.Tasks.Task.Run(() =>
+			{
+				// (built on first use: here, not by many threads at once)
+				_scene.SceneDistance(Vector3.Zero, 0f);
+				_scene.EmissiveDistance(Vector3.Zero, 0f);
+				BuildLayout();
+			});
+		}
+		else if (Active)
 		{
 			BuildLayout();
 			FinishStart();
@@ -621,7 +637,17 @@ public partial class RCGIManager : Node
 			ApplyMode();
 		}
 		if (_layoutOk)
-			RenderingServer.CallOnRenderThread(Callable.From(InitGpu));
+			RenderingServer.CallOnRenderThread(Callable.From(() =>
+			{
+				try
+				{
+					InitGpu();
+				}
+				finally
+				{
+					_gpuTried = true;
+				}
+			}));
 	}
 
 	private void CollectRegions()
@@ -4160,7 +4186,7 @@ public partial class RCGIManager : Node
 	/// all of them busy laying out probes, frames stalled.
 	private ParallelOptions LayoutParallelism => new()
 	{
-		MaxDegreeOfParallelism = Active ? -1 : Math.Max(1, System.Environment.ProcessorCount / 2),
+		MaxDegreeOfParallelism = Active && Background ? Math.Max(1, System.Environment.ProcessorCount - 2) : Active ? -1 : Math.Max(1, System.Environment.ProcessorCount / 2),
 	};
 
 	private Rid CompileShader(string name, params string[] parts)
@@ -4217,6 +4243,32 @@ public partial class RCGIManager : Node
 		return tex;
 	}
 
+	private int _gpuBlasVersion = -1; // render thread: the RCGI.BlasVersion in the buffers
+	private TextureAtlasUpload _gpuAtlas; // render thread: the layers in the texture array
+	private const int SpareTextureLayers = 32, MostTextureLayers = 2048;
+
+	/// As many layers as the array for these is made with: room for the textures of meshes that come later.
+	private static int RoomForLayers(int layers) =>
+		Math.Max(layers, Math.Min((layers * 5 / 4 / SpareTextureLayers + 1) * SpareTextureLayers, MostTextureLayers));
+
+	/// The new layers alone, when the rest is in the array already and there is room.
+	private bool AddTextureLayers(TextureAtlasUpload atlas)
+	{
+		TextureAtlasUpload had = _gpuAtlas;
+		if (had == null || had.Layers.Length == 0 || atlas.Layers.Length < had.Layers.Length || had.Size != atlas.Size || had.Mips != atlas.Mips
+			|| atlas.Layers.Length > RoomForLayers(_atlasMadeFor))
+			return false;
+		for (int i = 0; i < had.Layers.Length; i++)
+			if (!ReferenceEquals(had.Layers[i], atlas.Layers[i]))
+				return false;
+		for (int i = had.Layers.Length; i < atlas.Layers.Length; i++)
+			if (_rd.TextureUpdate(_texAtlas, (uint)i, atlas.Layers[i]) != Error.Ok)
+				return false;
+		return true;
+	}
+
+	private int _atlasMadeFor;
+
 	/// The texture array for binding 37: the given layers, or one white texel.
 	private Rid CreateTextureAtlas(TextureAtlasUpload atlas)
 	{
@@ -4227,7 +4279,7 @@ public partial class RCGIManager : Node
 			Width = empty ? 1u : (uint)atlas.Size,
 			Height = empty ? 1u : (uint)atlas.Size,
 			Depth = 1,
-			ArrayLayers = empty ? 1u : (uint)atlas.Layers.Length,
+			ArrayLayers = empty ? 1u : (uint)RoomForLayers(atlas.Layers.Length),
 			Mipmaps = empty ? 1u : (uint)atlas.Mips,
 			TextureType = RenderingDevice.TextureType.Type2DArray,
 			UsageBits = RenderingDevice.TextureUsageBits.SamplingBit | RenderingDevice.TextureUsageBits.CanUpdateBit,
@@ -4238,6 +4290,13 @@ public partial class RCGIManager : Node
 		else
 			foreach (byte[] layer in atlas.Layers)
 				data.Add(layer);
+		if (!empty)
+		{
+			var none = new byte[atlas.Layers[0].Length];
+			while (data.Count < RoomForLayers(atlas.Layers.Length))
+				data.Add(none);
+			_atlasMadeFor = atlas.Layers.Length;
+		}
 		return _rd.TextureCreate(format, new RDTextureView(), data);
 	}
 
@@ -4266,19 +4325,29 @@ public partial class RCGIManager : Node
 		}
 		_rd.BufferUpdate(_paramsBuffer, 0, (uint)g.Params.Length, g.Params);
 		bool grown = false;
-		void Upload(ref Rid buffer, int cap, byte[] data)
+		// kept: the first bytes are on the GPU already, unless the buffer has to grow (with room to spare for the next)
+		void Upload(ref Rid buffer, int cap, byte[] data, int kept = -1)
 		{
 			if (data.Length == 0)
 				return;
-			grown |= Grow(ref buffer, ref _geoCaps[cap], data.Length);
-			_rd.BufferUpdate(buffer, 0, (uint)data.Length, data);
+			bool grew = data.Length > _geoCaps[cap] && Grow(ref buffer, ref _geoCaps[cap], kept >= 0 ? data.Length + data.Length / 4 : data.Length)
+				|| Grow(ref buffer, ref _geoCaps[cap], data.Length);
+			grown |= grew;
+			int from = grew ? 0 : Math.Max(kept, 0) & ~3;
+			if (from < data.Length)
+				_rd.BufferUpdate(buffer, (uint)from, (uint)(data.Length - from), data.AsSpan(from));
 		}
 		Upload(ref _boxBuffer, 0, g.Boxes);
 		Upload(ref _bvhBuffer, 1, g.Bvh);
 		Upload(ref _bvhPrimBuffer, 2, g.BvhPrims);
 		Upload(ref _instanceBuffer, 3, g.Instances);
-		Upload(ref _blasBuffer, 4, g.Blas);
-		Upload(ref _triBuffer, 5, g.Triangles);
+		if (g.Blas.Length > 0)
+		{
+			bool next = _gpuBlasVersion >= 0 && g.BlasVersion == _gpuBlasVersion + 1;
+			_gpuBlasVersion = g.BlasVersion;
+			Upload(ref _blasBuffer, 4, g.Blas, next ? g.BlasKept : 0);
+			Upload(ref _triBuffer, 5, g.Triangles, next ? g.TrianglesKept : 0);
+		}
 		Upload(ref _lightBuffer, 6, g.Lights);
 		Upload(ref _hitPageBuffer, 7, g.HitPages);
 		Upload(ref _terrainBuffer, 8, g.Terrains);
@@ -4288,12 +4357,16 @@ public partial class RCGIManager : Node
 		Upload(ref _tbvhPrimBuffer, 12, g.TransparentBvhPrims);
 		if (g.Atlas != null)
 		{
-			// Freeing the old array frees the uniform sets using it (the reflection sets are remade on use).
-			Rid old = _texAtlas;
-			_texAtlas = CreateTextureAtlas(g.Atlas);
-			if (old.IsValid)
-				_rd.FreeRid(old);
-			grown = true;
+			if (!AddTextureLayers(g.Atlas))
+			{
+				// Freeing the old array frees the uniform sets using it (the reflection sets are remade on use).
+				Rid old = _texAtlas;
+				_texAtlas = CreateTextureAtlas(g.Atlas);
+				if (old.IsValid)
+					_rd.FreeRid(old);
+				grown = true;
+			}
+			_gpuAtlas = g.Atlas;
 		}
 		if (grown)
 			CreateUniformSets();
