@@ -1695,7 +1695,7 @@ public partial class RCGIManager : Node
 			bool present = isBox ? boxes[slot].Alive && IsInstanceValid(node) : _scene.MeshTraced(m) && !meshes[m].ReflectOnly;
 			bool dynamic = present && _scene.PrimDynamic(slot);
 			bool alive = present && !dynamic;
-			if (dynamic)
+			if (dynamic && !_scene.PrimLoose(slot)) // (small loose objects: nothing at all, moving or not)
 				TrackDynamic(slot, isBox, m, node);
 			if (!alive)
 			{

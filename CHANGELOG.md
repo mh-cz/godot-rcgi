@@ -2,6 +2,11 @@
 
 All changes to the RCGI addon, newest first.
 
+## 2026-12-29
+
+- **Fixed: big frame rate drops when many small physics objects move** (a heap of cans and boxes that you kick). RCGI calculated the light around each one anew while it moved, and again when it stopped.
+- **New setting Loose Object Size** (1.3 m): physics objects (meshes under a `RigidBody3D`) up to this size do not block or bounce light in the GI any more, also when they lie still. They still get light, cast lamp shadows, and reflections and sound see them. Glowing objects and objects in the group `rcgi_moving_gi` stay in the GI. 0 = as before.
+
 ## 2026-12-28
 
 - **Fixed: an error when a volume loads while the game runs** (`IndexOutOfRangeException` in `RCGIManager.EnqueueVisibility`). It came only with some volume sizes, and the GI of that frame was not updated.

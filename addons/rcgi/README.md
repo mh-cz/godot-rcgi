@@ -123,6 +123,10 @@ Building the level:
   objects where they are. `MovingObjectsAffectGi` (or the group `rcgi_moving_gi` on a node) keeps
   everything in the GI while it moves. Glowing objects always stay in it. `MovingProbeMargin` keeps
   probes on around anything moving.
+  Loose physics objects (meshes under a `RigidBody3D`) up to `LooseObjectSize` (1.3 m, the whole body) are
+  never in the GI, moving or lying still: cans, bricks and boxes hardly change the light, but pushing a
+  heap of them re-traced the probes around every one. They still receive GI, cast lamp shadows and show up
+  in reflections and to sound. 0 puts them back.
   What a moving object may cost is set by `MovingObjectRayBudget` and `MovingObjectMergeBudget`, per
   `MovingUpdateRate` update: the light nearest the camera follows first, and where it stops everything is
   caught up with at once.

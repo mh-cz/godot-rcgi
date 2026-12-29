@@ -479,6 +479,13 @@ public partial class RCGI : Node
 	/// With MovingObjectsAffectGi off: the same for growing or shrinking, times its size per second (1 = it
 	/// doubles or halves in a second).
 	[Export(PropertyHint.Range, "0,10,0.05,or_greater")] public float MovingObjectDynamicScaleSpeed = 1f;
+	/// With MovingObjectsAffectGi off: loose physics objects (meshes under a RigidBody3D) up to this size (m,
+	/// longest side of the whole body) never block or bounce light in the GI, moving or lying still. Cans,
+	/// bottles, bricks, boxes: they hardly change the light, but each one pushed around re-traced the probes near
+	/// it, and again where it stopped - a kicked heap of rubbish cost more than the rest of the frame. They
+	/// receive GI, cast the lamps' shadows, and reflections and sound see them. Glowing objects and
+	/// "rcgi_moving_gi" ones stay in the GI. 0 = off.
+	[Export(PropertyHint.Range, "0,5,0.05,or_greater,suffix:m")] public float LooseObjectSize = 1.3f;
 	/// With MovingObjectsAffectGi off: how strongly a moving object darkens the GI on surfaces near it (the
 	/// floor under it, a wall it passes), as an analytic box occluder applied in the material shader.
 	/// 0 = none.
@@ -803,6 +810,7 @@ public partial class RCGI : Node
 		public uint Spec; // SurfaceSpec: roughness / metallic for reflection bounces
 		/// In the group rcgi_moving_gi (or under one): affects the GI while it moves (MovingObjectsAffectGi).
 		public bool MovesGi;
+		public float LooseSize; // the size (m) of the RigidBody3D it is part of, 0 = none (LooseObjectSize)
 	}
 
 	/// One traced surface of a non-box MeshInstance3D, or (skinned meshes) the part of a surface that
@@ -843,6 +851,7 @@ public partial class RCGI : Node
 		public bool AlphaTest;
 		public float AlphaCut; // alpha below which a texel is a hole
 		public bool MovesGi; // see BoxSource
+		public float LooseSize; // see BoxSource
 		public TracedTexture Tex; // TracedTextures
 		public uint Spec; // SurfaceSpec
 	}
@@ -978,7 +987,7 @@ public partial class RCGI : Node
 			BoxSource b = _boxes[bi];
 			// Moving objects the GI leaves out (PrimDynamic) aren't solid for placement either: it would
 			// keep them where they were when this ran.
-			if (!b.Alive || !IsInstanceValid(b.Node) || PrimDynamic(bi))
+			if (!b.Alive || !IsInstanceValid(b.Node) || PrimDynamic(bi) || PrimLoose(bi))
 				continue;
 			Transform3D t = b.Node.GlobalTransform;
 			var obb = new Obb
@@ -1005,7 +1014,8 @@ public partial class RCGI : Node
 		for (int mi = 0; mi < _meshes.Count; mi++)
 		{
 			MeshSource m = _meshes[mi];
-			if (!m.Alive || m.Skeleton != null || !IsInstanceValid(m.Node) || PrimDynamic(_boxes.Count + mi))
+			if (!m.Alive || m.Skeleton != null || !IsInstanceValid(m.Node) || PrimDynamic(_boxes.Count + mi)
+				|| PrimLoose(_boxes.Count + mi))
 				continue;
 			Transform3D t = m.Node.GlobalTransform;
 			if (m.Transparent)
@@ -3124,6 +3134,23 @@ public partial class RCGI : Node
 		return false;
 	}
 
+	/// The longest side (m) of everything drawn in the RigidBody3D this mesh is part of; 0 = in none.
+	private static float LooseSizeOf(MeshInstance3D mi)
+	{
+		Node n = mi.GetParent();
+		while (n != null && n is not RigidBody3D)
+			n = n.GetParent();
+		if (n is not RigidBody3D body)
+			return 0f;
+		// In the body's space (however it is turned now), at its scale in the world.
+		Transform3D toBody = body.GlobalTransform.Orthonormalized().AffineInverse();
+		Aabb all = toBody * mi.GlobalTransform * mi.GetAabb();
+		foreach (Node other in body.FindChildren("*", "MeshInstance3D", true, false))
+			if (other is MeshInstance3D part && part != mi && part.Mesh != null)
+				all = all.Merge(toBody * part.GlobalTransform * part.GetAabb());
+		return Mathf.Max(all.GetLongestAxisSize(), 1e-3f);
+	}
+
 	private bool ShouldTrack(Node3D mi)
 	{
 		if (IsAncestorOf(mi) && (_bakedCsg == null || !_bakedCsg.IsAncestorOf(mi)))
@@ -3435,6 +3462,7 @@ public partial class RCGI : Node
 				Material = sm,
 				Spec = SurfaceSpec(src),
 				MovesGi = InGroupUp(mi, RCGISN.rcgi_moving_gi),
+				LooseSize = LooseSizeOf(mi),
 			};
 			if (slot == _boxes.Count)
 				_boxes.Add(source);
@@ -3508,6 +3536,7 @@ public partial class RCGI : Node
 			int gen = _registerGen[mi];
 			int s = surface;
 			bool movesGi = InGroupUp(mi, RCGISN.rcgi_moving_gi);
+			float looseSize = LooseSizeOf(mi);
 			void Add(RCGIMeshBlas blas)
 			{
 				if (blas == null || !IsCurrent(mi, gen))
@@ -3531,6 +3560,7 @@ public partial class RCGI : Node
 					AlphaCut = AlphaCutOf(src),
 					Spec = SurfaceSpec(src),
 					MovesGi = movesGi,
+					LooseSize = looseSize,
 				});
 				_structureChanged = true;
 			}
@@ -5017,7 +5047,8 @@ public partial class RCGI : Node
 			}
 			else if (!canMove || !_primAlive[i])
 				_primXfTicks[i] = alive ? nowTicks : 0;
-			bool dynamic = canMove && _primMovedTicks[i] != 0 && nowTicks - _primMovedTicks[i] < settleTicks;
+			bool dynamic = canMove && (PrimLoose(i)
+				|| (_primMovedTicks[i] != 0 && nowTicks - _primMovedTicks[i] < settleTicks));
 			if (!alive)
 				_primMovedTicks[i] = 0; // a free slot: whatever takes it starts static
 			if (dynamic != _primDynamic[i])
@@ -5202,6 +5233,16 @@ public partial class RCGI : Node
 	{
 		bool[] d = _primDynamic;
 		return slot < d.Length && d[slot];
+	}
+
+	/// Whether primitive `slot` (boxes, then meshes) is part of a small loose physics object the GI always
+	/// leaves out (LooseObjectSize).
+	public bool PrimLoose(int slot)
+	{
+		if (_movingObjectsAffectGi)
+			return false;
+		float size = slot < _boxes.Count ? _boxes[slot].LooseSize : _meshes[slot - _boxes.Count].LooseSize;
+		return size > 0f && size <= LooseObjectSize && CanGoDynamic(slot, _boxes.Count);
 	}
 
 	/// Whether primitive i may be left out of the GI while it moves: not a skeleton mesh (they have their

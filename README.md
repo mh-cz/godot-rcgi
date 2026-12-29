@@ -111,6 +111,7 @@ RCGI also uses volumes in other places of the level. If the `RCGIVolumes` node i
 
 - **Glass:** light goes through glass and other see-through materials, and takes their colour. Red glass makes red light.
 - **Moving objects:** slow objects (doors, lifts) block light and sound while they move. Fast objects (a fan, a spinning block, a thrown box) do not block light while they move fast. This stops dark spots on them. They only get light, and make a soft shadow near them. When they are slow again for some time (**Moving Object Settle Time**, 0.2 seconds), they block light again. Sound always hears them. You set what "fast" means in **Moving Object Dynamic Speed** (3 m/s), **Turn Speed** (120° per second) and **Scale Speed**.
+- **Small physics objects:** cans, bricks, boxes (meshes under a `RigidBody3D`) up to **Loose Object Size** (1.3 m) never block or bounce light in the GI. This keeps the frame rate up when you kick a heap of them. They still get light, cast lamp shadows, and reflections and sound see them. Set it to 0 to turn this off.
 - **Too much colour in shadows:** lower **Color Bleed** (default 0.5; 1 = full colour). Surfaces and the sky then give less of their colour to the light. The brightness stays the same.
 - **Stronger or weaker bounced light:** change **Bounce Intensity**. It changes only the light that the sun and lamps bounce off surfaces.
 - **Single bounce:** turn on **Single Bounce** if light should bounce only once. Rooms lit only by bounced light get darker, and the GI is a little faster.
